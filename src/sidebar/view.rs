@@ -284,6 +284,9 @@ impl Render for ProjectsSidebar {
                                 .xsmall()
                                 .icon(IconName::Plus)
                                 .tooltip("New worktree…")
+                                // Until listed, a remote `~/…` location has no real path to
+                                // put the new worktree next to.
+                                .disabled(matches!(state.worktrees, Load::Loading))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     // Don't also select the location row underneath.
                                     cx.stop_propagation();
