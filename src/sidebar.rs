@@ -12,6 +12,7 @@ use gpui_kit::component::{
     input::{Escape, Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, PopupMenuItem},
     notification::Notification,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -631,6 +632,43 @@ fn actionable(row: Stateful<Div>, selected: bool, cx: &App) -> Stateful<Div> {
         .focus_visible(move |s| s.bg(hover))
 }
 
+/// What is running in a worktree: each agent type once, in picker order, with its pane count.
+fn agent_counts(agents: &[(PathBuf, Agent)], path: &Path) -> Vec<(Agent, usize)> {
+    Agent::ALL
+        .into_iter()
+        .filter_map(|agent| {
+            let n = agents
+                .iter()
+                .filter(|(p, a)| p == path && *a == agent)
+                .count();
+            (n > 0).then_some((agent, n))
+        })
+        .collect()
+}
+
+/// The agent's 16px tile with its 12px glyph, and how many are running.
+fn agent_badge(id: String, agent: Agent, count: usize, cx: &App) -> Stateful<Div> {
+    h_flex()
+        .id(ElementId::from(id))
+        .gap_1()
+        .flex_shrink_0()
+        .child(
+            h_flex()
+                .size_4()
+                .justify_center()
+                .rounded_sm()
+                .bg(cx.theme().list_hover)
+                .child(
+                    Icon::empty()
+                        .path(agent.icon_path())
+                        .size_3()
+                        .text_color(agent.tint(cx)),
+                ),
+        )
+        .child(div().text_xs().child(count.to_string()))
+        .tooltip(move |window, cx| Tooltip::new(agent.label()).build(window, cx))
+}
+
 fn note(text: String, color: Hsla) -> Div {
     div()
         .h(rems(1.625))
@@ -757,7 +795,19 @@ impl Render for ProjectsSidebar {
                                 cx.notify();
                             }))
                             .child(Icon::new(IconName::GitBranch).size_4().text_color(muted))
-                            .child(div().flex_1().min_w_0().truncate().child(worktree_label(w)));
+                            .child(div().flex_1().min_w_0().truncate().child(worktree_label(w)))
+                            .children(
+                                agent_counts(&self.agents, &w.path).into_iter().map(
+                                    |(agent, n)| {
+                                        let id = format!(
+                                            "agent:{}:{}:{agent:?}",
+                                            host_key(&loc.host),
+                                            w.path.display()
+                                        );
+                                        agent_badge(id, agent, n, cx)
+                                    },
+                                ),
+                            );
                             rows.push(if removable {
                                 let (sidebar, w) = (cx.entity().downgrade(), w.clone());
                                 item.context_menu(move |menu, _, _| {
@@ -818,8 +868,25 @@ impl Render for ProjectsSidebar {
 
 #[cfg(test)]
 mod tests {
-    use super::default_path;
-    use std::path::Path;
+    use super::{Agent, agent_counts, default_path};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn agent_counts_should_group_one_path_in_picker_order() {
+        let at = |p: &str, a| (PathBuf::from(p), a);
+        let agents = [
+            at("/a", Agent::Codex),
+            at("/a", Agent::ClaudeCode),
+            at("/b", Agent::Shell),
+            at("/a", Agent::Codex),
+            at("/a/sub", Agent::Shell),
+        ];
+        assert_eq!(
+            agent_counts(&agents, Path::new("/a")),
+            [(Agent::ClaudeCode, 1), (Agent::Codex, 2)]
+        );
+        assert!(agent_counts(&agents, Path::new("/c")).is_empty());
+    }
 
     #[test]
     fn default_path_should_sit_in_a_sibling_wt_dir_with_flattened_branch() {
