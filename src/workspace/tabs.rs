@@ -246,6 +246,9 @@ impl Workspace {
                         // The worktree may have been switched away from, or removed, meanwhile.
                         if this.current.as_ref() == Some(&launch.location) {
                             this.open_tab(launch, window, cx)
+                        } else {
+                            // Closing the dialog handed focus back to the old worktree's pane.
+                            this.focus_active(window, cx)
                         }
                     })
                     .ok();
