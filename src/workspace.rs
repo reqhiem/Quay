@@ -1,6 +1,5 @@
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,6 +10,7 @@ use gpui_kit::component::{
     TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    kbd::Kbd,
     menu::DropdownMenu as _,
     notification::Notification,
     resizable::{ResizableState, h_resizable, resizable_panel},
@@ -26,7 +26,7 @@ use crate::editor::{self, Choice, FileEvent, FileView, confirm};
 use crate::files::{self, FilesPanel, OpenFile};
 use crate::history::History;
 use crate::new_tab::{self, Launch};
-use crate::project::{self, Host, Location, Project};
+use crate::project::{self, Host, Location};
 use crate::quota::QuotaSummary;
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
 use crate::teams::{self, Status, TeamsView};
@@ -65,6 +65,7 @@ pub fn init(cx: &mut App) {
 }
 
 mod dialogs;
+mod empty;
 mod layout;
 mod pane;
 mod pane_view;
@@ -76,20 +77,21 @@ use layout::Layout;
 use pane::Pane;
 use pane_view::agent_tile;
 pub(crate) use pane_view::{HEADER_HEIGHT, header_bar};
-use tabs::{PaneTab, Tab};
+use tabs::{PaneTab, Tab, TabSet};
 
 type PaneId = usize;
 
 pub struct Workspace {
     sidebar: Entity<ProjectsSidebar>,
     files: Entity<FilesPanel>,
-    tabs: Vec<Tab>,
-    active: usize,
-    history: History<usize>,
+    /// One tab strip per worktree, keyed like [`WorktreeSelected`]. Hidden sets keep running.
+    // shortcut: a worktree deleted outside Quay keeps its set, unreachable until it is listed again.
+    sets: HashMap<Location, TabSet>,
+    /// The worktree selected in the sidebar, whose tabs are shown; set only from its event.
+    current: Option<Location>,
     next_pane: PaneId,
-    /// The worktree selected in the sidebar; new tabs and splits open here.
-    // ponytail: local worktrees only; a remote selection keeps the last local one.
-    cwd: PathBuf,
+    /// Holds focus while no tab is shown, so the workspace's shortcuts keep working.
+    focus: FocusHandle,
     sidebar_open: bool,
     files_open: bool,
     quota: Entity<QuotaSummary>,
@@ -99,35 +101,21 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let launch_dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
-        let mut projects = project::load();
-        if projects.is_empty() {
-            projects.push(Project::local(launch_dir.clone()));
-        }
-        // Start where the sidebar starts: the first project's first local location.
-        let cwd = projects
-            .iter()
-            .flat_map(|p| &p.locations)
-            .find(|l| l.host == Host::Local)
-            .map_or(launch_dir, |l| l.path.clone());
-        let sidebar = cx.new(|cx| ProjectsSidebar::new(projects, window, cx));
+        let sidebar = cx.new(|cx| ProjectsSidebar::new(project::load(), window, cx));
         let local = Location {
             host: Host::Local,
-            path: cwd.clone(),
+            path: std::env::current_dir().unwrap_or_else(|_| "/".into()),
         };
         let files = cx.new(|cx| FilesPanel::new(local, window, cx));
         // Pane headers show the sidebar's branch names.
         let refresh = cx.observe(&sidebar, |_, _, cx| cx.notify());
-        let retarget = cx.subscribe(&sidebar, |this, _, event: &WorktreeSelected, cx| {
-            let Some(worktree) = event.0.clone() else {
-                return;
-            };
-            if worktree.host == Host::Local {
-                this.cwd = worktree.path.clone();
-            }
-            this.files
-                .update(cx, |files, cx| files.set_worktree(worktree, cx));
-        });
+        let select = cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event: &WorktreeSelected, window, cx| {
+                this.switch_worktree(event.0.clone(), window, cx)
+            },
+        );
         let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.0.clone(), window, cx)
         });
@@ -138,21 +126,20 @@ impl Workspace {
                 .update(cx, |this, cx| this.request_close(window, cx))
                 .unwrap_or(true)
         });
-        let mut this = Self {
+        let this = Self {
             sidebar,
             files,
-            tabs: Vec::new(),
-            active: 0,
-            history: History::default(),
+            sets: HashMap::new(),
+            current: None,
             next_pane: 0,
-            cwd,
+            focus: cx.focus_handle(),
             sidebar_open: true,
             files_open: true,
             quota: cx.new(QuotaSummary::new),
             _usage: Self::watch_usage(cx),
-            _subscriptions: vec![refresh, retarget, open],
+            _subscriptions: vec![refresh, select, open],
         };
-        this.new_shell_tab(window, cx);
+        window.focus(&this.focus, cx);
         this
     }
 
@@ -165,12 +152,18 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title_bar = self.title_bar(window, cx);
-        let content = match &self.tabs[self.active] {
-            Tab::Panes(tab) => self.render_layout(tab, &tab.layout, window, cx),
-            Tab::File(tab) => tab.view.clone().into_any_element(),
+        let content = match (self.active_tab(), &self.current) {
+            (Some(Tab::Panes(tab)), _) => self.render_layout(tab, &tab.layout, window, cx),
+            (Some(Tab::File(tab)), _) => tab.view.clone().into_any_element(),
+            (None, Some(worktree)) => self.no_tabs(worktree, cx).into_any_element(),
+            (None, None) => self.no_selection(cx).into_any_element(),
         };
+        let no_tab = self.active_tab().is_none();
         let theme = cx.theme();
         v_flex()
+            // Only while no tab can hold focus: a tracked root would take every click that
+            // lands outside a focusable child, a pane's header included.
+            .when(no_tab, |root| root.track_focus(&self.focus))
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -181,12 +174,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
                 this.split_shell(Axis::Vertical, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
-                match this.tabs[this.active].panes() {
-                    Some(tab) => this.close_pane(tab.focused, window, cx),
-                    None => this.close_tab(this.active, window, cx),
-                }
-            }))
+            .on_action(
+                cx.listener(|this, _: &ClosePane, window, cx| this.close_focused(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
             )
@@ -201,7 +191,9 @@ impl Render for Workspace {
                     .items_stretch()
                     .when(self.sidebar_open, |row| row.child(self.sidebar.clone()))
                     .child(div().flex_1().min_w_0().child(content))
-                    .when(self.files_open, |row| row.child(self.files.clone())),
+                    .when(self.files_open && self.current.is_some(), |row| {
+                        row.child(self.files.clone())
+                    }),
             )
             .child(self.status_bar(cx))
     }

@@ -1,6 +1,23 @@
 use super::*;
 
 impl Workspace {
+    /// The branch as the sidebar last loaded it; the directory name until then, or for a
+    /// location that isn't a git checkout.
+    pub(super) fn worktree_name(&self, worktree: &Location, cx: &App) -> String {
+        let path = &worktree.path;
+        match self.sidebar.read(cx).worktree(worktree) {
+            Some(w) => w
+                .branch
+                .clone()
+                .unwrap_or_else(|| w.head.chars().take(7).collect()),
+            None => path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+
     /// Agent, status, worktree and the pane's actions; splits only on the focused pane.
     pub(super) fn pane_header(
         &self,
@@ -12,23 +29,13 @@ impl Workspace {
     ) -> Div {
         let theme = cx.theme();
         let agent = pane.launch.agent;
-        let path = &pane.launch.path;
-        // The branch as the sidebar last loaded it; the directory name until then.
-        let key = Location {
-            host: pane.launch.location.host.clone(),
-            path: path.clone(),
-        };
-        let worktree = match self.sidebar.read(cx).worktree(&key) {
-            Some(w) => w
-                .branch
-                .clone()
-                .unwrap_or_else(|| w.head.chars().take(7).collect()),
-            None => path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned(),
-        };
+        let worktree = self.worktree_name(
+            &Location {
+                host: pane.launch.location.host.clone(),
+                path: pane.launch.path.clone(),
+            },
+            cx,
+        );
         let action = |id: (&'static str, PaneId), icon: IconName| {
             Button::new(id).icon(icon).ghost().xsmall()
         };

@@ -1,16 +1,23 @@
 use super::*;
 
 impl Workspace {
-    fn tab(&self, ix: usize, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Tab `ix` of the selected worktree.
+    fn tab(
+        &self,
+        ix: usize,
+        item: &Tab,
+        active: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let active = ix == self.active;
         // The tab in front shows its own panes' headers.
         let waiting = !active
-            && self.tabs[ix]
+            && item
                 .panes()
                 .is_some_and(|tab| tab.panes.values().any(|p| p.waiting(window, cx)));
         h_flex()
-            .id(("tab", ix))
+            .id(("tab", item.id()))
             .h_full()
             .min_w_0()
             .gap_2()
@@ -35,7 +42,7 @@ impl Workspace {
                 cx.stop_propagation();
                 this.select_tab(ix, window, cx);
             }))
-            .map(|row| match &self.tabs[ix] {
+            .map(|row| match item {
                 Tab::Panes(tab) => row
                     .child(agent_tile(tab.agent, cx))
                     .child(div().min_w_0().truncate().child(tab.agent.label()))
@@ -72,7 +79,7 @@ impl Workspace {
             })
             .child(
                 div()
-                    .id(("close-tab", ix))
+                    .id(("close-tab", item.id()))
                     .flex_shrink_0()
                     .when(!active, |close| {
                         close
@@ -98,11 +105,21 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let pane = self.tabs[self.active].focus_handle(cx);
-        let tabs: Vec<_> = (0..self.tabs.len())
-            .map(|ix| self.tab(ix, window, cx))
-            .collect();
-        let (can_back, can_forward) = (self.history.can_go_back(), self.history.can_go_forward());
+        let pane = self
+            .active_tab()
+            .map_or_else(|| self.focus.clone(), |tab| tab.focus_handle(cx));
+        let tabs: Vec<_> = self.set().map_or_else(Vec::new, |set| {
+            set.tabs
+                .iter()
+                .enumerate()
+                .map(|(ix, tab)| self.tab(ix, tab, ix == set.active, window, cx))
+                .collect()
+        });
+        let (can_back, can_forward) = self.set().map_or((false, false), |set| {
+            (set.history.can_go_back(), set.history.can_go_forward())
+        });
+        let no_worktree = self.current.is_none();
+        let files_open = self.files_open && !no_worktree;
         let theme = cx.theme();
         // Figma's toggled fill is the selection colour, not gpui-kit's pressed grey.
         let toggled = theme.list_active;
@@ -198,6 +215,7 @@ impl Workspace {
                     .child(
                         icon_button("new-tab", IconName::Plus)
                             .tooltip_with_action("New tab", &NewTab, None)
+                            .disabled(no_worktree)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.new_tab_dialog(window, cx)),
                             ),
@@ -207,7 +225,7 @@ impl Workspace {
                         icon_button("toggle-files", IconName::PanelRight)
                             .mr_2()
                             .tooltip_with_action(
-                                if self.files_open {
+                                if files_open {
                                     "Hide files panel"
                                 } else {
                                     "Show files panel"
@@ -215,8 +233,9 @@ impl Workspace {
                                 &ToggleFiles,
                                 None,
                             )
-                            .selected(self.files_open)
-                            .when(self.files_open, |button| button.bg(toggled))
+                            .disabled(no_worktree)
+                            .selected(files_open)
+                            .when(files_open, |button| button.bg(toggled))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_files(window, cx)),
                             ),

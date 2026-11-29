@@ -25,12 +25,13 @@ impl Workspace {
             window.close_dialog(cx);
             workspace
                 .update(cx, |this, cx| {
-                    let ix = this
-                        .tabs
-                        .iter()
-                        .position(|tab| matches!(tab, Tab::File(file) if file.view == view));
-                    if let Some(ix) = ix {
-                        this.close_tab_now(ix, window, cx);
+                    // The dialog may outlive a switch, so look in every worktree.
+                    let id = this
+                        .all_tabs()
+                        .find(|tab| matches!(tab, Tab::File(file) if file.view == view))
+                        .map(Tab::id);
+                    if let Some(id) = id {
+                        this.close_tab_now(id, window, cx);
                     }
                 })
                 .ok();
@@ -81,8 +82,7 @@ impl Workspace {
     /// Save all and Discard buttons close the window themselves.
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let dirty: Vec<_> = self
-            .tabs
-            .iter()
+            .all_tabs()
             .filter_map(|tab| match tab {
                 Tab::File(tab) if tab.view.read(cx).is_dirty() => Some(tab.view.clone()),
                 _ => None,

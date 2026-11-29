@@ -62,14 +62,84 @@ impl Tab {
     }
 }
 
+/// One worktree's tab strip, kept while another worktree is shown.
+#[derive(Default)]
+pub(super) struct TabSet {
+    pub(super) tabs: Vec<Tab>,
+    pub(super) active: usize,
+    pub(super) history: History<usize>,
+}
+
+impl TabSet {
+    pub(super) fn active(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    /// Makes tab `ix` the active one and records it in the history.
+    pub(super) fn activate(&mut self, ix: usize) {
+        self.active = ix;
+        self.history.visit(self.tabs[ix].id());
+    }
+
+    /// Takes out tab `ix`; the active tab stays, or the one before it takes over.
+    pub(super) fn remove(&mut self, ix: usize) -> Tab {
+        let tab = self.tabs.remove(ix);
+        self.history.remove(tab.id());
+        if ix < self.active {
+            self.active -= 1;
+        }
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else {
+            self.activate(self.active.min(self.tabs.len() - 1));
+        }
+        tab
+    }
+}
+
+/// The worktree whose set holds tab `id`, and its index there.
+pub(super) fn find_tab(sets: &HashMap<Location, TabSet>, id: usize) -> Option<(Location, usize)> {
+    sets.iter().find_map(|(key, set)| {
+        let ix = set.tabs.iter().position(|tab| tab.id() == id)?;
+        Some((key.clone(), ix))
+    })
+}
+
 impl Workspace {
-    /// Opens a tab running `launch` and activates it.
+    /// The selected worktree's tabs; `None` until it has had one.
+    pub(super) fn set(&self) -> Option<&TabSet> {
+        self.sets.get(self.current.as_ref()?)
+    }
+
+    pub(super) fn set_mut(&mut self) -> Option<&mut TabSet> {
+        self.sets.get_mut(self.current.as_ref()?)
+    }
+
+    pub(super) fn active_tab(&self) -> Option<&Tab> {
+        self.set()?.active()
+    }
+
+    /// Every tab of every worktree, shown or not.
+    pub(super) fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.sets.values().flat_map(|set| &set.tabs)
+    }
+
+    pub(super) fn all_tabs_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
+        self.sets.values_mut().flat_map(|set| &mut set.tabs)
+    }
+
+    /// Opens a tab running `launch` in its worktree's set and activates it there.
     pub fn open_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
+        let key = Location {
+            host: launch.location.host.clone(),
+            path: launch.path.clone(),
+        };
         let agent = launch.agent;
         let id = self.next_pane_id();
         let pane = self.new_pane(id, launch, window, cx);
         let tab_id = self.next_pane_id();
-        self.tabs.push(Tab::Panes(PaneTab {
+        let set = self.sets.entry(key).or_default();
+        set.tabs.push(Tab::Panes(PaneTab {
             id: tab_id,
             agent,
             layout: Layout::Pane(id),
@@ -77,7 +147,7 @@ impl Workspace {
             splits: HashMap::new(),
             focused: id,
         }));
-        self.activate(self.tabs.len() - 1, cx);
+        set.activate(set.tabs.len() - 1);
         self.sync_agents(cx);
         cx.notify();
     }
@@ -91,12 +161,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tabs[self.active].panes().is_none() {
+        if self.active_tab().and_then(Tab::panes).is_none() {
             return;
         }
         let id = self.next_pane_id();
         let pane = self.new_pane(id, launch, window, cx);
-        let Some(tab) = self.tabs[self.active].panes_mut() else {
+        let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) else {
             return;
         };
         tab.layout.split(tab.focused, id, axis);
@@ -107,17 +177,27 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Opens `path` in a file tab, or focuses the tab that already shows it.
+    pub(super) fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        let set = self.set_mut()?;
+        set.tabs.get_mut(set.active)
+    }
+
+    /// Opens `path` in a file tab of the selected worktree, or focuses the tab that already
+    /// shows it.
     pub(super) fn open_file(
         &mut self,
         file: Location,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let open = self
-            .tabs
-            .iter()
-            .position(|tab| matches!(tab, Tab::File(tab) if *tab.view.read(cx).file() == file));
+        let Some(key) = self.current.clone() else {
+            return;
+        };
+        let open = self.set().and_then(|set| {
+            set.tabs
+                .iter()
+                .position(|tab| matches!(tab, Tab::File(tab) if *tab.view.read(cx).file() == file))
+        });
         if let Some(ix) = open {
             return self.select_tab(ix, window, cx);
         }
@@ -130,16 +210,20 @@ impl Workspace {
             this.files.update(cx, |files, cx| files.refresh(cx))
         });
         let id = self.next_pane_id();
-        self.tabs.push(Tab::File(FileTab {
+        let set = self.sets.entry(key).or_default();
+        set.tabs.push(Tab::File(FileTab {
             id,
             view,
             _subscriptions: vec![dirty, saved],
         }));
-        self.activate(self.tabs.len() - 1, cx);
+        set.activate(set.tabs.len() - 1);
         self.focus_active(window, cx);
     }
 
     pub(super) fn new_tab_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.current.clone() else {
+            return;
+        };
         let (project, choices) = self.sidebar.read(cx).choices();
         let workspace = cx.weak_entity();
         new_tab::open(
@@ -147,7 +231,7 @@ impl Workspace {
             cx,
             &project,
             choices,
-            &self.cwd,
+            &key.path,
             |_, _| None,
             move |launch, window, cx| {
                 workspace
@@ -157,34 +241,52 @@ impl Workspace {
         );
     }
 
-    /// A local shell in the selected worktree.
-    pub(super) fn shell_here(&self) -> Launch {
-        Launch {
-            location: Location {
-                host: Host::Local,
-                path: self.cwd.clone(),
-            },
-            path: self.cwd.clone(),
+    /// A shell in the selected worktree, local or remote.
+    pub(super) fn shell_here(&self) -> Option<Launch> {
+        let key = self.current.clone()?;
+        Some(Launch {
+            path: key.path.clone(),
+            location: key,
             agent: Agent::Shell,
-        }
-    }
-
-    pub(super) fn new_shell_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_tab(self.shell_here(), window, cx);
+        })
     }
 
     pub(super) fn split_shell(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
-        self.split_pane(axis, self.shell_here(), window, cx);
+        if let Some(launch) = self.shell_here() {
+            self.split_pane(axis, launch, window, cx);
+        }
     }
 
     pub(super) fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
-        // A hidden terminal that kept focus would keep eating keystrokes.
-        window.focus(&self.tabs[self.active].focus_handle(cx), cx);
-        if let Tab::File(tab) = &self.tabs[self.active] {
-            let file = tab.view.read(cx).file().clone();
-            self.files.update(cx, |files, cx| files.reveal(&file, cx));
+        // A hidden terminal that kept focus would keep eating keystrokes; with no tab, the
+        // workspace holds focus so its shortcuts still work.
+        match self.active_tab() {
+            Some(tab) => {
+                window.focus(&tab.focus_handle(cx), cx);
+                if let Tab::File(tab) = tab {
+                    let file = tab.view.read(cx).file().clone();
+                    self.files.update(cx, |files, cx| files.reveal(&file, cx));
+                }
+            }
+            None => window.focus(&self.focus, cx),
         }
         cx.notify();
+    }
+
+    /// Shows `worktree`'s tabs, or nothing when `None`; other worktrees keep running.
+    pub(super) fn switch_worktree(
+        &mut self,
+        worktree: Option<Location>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(worktree) = &worktree {
+            let worktree = worktree.clone();
+            self.files
+                .update(cx, |files, cx| files.set_worktree(worktree, cx));
+        }
+        self.current = worktree;
+        self.focus_active(window, cx);
     }
 
     pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,72 +300,74 @@ impl Workspace {
     }
 
     pub(super) fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix < self.tabs.len() {
-            self.activate(ix, cx);
+        if let Some(set) = self.set_mut()
+            && ix < set.tabs.len()
+        {
+            set.activate(ix);
             self.focus_active(window, cx);
         }
     }
 
-    /// Makes tab `ix` the active one: records it in the history and points the files panel
-    /// at its worktree, remote or not.
-    pub(super) fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.active = ix;
-        self.history.visit(self.tabs[ix].id());
-        if let Some(tab) = self.tabs[ix].panes() {
-            let launch = &tab.panes[&tab.focused].launch;
-            let worktree = Location {
-                host: launch.location.host.clone(),
-                path: launch.path.clone(),
-            };
-            self.files
-                .update(cx, |files, cx| files.set_worktree(worktree, cx));
-        }
-    }
-
-    /// Back or forward to the previous or next active tab.
+    /// Back or forward to the previous or next active tab of the selected worktree.
     pub(super) fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let id = if back {
-            self.history.back()
-        } else {
-            self.history.forward()
+        let Some(set) = self.set_mut() else {
+            return;
         };
-        if let Some(ix) = id.and_then(|id| self.tabs.iter().position(|t| t.id() == id)) {
-            self.activate(ix, cx);
+        let id = if back {
+            set.history.back()
+        } else {
+            set.history.forward()
+        };
+        if let Some(ix) = id.and_then(|id| set.tabs.iter().position(|t| t.id() == id)) {
+            set.activate(ix);
             self.focus_active(window, cx);
         }
     }
 
+    /// Closes tab `ix` of the selected worktree, asking first when that loses changes or a team.
     pub(super) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let teammates = match self.tabs.get(ix) {
-            None => return,
-            Some(Tab::File(tab)) if tab.view.read(cx).is_dirty() => {
+        let Some(tab) = self.set().and_then(|set| set.tabs.get(ix)) else {
+            return;
+        };
+        let id = tab.id();
+        let teammates = match tab {
+            Tab::File(tab) if tab.view.read(cx).is_dirty() => {
                 return self.save_then_close(tab.view.clone(), window, cx);
             }
-            Some(tab) => tab
+            tab => tab
                 .panes()
                 .map_or(0, |tab| tab.panes.values().map(|p| p.teammates(cx)).sum()),
         };
         self.end_team_then(teammates, window, cx, move |this, window, cx| {
-            this.close_tab_now(ix, window, cx)
+            this.close_tab_now(id, window, cx)
         });
     }
 
-    pub(super) fn close_tab_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.tabs.len() {
+    /// Closes tab `id` in whichever worktree holds it: a confirmation may outlive a switch.
+    pub(super) fn close_tab_now(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, ix)) = find_tab(&self.sets, id) else {
             return;
+        };
+        if let Some(set) = self.sets.get_mut(&key) {
+            set.remove(ix);
         }
-        let closed = self.tabs.remove(ix).id();
-        self.history.remove(closed);
-        // ponytail: closing the last tab opens a fresh shell instead of an empty state.
-        if self.tabs.is_empty() {
-            self.new_shell_tab(window, cx);
-        }
-        if ix < self.active {
-            self.active -= 1;
-        }
-        self.activate(self.active.min(self.tabs.len() - 1), cx);
         self.sync_agents(cx);
-        self.focus_active(window, cx);
+        if self.current.as_ref() == Some(&key) {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the focused pane of the active tab, or the tab when it holds a file.
+    pub(super) fn close_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.set() else {
+            return;
+        };
+        match set.active().map(Tab::panes) {
+            Some(Some(tab)) => self.close_pane(tab.focused, window, cx),
+            Some(None) => self.close_tab(set.active, window, cx),
+            None => {}
+        }
     }
 
     /// Closes pane `closing` of the active tab; the last pane of a tab closes the tab.
@@ -273,8 +377,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs[self.active].panes() else {
-            return self.close_tab(self.active, window, cx);
+        let Some(tab) = self.active_tab().and_then(Tab::panes) else {
+            return;
         };
         let teammates = tab.panes.get(&closing).map_or(0, |p| p.teammates(cx));
         self.end_team_then(teammates, window, cx, move |this, window, cx| {
@@ -282,18 +386,27 @@ impl Workspace {
         });
     }
 
+    /// Closes pane `closing` in whichever worktree holds it.
     pub(super) fn close_pane_now(
         &mut self,
         closing: PaneId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs[self.active].panes_mut() else {
+        let Some((key, tab)) = self.sets.iter_mut().find_map(|(key, set)| {
+            let tab = set
+                .tabs
+                .iter_mut()
+                .filter_map(Tab::panes_mut)
+                .find(|tab| tab.panes.contains_key(&closing))?;
+            Some((key.clone(), tab))
+        }) else {
             return;
         };
         let order = tab.layout.panes();
         let Some(layout) = tab.layout.clone().remove(closing) else {
-            return self.close_tab_now(self.active, window, cx);
+            let id = tab.id;
+            return self.close_tab_now(id, window, cx);
         };
         if tab.focused == closing {
             // Focus falls to the pane before the closed one, or the next if it was first.
@@ -303,6 +416,70 @@ impl Workspace {
         tab.layout = layout;
         tab.panes.remove(&closing);
         self.sync_agents(cx);
-        self.focus_active(window, cx);
+        if self.current.as_ref() == Some(&key) {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not a glob: gpui_kit's `test` macro would shadow the std one.
+    use super::{Agent, HashMap, Host, Layout, Location, PaneTab, Tab, TabSet, find_tab};
+
+    fn tab(id: usize) -> Tab {
+        Tab::Panes(PaneTab {
+            id,
+            agent: Agent::Shell,
+            layout: Layout::Pane(id),
+            panes: HashMap::new(),
+            splits: HashMap::new(),
+            focused: id,
+        })
+    }
+
+    fn set(ids: &[usize], active: usize) -> TabSet {
+        let mut set = TabSet {
+            tabs: ids.iter().copied().map(tab).collect(),
+            ..TabSet::default()
+        };
+        set.activate(active);
+        set
+    }
+
+    fn at(path: &str) -> Location {
+        Location {
+            host: Host::Local,
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn find_tab_should_search_every_worktree() {
+        let sets = HashMap::from([(at("/a"), set(&[1, 2], 0)), (at("/b"), set(&[3, 4], 0))]);
+        assert_eq!(find_tab(&sets, 4), Some((at("/b"), 1)));
+        assert_eq!(find_tab(&sets, 5), None);
+    }
+
+    #[test]
+    fn remove_should_keep_the_active_tab_when_an_earlier_one_closes() {
+        let mut set = set(&[1, 2, 3], 2);
+        set.remove(0);
+        assert_eq!(set.active().map(Tab::id), Some(3));
+    }
+
+    #[test]
+    fn remove_should_fall_back_to_the_previous_tab_when_the_last_active_one_closes() {
+        let mut set = set(&[1, 2, 3], 2);
+        set.remove(2);
+        assert_eq!(set.active().map(Tab::id), Some(2));
+    }
+
+    #[test]
+    fn remove_should_leave_no_active_tab_when_the_set_empties() {
+        let mut set = set(&[1], 0);
+        set.remove(0);
+        assert!(set.active().is_none() && !set.history.can_go_back());
     }
 }

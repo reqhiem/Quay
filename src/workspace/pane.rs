@@ -93,8 +93,7 @@ impl Workspace {
         let handle = view.focus_handle(cx);
         let focus = cx.on_focus_in(&handle, window, move |this, window, cx| {
             if let Some(tab) = this
-                .tabs
-                .iter_mut()
+                .all_tabs_mut()
                 .filter_map(Tab::panes_mut)
                 .find(|t| t.panes.contains_key(&id))
             {
@@ -148,8 +147,7 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let Ok(trackers) = this.update(cx, |this, _| {
-                    this.tabs
-                        .iter()
+                    this.all_tabs()
                         .filter_map(Tab::panes)
                         .flat_map(|tab| &tab.panes)
                         .filter(|(_, pane)| pane.exited.is_none())
@@ -174,8 +172,7 @@ impl Workspace {
                     let mut changed = false;
                     for (id, usage) in read {
                         let pane = this
-                            .tabs
-                            .iter_mut()
+                            .all_tabs_mut()
                             .filter_map(Tab::panes_mut)
                             .find_map(|tab| tab.panes.get_mut(&id));
                         if let Some(pane) = pane
@@ -204,8 +201,7 @@ impl Workspace {
     ) {
         let TerminalEvent::Exited(code) = event;
         let Some(pane) = self
-            .tabs
-            .iter_mut()
+            .all_tabs_mut()
             .filter_map(Tab::panes_mut)
             .find_map(|t| t.panes.get_mut(&id))
         else {
@@ -218,14 +214,15 @@ impl Workspace {
 
     /// Runs an exited pane of the active tab again, in place.
     pub(super) fn restart_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(old) = self.tabs[self.active]
-            .panes_mut()
+        let Some(old) = self
+            .active_tab_mut()
+            .and_then(Tab::panes_mut)
             .and_then(|tab| tab.panes.remove(&id))
         else {
             return;
         };
         let pane = self.new_pane(id, old.launch, window, cx);
-        if let Some(tab) = self.tabs[self.active].panes_mut() {
+        if let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) {
             tab.panes.insert(id, pane);
         }
         self.sync_agents(cx);
@@ -234,8 +231,7 @@ impl Workspace {
 
     /// Every pane with a program still running, with how many it runs.
     pub(super) fn live_panes<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Pane, usize)> {
-        self.tabs
-            .iter()
+        self.all_tabs()
             .filter_map(Tab::panes)
             .flat_map(|tab| tab.panes.values())
             .map(|pane| (pane, pane.running(cx)))
@@ -276,7 +272,7 @@ impl Workspace {
             )
     }
 
-    /// `45k · 23% · Σ 210k`; "—" for what no log tells.
+    /// `45k · 23% · Σ 210k`; "—" for what no log tells, and only the sum with no tab shown.
     pub(super) fn usage_label(&self) -> String {
         let tokens = |panes: &HashMap<PaneId, Pane>| {
             panes
@@ -284,14 +280,17 @@ impl Workspace {
                 .filter_map(|pane| pane.usage.map(|u| u.tokens))
                 .reduce(|a, b| a + b)
         };
-        let all = self.tabs.iter().filter_map(Tab::panes);
+        let all = self.all_tabs().filter_map(Tab::panes);
         let Some(total) = all
             .filter_map(|tab| tokens(&tab.panes))
             .reduce(|a, b| a + b)
         else {
             return "— tok".into();
         };
-        let tab = self.tabs.get(self.active).and_then(Tab::panes);
+        let Some(tab) = self.active_tab() else {
+            return format!("Σ {}", usage::short(total));
+        };
+        let tab = tab.panes();
         let here = tab.and_then(|tab| tokens(&tab.panes));
         let context = tab.and_then(|tab| tab.panes.get(&tab.focused)?.usage?.context);
         let here = here.map_or_else(|| "—".into(), usage::short);
