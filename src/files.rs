@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::project::{Host, Location};
+use crate::theme;
 
 actions!(files, [OpenSelected]);
 
@@ -336,23 +337,36 @@ pub fn icon_for(name: &str, is_folder: bool, expanded: bool) -> IconName {
             IconName::Folder
         };
     }
-    let name = name.to_ascii_lowercase();
-    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-    match (name.as_str(), ext) {
-        (_, "lock") | ("package-lock.json", _) => IconName::FileLock,
-        (".env" | ".editorconfig", _) | (_, "env") => IconName::FileCog,
-        (_, "sh" | "bash" | "zsh" | "fish") => IconName::FileTerminal,
+    let path = Path::new(name);
+    let ext = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
+    match (name, ext.as_deref()) {
+        ("Cargo.lock" | "package-lock.json", _) | (_, Some("lock")) => IconName::FileLock,
         (
             _,
-            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "java" | "kt"
-            | "swift" | "rb",
+            Some(
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "java"
+                | "kt" | "swift" | "rb",
+            ),
         ) => IconName::FileCode,
-        (_, "json" | "yaml" | "yml" | "toml") => IconName::FileBraces,
-        (_, "md" | "txt" | "rst") => IconName::FileText,
-        (_, "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico") => IconName::FileImage,
-        (_, "csv" | "tsv") => IconName::FileSpreadsheet,
-        (_, "zip" | "tar" | "gz") => IconName::FileArchive,
+        (_, Some("sh" | "bash" | "zsh" | "fish")) => IconName::FileTerminal,
+        (_, Some("json" | "yaml" | "yml" | "toml")) => IconName::FileBraces,
+        (_, Some("md" | "txt" | "rst")) => IconName::FileText,
+        (_, Some("png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico")) => IconName::FileImage,
+        (_, Some("csv" | "tsv")) => IconName::FileSpreadsheet,
+        (_, Some("zip" | "tar" | "gz")) => IconName::FileArchive,
+        _ if name.starts_with('.') => IconName::FileCog,
         _ => IconName::File,
+    }
+}
+
+pub fn icon_color(icon: IconName, cx: &App) -> Hsla {
+    match icon {
+        IconName::FileCode => gpui_kit::rgb(theme::ICON_CODE).into(),
+        IconName::FileImage => gpui_kit::rgb(theme::ICON_IMAGE).into(),
+        IconName::FileSpreadsheet => gpui_kit::rgb(theme::ICON_SHEET).into(),
+        _ => cx.theme().muted_foreground,
     }
 }
 
@@ -400,12 +414,10 @@ impl Render for FilesPanel {
                     let item = entry.item();
                     let letter = letters.get(&*item.id).copied();
                     let (panel, id) = (panel.clone(), item.id.clone());
-                    let chevron = if !entry.is_folder() {
-                        None
-                    } else if entry.is_expanded() {
-                        Some(IconName::ChevronDown)
+                    let chevron = if entry.is_expanded() {
+                        IconName::ChevronDown
                     } else {
-                        Some(IconName::ChevronRight)
+                        IconName::ChevronRight
                     };
                     let icon = icon_for(&item.label, entry.is_folder(), entry.is_expanded());
                     ListItem::new(ElementId::from(item.id.clone()))
@@ -425,14 +437,15 @@ impl Render for FilesPanel {
                             h_flex()
                                 .w_full()
                                 .gap_1p5()
-                                .when_some(chevron, |row, chevron| {
-                                    row.child(
-                                        Icon::new(chevron)
-                                            .size_4()
-                                            .text_color(theme.muted_foreground),
-                                    )
+                                .child(if entry.is_folder() {
+                                    Icon::new(chevron)
+                                        .size_4()
+                                        .text_color(theme.muted_foreground)
+                                        .into_any_element()
+                                } else {
+                                    div().size_4().flex_shrink_0().into_any_element()
                                 })
-                                .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
+                                .child(Icon::new(icon).size_4().text_color(icon_color(icon, cx)))
                                 .child(
                                     div()
                                         .flex_1()

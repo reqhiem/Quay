@@ -1,5 +1,5 @@
 use super::*;
-use crate::files::icon_for;
+use crate::files::{icon_color, icon_for};
 
 impl Workspace {
     /// Tab `ix` of the selected worktree.
@@ -75,7 +75,7 @@ impl Workspace {
                         Icon::new(icon)
                             .size_4()
                             .flex_shrink_0()
-                            .text_color(theme.muted_foreground),
+                            .text_color(icon_color(icon, cx)),
                     )
                     .child(div().min_w_0().truncate().child(label))
                 }

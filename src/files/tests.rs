@@ -62,14 +62,21 @@ fn icon_for_picks_by_extension_or_name() {
     assert_eq!(icon("main.rs"), IconName::FileCode);
     assert_eq!(icon("run.sh"), IconName::FileTerminal);
     assert_eq!(icon("Cargo.toml"), IconName::FileBraces);
+    assert_eq!(icon(".eslintrc.json"), IconName::FileBraces);
     assert_eq!(icon(".env"), IconName::FileCog);
     assert_eq!(icon(".editorconfig"), IconName::FileCog);
     assert_eq!(icon("README.MD"), IconName::FileText);
     assert_eq!(icon("logo.png"), IconName::FileImage);
     assert_eq!(icon("data.csv"), IconName::FileSpreadsheet);
     assert_eq!(icon("Cargo.lock"), IconName::FileLock);
+    assert_eq!(icon("yarn.lock"), IconName::FileLock);
     assert_eq!(icon("package-lock.json"), IconName::FileLock);
-    assert_eq!(icon("a.tar"), IconName::FileArchive);
+    assert_eq!(icon("x.tar.gz"), IconName::FileArchive);
+}
+
+#[test]
+fn icon_for_dot_folder_is_a_folder() {
+    assert_eq!(super::icon_for(".github", true, false), IconName::Folder);
 }
 
 #[test]
