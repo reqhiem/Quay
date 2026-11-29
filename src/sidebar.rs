@@ -139,7 +139,7 @@ impl ProjectsSidebar {
                 .collect(),
         });
         for l in 0..self.projects[p].locations.len() {
-            self.load(p, l, cx);
+            self.load(self.projects[p].locations[l].location.clone(), cx);
         }
     }
 
@@ -242,8 +242,18 @@ impl ProjectsSidebar {
         }
     }
 
-    fn load(&self, p: usize, l: usize, cx: &mut Context<Self>) {
-        let location = self.projects[p].locations[l].location.clone();
+    /// Where `location` is now: a removal shifts the positions of those after it.
+    fn find_location(&self, location: &Location) -> Option<(usize, usize)> {
+        self.projects.iter().enumerate().find_map(|(p, project)| {
+            let l = project
+                .locations
+                .iter()
+                .position(|state| state.location == *location)?;
+            Some((p, l))
+        })
+    }
+
+    fn load(&self, location: Location, cx: &mut Context<Self>) {
         let listed = location.clone();
         let task =
             cx.background_spawn(async move { worktree::list(&listed).map_err(|e| e.to_string()) });
@@ -289,6 +299,7 @@ impl ProjectsSidebar {
             _ => state.location.path.clone(),
         };
         let (host, location) = (host_name(&state.location.host), state.location.clone());
+        let listed = location.clone();
         let form = cx.new(|cx| NewWorktreeForm::new(host, location, repo, window, cx));
         cx.subscribe_in(
             &form,
@@ -298,7 +309,7 @@ impl ProjectsSidebar {
                 // Same as the SSH form: refocus or shortcuts go dead once the form's input is gone.
                 this.focus.focus(window, cx);
                 if event.created {
-                    this.load(p, l, cx);
+                    this.load(listed.clone(), cx);
                 }
                 cx.notify();
             },
@@ -338,10 +349,10 @@ impl ProjectsSidebar {
                 match (event.added.clone(), p) {
                     (Some(location), Some(p)) => {
                         this.projects[p].locations.push(LocationState {
-                            location,
+                            location: location.clone(),
                             worktrees: Load::Loading,
                         });
-                        this.load(p, this.projects[p].locations.len() - 1, cx);
+                        this.load(location, cx);
                         this.save(cx);
                     }
                     (Some(location), None) => {
@@ -394,13 +405,14 @@ impl ProjectsSidebar {
                 format!("{path} on {host} leaves the project. Nothing on {host} is deleted."),
             )
         };
+        let removed = location.clone();
         let dialog = cx.new(|cx| LocationDialog {
             focus: cx.focus_handle(),
             body: body.into(),
             tabs,
         });
         cx.subscribe(&dialog, move |this, _, _: &Confirmed, cx| {
-            this.drop_location(p, l, cx)
+            this.drop_location(&removed, cx)
         })
         .detach();
         // The dialog hands focus back to whatever held it when it opened; the menu that opened
@@ -441,7 +453,10 @@ impl ProjectsSidebar {
         });
     }
 
-    fn drop_location(&mut self, p: usize, l: usize, cx: &mut Context<Self>) {
+    fn drop_location(&mut self, location: &Location, cx: &mut Context<Self>) {
+        let Some((p, l)) = self.find_location(location) else {
+            return;
+        };
         // Open forms address locations by position, which this shifts.
         self.creating = None;
         self.adding_ssh = None;
@@ -477,19 +492,17 @@ impl ProjectsSidebar {
     /// Counts the worktree's uncommitted changes in the background, then asks for confirmation.
     fn remove_worktree(
         &mut self,
-        p: usize,
-        l: usize,
+        location: Location,
         worktree: Worktree,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let location = self.projects[p].locations[l].location.clone();
-        let path = worktree.path.clone();
-        let task = cx.background_spawn(async move { worktree::uncommitted(&location, &path).ok() });
+        let (counted, path) = (location.clone(), worktree.path.clone());
+        let task = cx.background_spawn(async move { worktree::uncommitted(&counted, &path).ok() });
         cx.spawn_in(window, async move |this, cx| {
             let changes = task.await;
             this.update_in(cx, |this, window, cx| {
-                this.confirm_remove(p, l, worktree, changes, window, cx)
+                this.confirm_remove(location, worktree, changes, window, cx)
             })
             .ok();
         })
@@ -498,22 +511,17 @@ impl ProjectsSidebar {
 
     fn confirm_remove(
         &mut self,
-        p: usize,
-        l: usize,
+        location: Location,
         worktree: Worktree,
         changes: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // The location may have been removed while its changes were being counted.
-        let Some(location) = self
-            .projects
-            .get(p)
-            .and_then(|p| p.locations.get(l))
-            .map(|state| state.location.clone())
-        else {
+        if self.find_location(&location).is_none() {
             return;
-        };
+        }
+        let listed = location.clone();
         let host = host_name(&location.host);
         let name = worktree_label(&worktree);
         let title: SharedString = format!("Remove worktree {name} on {host}?").into();
@@ -537,8 +545,11 @@ impl ProjectsSidebar {
         });
         cx.subscribe(&dialog, move |this, _, _: &Removed, cx| {
             // Don't leave the files panel on a deleted directory: fall back to the main checkout.
+            let state = this
+                .find_location(&listed)
+                .map(|(p, l)| &this.projects[p].locations[l]);
             if this.selected.as_ref() == Some(&selected)
-                && let Load::Loaded(list) = &this.projects[p].locations[l].worktrees
+                && let Some(Load::Loaded(list)) = state.map(|state| &state.worktrees)
                 && let Some(main) = list.first()
             {
                 let main = Location {
@@ -547,7 +558,7 @@ impl ProjectsSidebar {
                 };
                 this.select(Some(main), cx);
             }
-            this.load(p, l, cx);
+            this.load(listed.clone(), cx);
         })
         .detach();
         // Enter must never remove: it cancels, and only the button or Ctrl+Enter removes.

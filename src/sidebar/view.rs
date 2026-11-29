@@ -347,17 +347,21 @@ impl Render for ProjectsSidebar {
                                     move |this, _, _, cx| this.select(Some(key.clone()), cx),
                                 ));
                             rows.push(if removable {
-                                let (sidebar, w) = (cx.entity().downgrade(), w.clone());
+                                let (sidebar, w, location) =
+                                    (cx.entity().downgrade(), w.clone(), loc.clone());
                                 item.context_menu(move |menu, _, _| {
-                                    let (sidebar, w) = (sidebar.clone(), w.clone());
+                                    let (sidebar, w, location) =
+                                        (sidebar.clone(), w.clone(), location.clone());
                                     menu.item(
                                         PopupMenuItem::new("Remove worktree…")
                                             .icon(IconName::Trash)
                                             .on_click(move |_, window, cx| {
-                                                let w = w.clone();
+                                                let (w, location) = (w.clone(), location.clone());
                                                 sidebar
                                                     .update(cx, |this, cx| {
-                                                        this.remove_worktree(p, l, w, window, cx)
+                                                        this.remove_worktree(
+                                                            location, w, window, cx,
+                                                        )
                                                     })
                                                     .ok();
                                             }),
