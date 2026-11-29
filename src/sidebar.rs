@@ -29,8 +29,10 @@ pub fn init(cx: &mut App) {
 use crate::worktree;
 
 mod forms;
+mod remove;
 
 use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
+use remove::{Confirmed, LocationDialog, RemoveDialog, Removed};
 
 /// Emitted when the user picks a worktree. Only local worktrees can be browsed for now,
 /// so subscribers should check [`host`](Self::host).
@@ -520,141 +522,6 @@ fn worktree_label(w: &Worktree) -> String {
     w.branch
         .clone()
         .unwrap_or_else(|| w.head.chars().take(7).collect())
-}
-
-struct Removed;
-
-/// Body of the remove confirmation: what is deleted, what is lost, and the branch option.
-struct RemoveDialog {
-    focus: FocusHandle,
-    host: String,
-    location: Location,
-    path: PathBuf,
-    branch: Option<String>,
-    changes: usize,
-    /// Set once the user has seen that uncommitted changes would be discarded.
-    force: bool,
-    delete_branch: bool,
-    error: Option<String>,
-    busy: bool,
-}
-
-impl EventEmitter<Removed> for RemoveDialog {}
-
-impl RemoveDialog {
-    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
-        self.error = None;
-        cx.notify();
-        let (location, path, force) = (self.location.clone(), self.path.clone(), self.force);
-        let branch = self.branch.clone().filter(|_| self.delete_branch);
-        let task = cx.background_spawn(async move {
-            worktree::remove(&location, &path, force).map_err(|e| e.to_string())?;
-            // The worktree is gone by now, so a branch failure is reported separately.
-            Ok::<_, String>(branch.and_then(|b| worktree::delete_branch(&location, &b).err()))
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            this.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                match result {
-                    Ok(branch_error) => {
-                        cx.emit(Removed);
-                        window.close_dialog(cx);
-                        if let Some(e) = branch_error {
-                            let message = format!(
-                                "Removed the worktree, but couldn't delete its branch: {e}"
-                            );
-                            window.push_notification(Notification::error(message), cx);
-                        }
-                    }
-                    Err(e) if !this.force && e.contains("--force") => {
-                        this.force = true;
-                        this.error = Some(format!("{e}. Remove again to discard them."));
-                    }
-                    Err(e) => this.error = Some(e),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-}
-
-impl Render for RemoveDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let n = self.changes;
-        v_flex()
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &ConfirmRemove, window, cx| this.remove(window, cx)))
-            .gap_3()
-            .child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(match self.location.host {
-                        Host::Local => format!(
-                            "Deletes the checkout at {}. Commits on the branch stay in the repository.",
-                            self.path.display()
-                        ),
-                        Host::Ssh(_) => format!(
-                            "Runs git worktree remove on {} over SSH and deletes {}. Commits on the branch stay in the repository.",
-                            self.host,
-                            self.path.display()
-                        ),
-                    }),
-            )
-            .when(n > 0, |this| {
-                this.child(Alert::warning(
-                    "uncommitted",
-                    format!(
-                        "{n} uncommitted {} on {} will be lost.",
-                        if n == 1 { "change" } else { "changes" },
-                        self.host
-                    ),
-                ))
-            })
-            .children(self.error.clone().map(|e| Alert::error("remove-error", e)))
-            .children(self.branch.clone().map(|branch| {
-                Checkbox::new("delete-branch")
-                    .checked(self.delete_branch)
-                    .label(format!("Also delete branch {branch} on {}", self.host))
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.delete_branch = *checked;
-                        cx.notify();
-                    }))
-            }))
-    }
-}
-
-struct Confirmed;
-
-/// Body of the location remove confirmation.
-struct LocationDialog {
-    focus: FocusHandle,
-    body: SharedString,
-}
-
-impl EventEmitter<Confirmed> for LocationDialog {}
-
-impl LocationDialog {
-    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(Confirmed);
-        window.close_dialog(cx);
-    }
-}
-
-impl Render for LocationDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &ConfirmRemove, window, cx| this.confirm(window, cx)))
-            .text_color(cx.theme().muted_foreground)
-            .child(self.body.clone())
-    }
 }
 
 fn host_name(host: &Host) -> String {
