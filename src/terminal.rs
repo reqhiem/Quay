@@ -4,6 +4,7 @@ use std::{
     fs::File,
     future::{Future, poll_fn},
     io::{self, Read, Write},
+    ops::Range,
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     pin::Pin,
@@ -127,13 +128,17 @@ impl TerminalView {
 
     fn paste(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let bracketed = self
-                .emulator
-                .term
-                .mode()
-                .contains(TermMode::BRACKETED_PASTE);
-            self.input(&paste_bytes(&text, bracketed), cx);
+            self.paste_text(&text, cx);
         }
+    }
+
+    fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let bracketed = self
+            .emulator
+            .term
+            .mode()
+            .contains(TermMode::BRACKETED_PASTE);
+        self.input(&paste_bytes(text, bracketed), cx);
     }
 
     /// What the user types or pastes: it brings the view back to the newest output.
@@ -250,6 +255,95 @@ impl Focusable for TerminalView {
     }
 }
 
+/// Typed text, including dead-key and IME compositions, arrives here as committed text.
+/// The terminal holds no editable text of its own, so ranges are ignored and pre-edit text
+/// is not drawn.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = item.text() {
+            self.paste_text(&text, cx);
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Platforms also commit empty text when they clear a composition.
+        if !text.is_empty() {
+            self.input(text.as_bytes(), cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    /// The cursor cell, so the IME candidate window opens next to it.
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let term = &self.emulator.term;
+        let cursor = term.grid().cursor.point;
+        let row = cursor.line.0 + term.grid().display_offset() as i32;
+        let at = point(
+            self.cell.width * cursor.column.0 as f32,
+            self.cell.height * row as f32,
+        );
+        Some(Bounds::new(self.origin + at, self.cell))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -267,6 +361,7 @@ impl Render for TerminalView {
         let cell = size(cell_width, (font_size * 1.3).round());
         self.cell = cell;
         let view = cx.entity();
+        let focus = self.focus.clone();
 
         div()
             .size_full()
@@ -281,6 +376,11 @@ impl Render for TerminalView {
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, cx| {
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, view.clone()),
+                            cx,
+                        );
                         let cols = ((bounds.size.width / cell.width) as usize).max(2);
                         let rows = ((bounds.size.height / cell.height) as usize).max(1);
                         let frame = view.update(cx, |view, _| {
@@ -693,7 +793,9 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         // Ctrl+Shift+letter is left to the app (copy, paste, inspector), as in most terminals.
         _ if held.control && held.shift => return None,
         _ if held.control => vec![control(key)?],
-        _ => keystroke.key_char.clone()?.into_bytes(),
+        _ if held.alt => keystroke.key_char.clone()?.into_bytes(),
+        // Text goes through the input handler instead, which also gets dead keys and IME commits.
+        _ => return None,
     };
     // Alt as Meta: xterm's ESC prefix.
     if held.alt {
@@ -730,14 +832,16 @@ fn control(key: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, io::Read, path::Path, rc::Rc, thread, time::Duration};
+    use std::{cell::RefCell, io::Read, path::Path, rc::Rc, sync::Mutex, thread, time::Duration};
 
     use alacritty_terminal::{
         grid::Dimensions,
         index::{Column, Line, Point, Side},
         selection::{Selection, SelectionType},
     };
-    use gpui_kit::{AppContext as _, Keystroke, WindowOptions, WindowingRequest, px, size};
+    use gpui_kit::{
+        AppContext as _, Keystroke, Modifiers, WindowOptions, WindowingRequest, px, size,
+    };
 
     // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
     use super::{Emulator, TerminalView, key_bytes, paste_bytes, spawn, window_size, writer};
@@ -814,6 +918,17 @@ mod tests {
         assert_eq!(sent("ctrl-shift-c", false), None);
         assert_eq!(sent("up", false), Some(b"\x1b[A".to_vec()));
         assert_eq!(sent("up", true), Some(b"\x1bOA".to_vec()));
+        let with_text = |modifiers, text: &str| Keystroke {
+            modifiers,
+            key: text.into(),
+            key_char: Some(text.into()),
+        };
+        // Plain text is left to the input handler; Alt as Meta still prefixes ESC.
+        assert_eq!(key_bytes(&with_text(Modifiers::none(), "a"), false), None);
+        assert_eq!(
+            key_bytes(&with_text(Modifiers::alt(), "a"), false),
+            Some(b"\x1ba".to_vec())
+        );
     }
 
     #[test]
@@ -858,11 +973,12 @@ mod tests {
         assert!(screen_text(&emulator).starts_with("hidden"));
     }
 
-    /// The whole view on a headless GPUI app: real PTY, reader thread and pump.
-    #[test]
-    fn pump_keeps_feeding_after_alt_screen_and_open_sync() {
-        let script = "printf '\\033[?1049h\\033[?1hALT'; sleep 0.2; printf '\\033[?1l\\033[?1049l'; \
-                      echo after; printf '\\033[?2026hsynced'; sleep 5";
+    /// Runs `script` in the whole view on a headless GPUI app (real PTY, reader thread, pump,
+    /// key dispatch), types `keys`, and returns the grid once `done` holds or time runs out.
+    fn headless(script: &str, keys: Vec<Keystroke>, done: fn(&str) -> bool) -> String {
+        // One GPUI app at a time per process.
+        static APP: Mutex<()> = Mutex::new(());
+        let _app = APP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let argv = ["/bin/sh", "-c", script].map(String::from).to_vec();
         let shown = Rc::new(RefCell::new(String::new()));
         let seen = Rc::clone(&shown);
@@ -870,20 +986,27 @@ mod tests {
             .with_windowing(WindowingRequest::Headless)
             .run(move |cx| {
                 gpui_kit::init(cx);
-                let (_, view) =
+                let (window, view) =
                     gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                         cx.new(|cx| TerminalView::new("/".into(), Some(argv), window, cx))
                     })
                     .expect("headless window");
                 cx.spawn(async move |cx| {
-                    for _ in 0..60 {
+                    for tick in 0..60 {
                         cx.background_executor()
                             .timer(Duration::from_millis(50))
                             .await;
+                        if tick == 2 {
+                            for key in &keys {
+                                let _ = cx.update_window(window, |_, window, cx| {
+                                    window.dispatch_keystroke(key.clone(), cx)
+                                });
+                            }
+                        }
                         let text = cx.update(|cx| screen_text(&view.read(cx).emulator));
-                        let done = text.contains("after") && text.contains("synced");
+                        let finished = done(&text);
                         *seen.borrow_mut() = text;
-                        if done {
+                        if finished {
                             break;
                         }
                     }
@@ -891,11 +1014,43 @@ mod tests {
                 })
                 .detach();
             });
-        let text = shown.borrow();
+        shown.take()
+    }
+
+    #[test]
+    fn pump_keeps_feeding_after_alt_screen_and_open_sync() {
+        let text = headless(
+            "printf '\\033[?1049h\\033[?1hALT'; sleep 0.2; printf '\\033[?1l\\033[?1049l'; \
+             echo after; printf '\\033[?2026hsynced'; sleep 5",
+            Vec::new(),
+            |text| text.contains("after") && text.contains("synced"),
+        );
         assert!(
             text.contains("after") && text.contains("synced"),
             "grid: {text:?}"
         );
         assert!(!text.contains("ALT"), "alt screen not restored: {text:?}");
+    }
+
+    #[test]
+    fn typed_and_composed_text_reaches_the_child_once() {
+        let typed = |key: &str, text: &str| Keystroke {
+            modifiers: Modifiers::default(),
+            key: key.into(),
+            key_char: Some(text.into()),
+        };
+        // A dead-key composition arrives as one keystroke carrying the composed text.
+        let keys = vec![
+            typed("a", "a"),
+            typed("aacute", "á"),
+            typed("ntilde", "ñ"),
+            Keystroke::parse("enter").expect("keystroke"),
+        ];
+        let text = headless(
+            "stty -echo; read -r line; echo \"[$line]\"; sleep 5",
+            keys,
+            |text| text.contains(']'),
+        );
+        assert!(text.contains("[aáñ]"), "grid: {text:?}");
     }
 }
