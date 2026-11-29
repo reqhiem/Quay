@@ -160,17 +160,13 @@ impl ProjectsSidebar {
             .sum()
     }
 
-    /// The loaded worktree `key` names, in any project.
+    /// The last listed worktree `key` names, in any project.
     pub fn worktree(&self, key: &Location) -> Option<&Worktree> {
         self.projects
             .iter()
             .flat_map(|p| &p.locations)
             .filter(|l| l.location.host == key.host)
-            .filter_map(|l| match &l.worktrees {
-                Load::Loaded(list) => Some(list),
-                _ => None,
-            })
-            .flatten()
+            .flat_map(|l| &l.known)
             .find(|w| w.path == key.path)
     }
 

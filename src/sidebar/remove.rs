@@ -340,19 +340,18 @@ impl ProjectsSidebar {
             busy: false,
         });
         cx.subscribe(&dialog, move |this, _, _: &Removed, cx| {
-            // Don't leave the files panel on a deleted directory: fall back to the main checkout.
-            let state = this
-                .find_location(&listed)
-                .map(|(p, l)| &this.projects[p].locations[l]);
-            if this.selected.as_ref() == Some(&selected)
-                && let Some(Load::Loaded(list)) = state.map(|state| &state.worktrees)
-                && let Some(main) = list.first()
-            {
-                let main = Location {
+            if let Some((p, l)) = this.find_location(&listed) {
+                let known = &mut this.projects[p].locations[l].known;
+                // A failed reload must not bring the deleted worktree back.
+                known.retain(|w| w.path != selected.path);
+                let main = known.first().map(|w| Location {
                     host: selected.host.clone(),
-                    path: main.path.clone(),
-                };
-                this.select(Some(main), cx);
+                    path: w.path.clone(),
+                });
+                // Don't leave the files panel on a deleted directory: fall back to the main checkout.
+                if this.selected.as_ref() == Some(&selected) && main.is_some() {
+                    this.select(main, cx);
+                }
             }
             this.load(listed.clone(), cx);
         })
