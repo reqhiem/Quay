@@ -12,7 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, Session};
 use crate::project::{Host, Location};
 
 /// What the dialog asks the workspace to open.
@@ -26,9 +26,9 @@ pub struct Launch {
 
 impl Launch {
     /// The argv for `TerminalView::new`; `None` runs the local `$SHELL`.
-    pub fn command(&self, session_id: Option<&str>) -> Option<Vec<String>> {
+    pub fn command(&self, session: Option<Session>) -> Option<Vec<String>> {
         self.agent
-            .command(&self.location, &self.path, session_id, self.yolo)
+            .command(&self.location, &self.path, session, self.yolo)
     }
 
     /// The local directory for `TerminalView::new`: `path` itself only exists locally,

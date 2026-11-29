@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::Session;
 
 /// A pane's content: one terminal, or a whole Claude Code team in tmux.
 pub(super) enum PaneView {
@@ -36,6 +37,24 @@ pub(super) struct Pane {
 }
 
 impl Pane {
+    pub(super) fn saved(&self) -> SavedPane {
+        let session = (self.launch.agent == Agent::ClaudeCode)
+            .then(|| {
+                self.tracker
+                    .as_ref()?
+                    .lock()
+                    .ok()?
+                    .session()
+                    .map(String::from)
+            })
+            .flatten();
+        SavedPane {
+            agent: self.launch.agent,
+            session,
+            yolo: self.launch.yolo,
+        }
+    }
+
     /// Teammates still running in the pane's team, if it holds one.
     pub(super) fn teammates(&self, cx: &App) -> usize {
         match &self.view {
@@ -81,24 +100,32 @@ impl Workspace {
         &mut self,
         id: PaneId,
         launch: Launch,
+        resume: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Pane {
-        // A fresh one each start: Claude refuses a session id it already has a log for.
-        let tracker = Tracker::new(&launch);
-        let session_id = tracker.as_ref().and_then(Tracker::session_id);
+        let resumed = resume.and_then(|id| Tracker::resume(&launch, &id));
+        let resuming = resumed.is_some();
+        // A fresh id each new start: Claude refuses one it already has a log for.
+        let tracker = resumed.or_else(|| Tracker::new(&launch));
+        let session = tracker.as_ref().and_then(Tracker::session_id).map(|id| {
+            if resuming {
+                Session::Resume(id)
+            } else {
+                Session::Start(id)
+            }
+        });
         // The view takes focus itself on creation.
-        let view =
-            match launch.agent {
-                // ponytail: a remote team needs tmux 3.2+ on the host and isn't checked for it.
-                Agent::ClaudeTeams => {
-                    let command = teams::command(&launch, session_id);
-                    PaneView::Team(cx.new(|cx| TeamsView::new(command, window, cx)))
-                }
-                _ => PaneView::Terminal(cx.new(|cx| {
-                    TerminalView::new(launch.cwd(), launch.command(session_id), window, cx)
-                })),
-            };
+        let view = match launch.agent {
+            // ponytail: a remote team needs tmux 3.2+ on the host and isn't checked for it.
+            Agent::ClaudeTeams => {
+                let command = teams::command(&launch, session);
+                PaneView::Team(cx.new(|cx| TeamsView::new(command, window, cx)))
+            }
+            _ => PaneView::Terminal(
+                cx.new(|cx| TerminalView::new(launch.cwd(), launch.command(session), window, cx)),
+            ),
+        };
         let handle = view.focus_handle(cx);
         let focus = cx.on_focus_in(&handle, window, move |this, window, cx| {
             if let Some(tab) = this
@@ -194,6 +221,7 @@ impl Workspace {
                         }
                     }
                     if changed {
+                        this.save_tabs(cx);
                         cx.notify();
                     }
                 });
@@ -232,7 +260,7 @@ impl Workspace {
         else {
             return;
         };
-        let pane = self.new_pane(id, old.launch, window, cx);
+        let pane = self.new_pane(id, old.launch, None, window, cx);
         if let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) {
             tab.panes.insert(id, pane);
         }

@@ -97,6 +97,33 @@ impl Tracker {
         })
     }
 
+    pub fn resume(launch: &Launch, id: &str) -> Option<Self> {
+        if launch.agent != Agent::ClaudeCode || launch.location.host != Host::Local {
+            return None;
+        }
+        // `claude --resume` fails when the session's log is gone.
+        let file = claude_log(id)?;
+        issue(id);
+        Some(Self {
+            find: Find::Claude {
+                id: id.into(),
+                follows_clear: true,
+                listed: None,
+            },
+            started: SystemTime::now(),
+            file: Some(file),
+            offset: 0,
+            log: Log::Claude(Claude::default()),
+        })
+    }
+
+    pub fn session(&self) -> Option<&str> {
+        match &self.find {
+            Find::Claude { .. } => self.file.as_ref()?.file_stem()?.to_str(),
+            Find::Codex { .. } => None,
+        }
+    }
+
     /// The id to start Claude Code with.
     pub fn session_id(&self) -> Option<&str> {
         match &self.find {
@@ -144,14 +171,7 @@ impl Tracker {
                 follows_clear,
                 listed,
             } => match &self.file {
-                None => {
-                    let name = format!("{id}.jsonl");
-                    fs::read_dir(claude_home().join("projects"))
-                        .ok()?
-                        .flatten()
-                        .map(|dir| dir.path().join(&name))
-                        .find(|path| path.exists())
-                }
+                None => claude_log(id),
                 Some(current) if *follows_clear => {
                     let mtime = modified(current.parent()?)?;
                     if listed.replace(mtime) == Some(mtime) {
@@ -222,10 +242,23 @@ fn session_id() -> String {
         &hex[16..20],
         &hex[20..]
     );
-    if let Ok(mut issued) = ISSUED.lock() {
-        issued.push(id.clone());
-    }
+    issue(&id);
     id
+}
+
+fn issue(id: &str) {
+    if let Ok(mut issued) = ISSUED.lock() {
+        issued.push(id.to_owned());
+    }
+}
+
+fn claude_log(id: &str) -> Option<PathBuf> {
+    let name = format!("{id}.jsonl");
+    fs::read_dir(claude_home().join("projects"))
+        .ok()?
+        .flatten()
+        .map(|dir| dir.path().join(&name))
+        .find(|path| path.exists())
 }
 
 fn home() -> PathBuf {

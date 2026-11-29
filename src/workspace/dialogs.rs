@@ -81,6 +81,7 @@ impl Workspace {
     /// Whether the window may close now. With unsaved file tabs it asks first, and its
     /// Save all and Discard buttons close the window themselves.
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_tabs(cx);
         let dirty: Vec<_> = self
             .all_tabs()
             .filter_map(|tab| match tab {

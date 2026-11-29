@@ -1,6 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -168,28 +169,29 @@ pub struct Worktree {
     pub head: String,
 }
 
-/// `$XDG_CONFIG_HOME/quay/projects.json`, defaulting to `~/.config`.
-fn projects_file() -> Option<PathBuf> {
+/// `$XDG_CONFIG_HOME/quay/{name}`, defaulting to `~/.config`.
+pub fn config_file(name: &str) -> Option<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
-    Some(config.join("quay/projects.json"))
+    Some(config.join("quay").join(name))
 }
 
 /// The saved projects; empty when none were saved yet.
 pub fn load() -> Vec<Project> {
-    projects_file().map_or_else(Vec::new, |file| load_from(&file))
+    config_file("projects.json").map_or_else(Vec::new, |file| load_from(&file))
 }
 
 pub fn save(projects: &[Project]) -> io::Result<()> {
-    let file = projects_file().ok_or_else(|| io::Error::other("no config directory"))?;
+    let file =
+        config_file("projects.json").ok_or_else(|| io::Error::other("no config directory"))?;
     save_to(&file, projects)
 }
 
-fn load_from(file: &Path) -> Vec<Project> {
+pub fn load_from<T: DeserializeOwned + Default>(file: &Path) -> T {
     let Ok(text) = std::fs::read_to_string(file) else {
-        return Vec::new();
+        return T::default();
     };
     serde_json::from_str(&text).unwrap_or_else(|err| {
         // Keep the unreadable file instead of overwriting it on the next save.
@@ -200,11 +202,11 @@ fn load_from(file: &Path) -> Vec<Project> {
             backup.display()
         );
         let _ = std::fs::rename(file, backup);
-        Vec::new()
+        T::default()
     })
 }
 
-fn save_to(file: &Path, projects: &[Project]) -> io::Result<()> {
+pub fn save_to<T: Serialize + ?Sized>(file: &Path, value: &T) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -212,7 +214,7 @@ fn save_to(file: &Path, projects: &[Project]) -> io::Result<()> {
     let tmp = file.with_extension("json.tmp");
     std::fs::write(
         &tmp,
-        serde_json::to_vec_pretty(projects).map_err(io::Error::other)?,
+        serde_json::to_vec_pretty(value).map_err(io::Error::other)?,
     )?;
     std::fs::rename(tmp, file)
 }
@@ -225,7 +227,7 @@ mod tests {
     fn projects_round_trip_and_bad_files_are_kept() {
         let dir = std::env::temp_dir().join(format!("quay-projects-{}", std::process::id()));
         let file = dir.join("quay/projects.json");
-        assert!(load_from(&file).is_empty());
+        assert!(load_from::<Vec<Project>>(&file).is_empty());
 
         let mut remote = Project::local("/srv/app".into());
         remote.locations.push(Location {
@@ -233,12 +235,12 @@ mod tests {
             path: "/home/me/app".into(),
         });
         save_to(&file, &[remote]).unwrap();
-        let loaded = load_from(&file);
+        let loaded: Vec<Project> = load_from(&file);
         assert_eq!(loaded[0].name, "app");
         assert_eq!(loaded[0].locations[1].host, Host::Ssh("box".into()));
 
         std::fs::write(&file, "not json").unwrap();
-        assert!(load_from(&file).is_empty());
+        assert!(load_from::<Vec<Project>>(&file).is_empty());
         assert!(file.with_extension("json.bak").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }

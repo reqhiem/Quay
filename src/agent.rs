@@ -2,6 +2,7 @@ use std::path::Path;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, Hsla, rgb};
+use serde::{Deserialize, Serialize};
 
 use crate::project::{Host, Location};
 use crate::terminal::shell;
@@ -9,13 +10,20 @@ use crate::theme::ANSI;
 use crate::worktree::remote_path;
 
 /// In the order of the new-tab picker (keys 1-5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Agent {
     ClaudeCode,
     ClaudeTeams,
     Codex,
     Antigravity,
     Shell,
+}
+
+#[derive(Clone, Copy)]
+pub enum Session<'a> {
+    Start(&'a str),
+    Resume(&'a str),
 }
 
 impl Agent {
@@ -109,22 +117,21 @@ impl Agent {
     /// The argv for a terminal pane, `None` to run the local `$SHELL` in the pane's cwd.
     /// `path` is a path on `location`'s host. Agents run through the login shell so PATH and
     /// version managers apply; the agent exiting ends the pane, which offers Restart.
-    /// `session_id` starts Claude Code under that id, so its log can be found.
     /// ponytail: a remote `~` is not expanded, and the remote login shell must accept `&&`.
     pub fn command(
         self,
         location: &Location,
         path: &Path,
-        session_id: Option<&str>,
+        session: Option<Session>,
         yolo: bool,
     ) -> Option<Vec<String>> {
         match &location.host {
-            Host::Local => Some(vec![shell(), "-lic".into(), self.inner(session_id, yolo)?]),
+            Host::Local => Some(vec![shell(), "-lic".into(), self.inner(session, yolo)?]),
             Host::Ssh(dest) => {
                 let remote = format!(
                     "cd {} && {}",
                     remote_path(&path.to_string_lossy()),
-                    self.run(session_id, yolo)
+                    self.run(session, yolo)
                 );
                 Some(["ssh", "-t", "--", dest, &remote].map(String::from).into())
             }
@@ -140,7 +147,7 @@ impl Agent {
         location: &Location,
         path: &Path,
         session: &str,
-        session_id: Option<&str>,
+        claude: Option<Session>,
         yolo: bool,
     ) -> Vec<String> {
         let tmux = ["tmux", "-L", "quay", "-f", "/dev/null", "-C", "new-session"];
@@ -151,7 +158,7 @@ impl Agent {
         let dir = path.to_string_lossy();
         match &location.host {
             Host::Local => {
-                let run = self.command(location, path, session_id, yolo);
+                let run = self.command(location, path, claude, yolo);
                 let run = run.unwrap_or_else(|| vec![shell(), "-l".into()]);
                 let start = ["-c".into(), dir.into_owned(), "--".into()];
                 tmux.chain(start).chain(run).collect()
@@ -162,7 +169,7 @@ impl Agent {
                     "cd {} && exec {} {}",
                     remote_path(&dir),
                     tmux.join(" "),
-                    quote(&self.run(session_id, yolo))
+                    quote(&self.run(claude, yolo))
                 );
                 ["ssh", "-T", "--", dest, &remote].map(String::from).into()
             }
@@ -170,20 +177,22 @@ impl Agent {
     }
 
     /// The agent's line, replacing the login shell once PATH is set up.
-    fn inner(self, session_id: Option<&str>, yolo: bool) -> Option<String> {
+    fn inner(self, session: Option<Session>, yolo: bool) -> Option<String> {
         let mut line = format!("exec {}", self.line()?);
         if let Some(flag) = self.yolo_flag().filter(|_| yolo) {
             line = format!("{line} {flag}");
         }
-        if let Some(id) = session_id.filter(|_| self.program() == "claude") {
-            line = format!("{line} --session-id {id}");
+        match session.filter(|_| self.program() == "claude") {
+            Some(Session::Start(id)) => line = format!("{line} --session-id {id}"),
+            Some(Session::Resume(id)) => line = format!("{line} --resume {id}"),
+            None => {}
         }
         Some(line)
     }
 
     /// The agent, or a shell, through the remote login shell.
-    fn run(self, session_id: Option<&str>, yolo: bool) -> String {
-        match self.inner(session_id, yolo) {
+    fn run(self, session: Option<Session>, yolo: bool) -> String {
+        match self.inner(session, yolo) {
             Some(inner) => format!(r#"exec "$SHELL" -lic {}"#, quote(&inner)),
             None => r#"exec "$SHELL" -l"#.into(),
         }
@@ -301,14 +310,23 @@ mod tests {
     #[test]
     fn command_should_pass_the_session_id_to_claude_only() {
         let local = at(Host::Local);
-        let claude = Agent::ClaudeCode.command(&local, Path::new("/w"), Some("abc"), true);
+        let claude =
+            Agent::ClaudeCode.command(&local, Path::new("/w"), Some(Session::Start("abc")), true);
         assert_eq!(
             claude.unwrap()[2],
             "exec claude --dangerously-skip-permissions --session-id abc"
         );
-        let teams = Agent::ClaudeTeams.command(&local, Path::new("/w"), Some("abc"), true);
+        let teams =
+            Agent::ClaudeTeams.command(&local, Path::new("/w"), Some(Session::Start("abc")), true);
         assert!(teams.unwrap()[2].ends_with("}}' --dangerously-skip-permissions --session-id abc"));
-        let codex = Agent::Codex.command(&local, Path::new("/w"), Some("abc"), true);
+        let resumed =
+            Agent::ClaudeCode.command(&local, Path::new("/w"), Some(Session::Resume("abc")), true);
+        assert_eq!(
+            resumed.unwrap()[2],
+            "exec claude --dangerously-skip-permissions --resume abc"
+        );
+        let codex =
+            Agent::Codex.command(&local, Path::new("/w"), Some(Session::Start("abc")), true);
         assert_eq!(
             codex.unwrap()[2],
             "exec codex --dangerously-bypass-approvals-and-sandbox"

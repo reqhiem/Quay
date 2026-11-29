@@ -73,6 +73,7 @@ mod file_ops;
 mod layout;
 mod pane;
 mod pane_view;
+mod saved;
 mod status_bar;
 mod tabs;
 mod title_bar;
@@ -81,6 +82,7 @@ use layout::Layout;
 use pane::Pane;
 pub(crate) use pane_view::agent_tile;
 pub(crate) use pane_view::{HEADER_HEIGHT, header_bar};
+use saved::{SavedLayout, SavedPane, SavedSet, SavedTab};
 use tabs::{PaneTab, Tab, TabSet};
 
 type PaneId = usize;
@@ -91,6 +93,8 @@ pub struct Workspace {
     /// One tab strip per worktree, keyed like [`WorktreeSelected`]. Hidden sets keep running.
     // shortcut: a worktree deleted outside Quay keeps its set, unreachable until it is listed again.
     sets: HashMap<Location, TabSet>,
+    pending: HashMap<Location, SavedSet>,
+    written: Vec<SavedSet>,
     /// The worktree selected in the sidebar, whose tabs are shown; set only from its event.
     current: Option<Location>,
     next_pane: PaneId,
@@ -105,7 +109,9 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let sidebar = cx.new(|cx| ProjectsSidebar::new(project::load(), window, cx));
+        let projects = project::load();
+        let written = saved::load(&projects);
+        let sidebar = cx.new(|cx| ProjectsSidebar::new(projects, window, cx));
         let files = cx.new(|cx| FilesPanel::new(window, cx));
         // Pane headers show the sidebar's branch names.
         let refresh = cx.observe(&sidebar, |_, _, cx| cx.notify());
@@ -131,10 +137,19 @@ impl Workspace {
                 .update(cx, |this, cx| this.request_close(window, cx))
                 .unwrap_or(true)
         });
+        let quit = cx.on_app_quit(|this, cx| {
+            this.save_tabs(cx);
+            async {}
+        });
         let this = Self {
             sidebar,
             files,
             sets: HashMap::new(),
+            pending: written
+                .iter()
+                .map(|set| (set.worktree.clone(), set.clone()))
+                .collect(),
+            written,
             current: None,
             next_pane: 0,
             focus: cx.focus_handle(),
@@ -142,7 +157,7 @@ impl Workspace {
             files_open: true,
             quota: cx.new(QuotaSummary::new),
             _usage: Self::watch_usage(cx),
-            _subscriptions: vec![refresh, select, open, file_op],
+            _subscriptions: vec![refresh, select, open, file_op, quit],
         };
         window.focus(&this.focus, cx);
         this
@@ -156,6 +171,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_ratios(window, cx);
         let title_bar = self.title_bar(window, cx);
         let has_projects = self.sidebar.read(cx).has_projects();
         let content = match (self.active_tab(), &self.current) {

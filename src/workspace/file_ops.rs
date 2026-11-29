@@ -285,6 +285,7 @@ impl Workspace {
             }
         }
         self.files.update(cx, |files, cx| files.refresh(cx));
+        self.save_tabs(cx);
     }
 
     fn close_tabs_under(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
