@@ -47,7 +47,9 @@ pub type Missing = dyn Fn(&Location, Agent) -> Option<SharedString>;
 /// Opens the new-tab dialog for `project`. `choices` are its locations with their worktrees
 /// (a location without worktrees launches in its own path). `missing` is asked per agent
 /// when the location changes and when the user presses R; pass `|_, _| None` to allow all.
-/// Enter calls `on_launch` and closes the dialog.
+/// Enter or "Open tab" closes the dialog, then calls `on_launch`. `missing` runs on the UI
+/// thread, so it must not block (no ssh probe); when Teams is unavailable the dialog shows a
+/// tmux-specific callout, so only report tmux for that agent.
 pub fn open(
     window: &mut Window,
     cx: &mut App,
@@ -77,7 +79,11 @@ pub fn open(
                     .child(div().flex_1().child(title.clone()))
                     .child(kbd("escape")),
             )
-            .on_ok(move |_, window, cx| ok.update(cx, |this, cx| this.launch(window, cx)))
+            // `launch` closes the dialog itself, so the dialog must not also close.
+            .on_ok(move |_, window, cx| {
+                ok.update(cx, |this, cx| this.launch(window, cx));
+                false
+            })
             .child(view.clone())
             .footer(
                 h_flex()
@@ -104,9 +110,7 @@ pub fn open(
                             .on_click({
                                 let view = view.clone();
                                 move |_, window, cx| {
-                                    if view.update(cx, |this, cx| this.launch(window, cx)) {
-                                        window.close_dialog(cx)
-                                    }
+                                    view.update(cx, |this, cx| this.launch(window, cx));
                                 }
                             }),
                     ),
@@ -245,6 +249,8 @@ impl NewTab {
             path,
             agent: Agent::ALL[self.agent],
         };
+        // Close first: closing hands focus back to the old pane, and `on_launch` focuses the new one.
+        window.close_dialog(cx);
         (self.on_launch)(launch, window, cx);
         true
     }
