@@ -398,12 +398,23 @@ pub fn shell() -> String {
 }
 
 fn spawn(program: &str, args: &[&str], cwd: &Path, size: WindowSize) -> io::Result<(Pty, File)> {
-    // Quay runs inside the team's tmux session: a stray tmux command in this shell must not reach it.
+    // Quay may run inside tmux or Claude Code: a stray tmux command in this shell must not reach
+    // that session, and an agent started here must not think it is nested in another one. Only
+    // Claude's session markers go; users set CLAUDE_CODE_* config variables globally.
     // tty::Options can only add variables, so `env -u` removes them in the child.
-    let argv = ["-u", "TMUX", "-u", "TMUX_PANE", program]
+    const INHERITED: [&str; 5] = [
+        "TMUX",
+        "TMUX_PANE",
+        "CLAUDECODE",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_ENTRYPOINT",
+    ];
+    let argv = INHERITED
         .iter()
-        .chain(args)
-        .map(|arg| arg.to_string())
+        .flat_map(|var| ["-u", var])
+        .chain([program])
+        .chain(args.iter().copied())
+        .map(String::from)
         .collect();
     let options = Options {
         shell: Some(Shell::new("/usr/bin/env".into(), argv)),
@@ -606,10 +617,14 @@ mod tests {
     }
 
     #[test]
-    fn pty_output_reaches_the_grid_without_tmux_env() {
+    fn pty_output_reaches_the_grid_without_session_env() {
         let (pty, mut reader) = spawn(
             "/bin/sh",
-            &["-c", "printf 'hi%s' \"${TMUX+leak}${TMUX_PANE+leak}\""],
+            &[
+                "-c",
+                "printf 'hi%s' \"${TMUX+leak}${TMUX_PANE+leak}${CLAUDECODE+leak}\
+                 ${CLAUDE_CODE_CHILD_SESSION+leak}${CLAUDE_CODE_ENTRYPOINT+leak}\"",
+            ],
             Path::new("/"),
             window_size(20, 3, size(px(8.), px(16.))),
         )
@@ -626,7 +641,7 @@ mod tests {
         assert!(text.starts_with("hi"), "grid: {text:?}");
         assert!(
             !text.contains("leak"),
-            "TMUX leaked into the child: {text:?}"
+            "session variables leaked into the child: {text:?}"
         );
     }
 
