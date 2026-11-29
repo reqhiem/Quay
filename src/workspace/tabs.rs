@@ -305,6 +305,10 @@ impl Workspace {
     }
 
     pub(super) fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Like its disabled button: with nothing selected there is no panel to toggle.
+        if self.current.is_none() {
+            return;
+        }
         self.files_open = !self.files_open;
         self.focus_active(window, cx);
     }
