@@ -16,7 +16,10 @@ actions!(files, [OpenSelected]);
 
 pub fn init(cx: &mut App) {
     // The tree's own Enter only toggles folders; this opens the selected file.
-    cx.bind_keys([KeyBinding::new("enter", OpenSelected, Some("Tree"))]);
+    cx.bind_keys([
+        KeyBinding::new("enter", OpenSelected, Some("Tree")),
+        KeyBinding::new("enter", OpenSelected, Some("FileChange")),
+    ]);
 }
 
 /// Asks the workspace to open a file of the current worktree, by absolute path.
@@ -442,11 +445,22 @@ impl Render for FilesPanel {
                 .rounded_sm()
                 // A deleted file has nothing to open.
                 .when(c.status != 'D', |row| {
+                    let enter = path.clone();
                     row.focusable()
                         .tab_stop(true)
+                        .key_context("FileChange")
                         .hover(move |s| s.bg(hover))
                         .focus_visible(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open(&path, cx)))
+                        .on_action(
+                            cx.listener(move |this, _: &OpenSelected, _, cx| this.open(&enter, cx)),
+                        )
+                        // Enter opens through the action; a keyboard click fires on key up and
+                        // the key then lands in the opened file.
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            if !event.is_keyboard() {
+                                this.open(&path, cx)
+                            }
+                        }))
                 })
                 .text_size(rems(0.8125))
                 .child(
