@@ -309,6 +309,8 @@ impl NewTab {
         };
         h_flex()
             .id(("agent", i))
+            .role(Role::RadioButton)
+            .aria_label(agent.label())
             .h_9()
             .w_full()
             .px_2p5()
