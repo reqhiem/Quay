@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::input::{Input, InputEvent, InputGroup, InputState};
 
 use super::*;
-use crate::files::{FileOp, FileRequest, ops};
+use crate::files::{FileOp, FileRequest, download, ops};
 use crate::new_tab::kbd;
 
 struct RenameDialog {
@@ -109,6 +109,7 @@ impl Workspace {
                 |_, _, _| {},
             ),
             FileOp::Delete => self.delete_dialog(path, request.is_dir, window, cx),
+            FileOp::Download => self.download(path, request.is_dir, window, cx),
         }
     }
 
@@ -224,6 +225,46 @@ impl Workspace {
                     }
                 }
                 this.files.update(cx, |files, cx| files.refresh(cx));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn download(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Host::Ssh(dest) = self.files.read(cx).worktree().host.clone() else {
+            return;
+        };
+        let name = file_name(&path);
+        let folder = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Downloads"))
+            .unwrap_or_default();
+        let chosen = cx.prompt_for_new_path(&folder, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(local))) = chosen.await else {
+                return;
+            };
+            let remote = path.to_string_lossy().into_owned();
+            let target = local.clone();
+            let task =
+                cx.background_spawn(
+                    async move { download::download(&dest, &remote, is_dir, &target) },
+                );
+            let result = task.await;
+            this.update_in(cx, |_, window, cx| {
+                let notification = match result {
+                    Ok(()) => {
+                        Notification::success(format!("Downloaded {name} to {}", local.display()))
+                    }
+                    Err(e) => Notification::error(format!("Couldn't download {name}: {e}")),
+                };
+                window.push_notification(notification, cx);
             })
             .ok();
         })

@@ -47,9 +47,19 @@ pub(super) fn file_menu(
                 panel.update(cx, |_, cx| cx.emit(request)).ok();
             })
     };
-    menu.item(copy("Copy path", path.display().to_string()).icon(IconName::Copy))
-        .item(copy("Copy relative path", id.to_owned()))
-        .separator()
+    let menu = menu
+        .item(copy("Copy path", path.display().to_string()).icon(IconName::Copy))
+        .item(copy("Copy relative path", id.to_owned()));
+    let menu = if local {
+        menu
+    } else {
+        menu.item(
+            request("Download…", || FileOp::Download)
+                .icon(IconName::Download)
+                .disabled(false),
+        )
+    };
+    menu.separator()
         .item(request("Rename…", || FileOp::Rename).icon(IconName::Pencil))
         .item(request("Duplicate", || FileOp::Duplicate).icon(IconName::CopyPlus))
         .separator()

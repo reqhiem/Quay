@@ -34,6 +34,7 @@ pub enum FileOp {
     Rename,
     Duplicate,
     Delete,
+    Download,
 }
 
 pub struct FileRequest {
@@ -638,6 +639,7 @@ impl Render for FilesPanel {
     }
 }
 
+pub mod download;
 mod git;
 mod menu;
 pub mod ops;
