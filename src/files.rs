@@ -1,22 +1,17 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::poll_fn;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Once};
-use std::task::{Poll, Waker};
 use std::time::Duration;
-
-use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState, tree};
+use gpui_kit::component::tree::{TreeEvent, TreeState, tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::project::{Host, Location};
-use crate::worktree;
 
 actions!(files, [OpenSelected]);
 
@@ -62,116 +57,6 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 /// How often the panel rereads git while the window is active, when it can't watch the disk.
 const FALLBACK_POLL: Duration = Duration::from_secs(30);
 
-/// Whether filesystem events arrived since the watch task last looked; shared with notify's thread.
-#[derive(Default)]
-struct Inbox {
-    pending: bool,
-    waker: Option<Waker>,
-}
-
-fn poke(inbox: &Mutex<Inbox>) {
-    let mut inbox = inbox.lock().unwrap();
-    inbox.pending = true;
-    if let Some(waker) = inbox.waker.take() {
-        waker.wake();
-    }
-}
-
-async fn pending(inbox: &Mutex<Inbox>) {
-    poll_fn(|task| {
-        let mut inbox = inbox.lock().unwrap();
-        if inbox.pending {
-            Poll::Ready(())
-        } else {
-            inbox.waker = Some(task.waker().clone());
-            Poll::Pending
-        }
-    })
-    .await
-}
-
-/// Whether a change at `path` can alter git status, the tree or an open file. A false
-/// positive costs one refresh, a false negative a stale panel, so this only drops known noise.
-fn relevant(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
-    if ignored.iter().any(|dir| path.starts_with(dir)) {
-        return false;
-    }
-    // The git dirs of a linked worktree live outside the root.
-    let parts: Vec<_> = path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .components()
-        .map(|c| c.as_os_str())
-        .collect();
-    let Some(git) = parts.iter().position(|c| *c == ".git") else {
-        return true;
-    };
-    let inside = &parts[git + 1..];
-    !(inside.is_empty()
-        || inside[0] == "objects"
-        || inside[0] == "logs"
-        || path.extension().is_some_and(|e| e == "lock")
-        || path.file_name().is_some_and(|n| n == "FETCH_HEAD"))
-}
-
-/// Watches the worktree, plus the git dirs of a linked worktree that live outside it. Events
-/// under `skip` are dropped, not their watches; every snapshot refreshes that list, so a
-/// `target/` created later is skipped after the first refresh it causes.
-fn start_watching(
-    root: &Path,
-    inbox: Arc<Mutex<Inbox>>,
-    skip: Arc<Mutex<Vec<PathBuf>>>,
-) -> Result<RecommendedWatcher, String> {
-    let location = Location {
-        host: Host::Local,
-        path: root.to_owned(),
-    };
-    let git = worktree::run(
-        &location,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-dir",
-            "--git-common-dir",
-        ],
-    )
-    .unwrap_or_default();
-    let mut git = git.lines().map(PathBuf::from);
-    let (git_dir, common_dir) = (git.next(), git.next());
-
-    let own_root = root.to_owned();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let wanted = match &event {
-            // Our own git commands open and read everything: access events are never changes.
-            Ok(e) if e.kind.is_access() => false,
-            Ok(e) => {
-                let skip = skip.lock().unwrap();
-                e.need_rescan() || e.paths.iter().any(|p| relevant(p, &own_root, &skip))
-            }
-            Err(_) => true,
-        };
-        if wanted {
-            poke(&inbox);
-        }
-    })
-    .map_err(|e| e.to_string())?;
-    let watch = |watcher: &mut RecommendedWatcher, path: &Path, mode| {
-        watcher
-            .watch(path, mode)
-            .map_err(|e| format!("{}: {e}", path.display()))
-    };
-    watch(&mut watcher, root, RecursiveMode::Recursive)?;
-    for (dir, mode) in [
-        (git_dir, RecursiveMode::NonRecursive),
-        (common_dir.map(|d| d.join("refs")), RecursiveMode::Recursive),
-    ] {
-        if let Some(dir) = dir.filter(|d| !d.starts_with(root)) {
-            watch(&mut watcher, &dir, mode)?;
-        }
-    }
-    Ok(watcher)
-}
-
 pub struct FilesPanel {
     worktree: Location,
     tree: Entity<TreeState>,
@@ -183,6 +68,8 @@ pub struct FilesPanel {
     /// Open folders, kept across reloads since a reload rebuilds the tree.
     expanded: HashSet<SharedString>,
     changes_open: bool,
+    /// A file revealed before the tree loaded, selected once it has.
+    revealed: Option<Location>,
     // Replacing the task cancels the previous load, so a stale result never lands.
     _load: Task<()>,
     /// Shared with the watcher's event handler, see [`start_watching`].
@@ -197,7 +84,8 @@ impl EventEmitter<OpenFile> for FilesPanel {}
 impl EventEmitter<Tick> for FilesPanel {}
 
 impl FilesPanel {
-    pub fn new(worktree: Location, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Idle, watching nothing, until [`set_worktree`](Self::set_worktree) points it at one.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
         let expanded = cx.subscribe(&tree, |this, _, event: &TreeEvent, _| match event {
             TreeEvent::Expanded(id) => {
@@ -212,8 +100,8 @@ impl FilesPanel {
                 cx.emit(Tick);
             }
         });
-        let mut this = Self {
-            worktree,
+        Self {
+            worktree: idle(),
             tree,
             state: Load::Loading,
             branch: None,
@@ -222,15 +110,13 @@ impl FilesPanel {
             letters: Rc::default(),
             expanded: HashSet::new(),
             changes_open: true,
+            revealed: None,
             _load: Task::ready(()),
             skip: Arc::default(),
             _watch: Task::ready(()),
             window: window.window_handle(),
             _subscriptions: vec![expanded, activated],
-        };
-        this.watch(cx);
-        this.load(cx);
-        this
+        }
     }
 
     /// Rereads git when the local worktree changes on disk. Without a watcher (remote, or the
@@ -303,12 +189,15 @@ impl FilesPanel {
         });
     }
 
-    pub fn set_worktree(&mut self, path: Location, cx: &mut Context<Self>) {
-        if path == self.worktree {
+    /// Shows `worktree`, or goes idle with `None`.
+    pub fn set_worktree(&mut self, worktree: Option<Location>, cx: &mut Context<Self>) {
+        let worktree = worktree.unwrap_or_else(idle);
+        if worktree == self.worktree {
             return;
         }
-        self.worktree = path;
+        self.worktree = worktree;
         self.expanded.clear();
+        self.revealed = None;
         self.apply(
             Ok(Snapshot {
                 branch: None,
@@ -319,6 +208,12 @@ impl FilesPanel {
             cx,
         );
         self.state = Load::Loading;
+        if self.worktree == idle() {
+            // Dropping the tasks stops the watcher and any load in flight.
+            self._watch = Task::ready(());
+            self._load = Task::ready(());
+            return;
+        }
         self.watch(cx);
         self.load(cx);
     }
@@ -334,6 +229,10 @@ impl FilesPanel {
 
     /// Selects `file` in the tree, opening its folders, when it is in this worktree.
     pub fn reveal(&mut self, file: &Location, cx: &mut Context<Self>) {
+        if !matches!(self.state, Load::Loaded) {
+            self.revealed = Some(file.clone());
+            return;
+        }
         let Some(id) = self.relative(file).map(SharedString::from) else {
             return;
         };
@@ -364,6 +263,10 @@ impl FilesPanel {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        // A save can ask for a refresh while nothing is selected.
+        if self.worktree == idle() {
+            return;
+        }
         let path = self.worktree.clone();
         let task = cx.background_spawn(async move { snapshot(&path) });
         self._load = cx.spawn(async move |this, cx| {
@@ -407,10 +310,21 @@ impl FilesPanel {
                 self.branch = s.branch;
                 self.changes = s.changes;
                 self.state = Load::Loaded;
+                if let Some(file) = self.revealed.take() {
+                    self.reveal(&file, cx);
+                }
             }
             Err(e) => self.state = Load::Failed(e),
         }
         cx.notify();
+    }
+}
+
+/// No worktree: what the panel holds while nothing is selected.
+fn idle() -> Location {
+    Location {
+        host: Host::Local,
+        path: PathBuf::new(),
     }
 }
 
@@ -422,148 +336,6 @@ fn status_color(status: char, cx: &App) -> Hsla {
         _ => theme.warning,
     }
 }
-
-fn snapshot(location: &Location) -> Result<Snapshot, String> {
-    let git = |args: &[&str]| worktree::run(location, args).map_err(|e| e.to_string());
-    let status = git(&[
-        "--no-optional-locks",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "-b",
-        "--untracked-files=all",
-    ])?;
-    let (branch, changes) = parse_status(&status);
-    let listed = git(&[
-        "--no-optional-locks",
-        "ls-files",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "-z",
-    ])?;
-    // Nested repos are listed as `dir/`; skip them.
-    let mut files: Vec<String> = listed
-        .split('\0')
-        .filter(|p| !p.is_empty() && !p.ends_with('/'))
-        .map(str::to_owned)
-        .collect();
-    files.sort();
-    files.dedup();
-    // Directories whose churn (a build in `target/`, a nested repo) the watcher drops.
-    let mut skip: Vec<String> = listed
-        .split('\0')
-        .filter(|p| p.ends_with('/'))
-        .map(str::to_owned)
-        .collect();
-    if location.host == Host::Local {
-        let ignored = git(&[
-            "ls-files",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-            "-z",
-        ])?;
-        skip.extend(
-            ignored
-                .split('\0')
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned),
-        );
-    }
-    Ok(Snapshot {
-        branch,
-        files,
-        changes,
-        skip,
-    })
-}
-
-fn parse_branch(line: &str) -> Option<String> {
-    if line.starts_with("HEAD (no branch)") {
-        return None;
-    }
-    let line = line
-        .strip_prefix("No commits yet on ")
-        .or_else(|| line.strip_prefix("Initial commit on "))
-        .unwrap_or(line);
-    line.split("...")
-        .next()?
-        .split(' ')
-        .next()
-        .map(str::to_owned)
-}
-
-/// Parses `git status --porcelain=v1 -z -b`.
-fn parse_status(out: &str) -> (Option<String>, Vec<Change>) {
-    let mut branch = None;
-    let mut changes = Vec::new();
-    let mut fields = out.split('\0').filter(|f| !f.is_empty());
-    while let Some(f) = fields.next() {
-        if let Some(b) = f.strip_prefix("## ") {
-            branch = parse_branch(b);
-            continue;
-        }
-        let (Some(xy), Some(path)) = (f.get(..2), f.get(3..)) else {
-            continue;
-        };
-        let (x, y) = (xy.as_bytes()[0] as char, xy.as_bytes()[1] as char);
-        let status = if xy == "??" {
-            '?'
-        } else if xy.contains('U') || matches!(xy, "AA" | "DD") {
-            'U'
-        } else if y != ' ' {
-            y
-        } else {
-            x
-        };
-        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            fields.next(); // the original path of a rename or copy
-        }
-        changes.push(Change {
-            status,
-            path: path.to_owned(),
-        });
-    }
-    (branch, changes)
-}
-
-#[derive(Default)]
-struct Dir {
-    dirs: BTreeMap<String, Dir>,
-    files: Vec<String>,
-}
-
-/// Folders first, then files; ids are repo-relative paths.
-fn tree_items(files: &[String], expanded: &HashSet<SharedString>) -> Vec<TreeItem> {
-    fn items(dir: &Dir, prefix: &str, expanded: &HashSet<SharedString>) -> Vec<TreeItem> {
-        let dirs = dir.dirs.iter().map(|(name, d)| {
-            let id = format!("{prefix}{name}");
-            TreeItem::new(id.clone(), name.clone())
-                .expanded(expanded.contains(id.as_str()))
-                .children(items(d, &format!("{id}/"), expanded))
-        });
-        let files = dir
-            .files
-            .iter()
-            .map(|f| TreeItem::new(f.clone(), f.rsplit('/').next().unwrap_or(f).to_owned()));
-        dirs.chain(files).collect()
-    }
-
-    let mut root = Dir::default();
-    for file in files {
-        let mut dir = &mut root;
-        let mut parts: Vec<&str> = file.split('/').collect();
-        parts.pop();
-        for part in parts {
-            dir = dir.dirs.entry(part.to_owned()).or_default();
-        }
-        dir.files.push(file.clone());
-    }
-    items(&root, "", expanded)
-}
-
 impl Render for FilesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -776,55 +548,10 @@ impl Render for FilesPanel {
     }
 }
 
+mod git;
+mod watch;
+use git::{snapshot, tree_items};
+use watch::{Inbox, pending, poke, start_watching};
+
 #[cfg(test)]
-mod tests {
-    use std::path::{Path, PathBuf};
-
-    use super::{parse_branch, parse_status, relevant};
-
-    #[test]
-    fn drops_git_and_ignored_noise_only() {
-        let root = Path::new("/w/app");
-        let ignored = [PathBuf::from("/w/app/target")];
-        let keep = |p: &str| relevant(Path::new(p), root, &ignored);
-        assert!(keep("/w/app/src/main.rs"));
-        assert!(keep("/w/app/.gitignore"));
-        assert!(keep("/w/app/.git/index"));
-        assert!(keep("/w/app/.git/HEAD"));
-        assert!(keep("/w/app/.git/refs/heads/feat/x"));
-        assert!(keep("/main/.git/worktrees/w/index"));
-        assert!(!keep("/w/app/.git"));
-        assert!(!keep("/w/app/.git/objects/ab/cdef"));
-        assert!(!keep("/w/app/.git/logs/HEAD"));
-        assert!(!keep("/w/app/.git/index.lock"));
-        assert!(!keep("/w/app/.git/FETCH_HEAD"));
-        assert!(!keep("/w/app/target/debug/quay"));
-        assert!(keep("/w/app/targets/a"));
-    }
-
-    #[test]
-    fn parses_status_branch_and_changes() {
-        let out = "## main...origin/main [ahead 1]\0 M src/a.rs\0A  b.rs\0R  new.rs\0old.rs\0?? c.rs\0 D d.rs\0";
-        let (branch, changes) = parse_status(out);
-        assert_eq!(branch.as_deref(), Some("main"));
-        let got: Vec<_> = changes
-            .iter()
-            .map(|c| (c.status, c.path.as_str()))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                ('M', "src/a.rs"),
-                ('A', "b.rs"),
-                ('R', "new.rs"),
-                ('?', "c.rs"),
-                ('D', "d.rs")
-            ]
-        );
-        assert_eq!(
-            parse_branch("No commits yet on main").as_deref(),
-            Some("main")
-        );
-        assert_eq!(parse_branch("HEAD (no branch)"), None);
-    }
-}
+mod tests;

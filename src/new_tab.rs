@@ -1,17 +1,16 @@
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
-use crate::project::{Host, Location, Worktree};
+use crate::project::{Host, Location};
 
 /// What the dialog asks the workspace to open.
 pub struct Launch {
@@ -37,43 +36,29 @@ impl Launch {
     }
 }
 
-/// A project's locations with their worktrees.
-pub type Choices = Vec<(Location, Vec<Worktree>)>;
 type OnLaunch = Rc<dyn Fn(Launch, &mut Window, &mut App)>;
 
 /// Why `agent` cannot start on `location` (shown next to it), or `None` when it can.
 pub type Missing = dyn Fn(&Location, Agent) -> Option<SharedString>;
 
-/// Opens the new-tab dialog for `project`. `choices` are its locations with their worktrees
-/// (a location without worktrees launches in its own path); the worktree at `selected`
-/// starts selected. `missing` is asked per agent
-/// when the location changes and when the user presses R; pass `|_, _| None` to allow all.
+/// Opens the new-tab dialog for `worktree`, titled "New tab in {name} · {host}" (no host when
+/// local). `missing` is asked per agent on open and when the user presses R; pass
+/// `|_, _| None` to allow all.
 /// Enter or "Open tab" closes the dialog, then calls `on_launch`. `missing` runs on the UI
 /// thread, so it must not block (no ssh probe); when Teams is unavailable the dialog shows a
 /// tmux-specific callout, so only report tmux for that agent.
 pub fn open(
     window: &mut Window,
     cx: &mut App,
-    project: &str,
-    choices: Choices,
-    selected: &Path,
+    name: SharedString,
+    host: Option<SharedString>,
+    worktree: Location,
     missing: impl Fn(&Location, Agent) -> Option<SharedString> + 'static,
     on_launch: impl Fn(Launch, &mut Window, &mut App) + 'static,
 ) {
-    if choices.is_empty() {
-        return;
-    }
-    let title: SharedString = format!("New tab in {project}").into();
-    let view = cx.new(|cx| {
-        NewTab::new(
-            choices,
-            selected,
-            Rc::new(missing),
-            Rc::new(on_launch),
-            window,
-            cx,
-        )
-    });
+    let title: SharedString = format!("New tab in {name}").into();
+    let host: Option<SharedString> = host.map(|host| format!(" · {host}").into());
+    let view = cx.new(|cx| NewTab::new(worktree, Rc::new(missing), Rc::new(on_launch), cx));
     let initial_focus = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
@@ -87,7 +72,13 @@ pub fn open(
             .title(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(title.clone()))
+                    .child(
+                        h_flex().flex_1().child(title.clone()).children(
+                            host.clone().map(|host| {
+                                div().text_color(cx.theme().muted_foreground).child(host)
+                            }),
+                        ),
+                    )
                     .child(kbd("escape")),
             )
             // `launch` closes the dialog itself, so the dialog must not also close.
@@ -106,7 +97,7 @@ pub fn open(
                             .flex_1()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("↑↓ choose · 1–5 pick · Tab next field"),
+                            .child("↑↓ choose · 1–5 pick"),
                     )
                     .child(
                         Button::new("cancel")
@@ -158,90 +149,44 @@ fn pick(enabled: &[bool; 5], key: &str) -> Option<usize> {
     enabled.get(i).copied().unwrap_or(false).then_some(i)
 }
 
-type Labels = Vec<SharedString>;
-
 struct NewTab {
-    choices: Choices,
-    location: Entity<SelectState<Labels>>,
-    worktree: Entity<SelectState<Labels>>,
+    /// The worktree the tab opens in; its host decides what's missing.
+    worktree: Location,
     agent: usize,
     notes: [Option<SharedString>; 5],
     missing: Rc<Missing>,
     on_launch: OnLaunch,
     focus: FocusHandle,
-    _on_location: Subscription,
 }
 
 impl NewTab {
     fn new(
-        choices: Choices,
-        selected: &Path,
+        worktree: Location,
         missing: Rc<Missing>,
         on_launch: OnLaunch,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (l, w) = choices
-            .iter()
-            .enumerate()
-            .find_map(|(l, (_, worktrees))| {
-                worktrees
-                    .iter()
-                    .position(|wt| wt.path == selected)
-                    .map(|w| (l, w))
-            })
-            .unwrap_or_default();
-        let locations = choices.iter().map(|(l, _)| location_label(l)).collect();
-        let location =
-            cx.new(|cx| SelectState::new(locations, Some(IndexPath::default().row(l)), window, cx));
-        let worktree = cx.new(|cx| {
-            let labels = worktree_labels(&choices[l]);
-            SelectState::new(labels, Some(IndexPath::default().row(w)), window, cx)
-        });
-        let on_location = cx.subscribe_in(
-            &location,
-            window,
-            |this, _, _: &SelectEvent<Labels>, window, cx| {
-                let labels = worktree_labels(&this.choices[this.location_ix(cx)]);
-                this.worktree.update(cx, |state, cx| {
-                    state.set_items(labels, window, cx);
-                    state.set_selected_index(Some(IndexPath::default()), window, cx);
-                });
-                this.recheck(cx);
-            },
-        );
         let mut this = Self {
-            choices,
-            location,
             worktree,
             agent: 0,
             notes: Default::default(),
             missing,
             on_launch,
             focus: cx.focus_handle(),
-            _on_location: on_location,
         };
         this.recheck(cx);
         this
-    }
-
-    fn location_ix(&self, cx: &App) -> usize {
-        self.location
-            .read(cx)
-            .selected_index(cx)
-            .map_or(0, |ix| ix.row)
     }
 
     fn enabled(&self) -> [bool; 5] {
         self.notes.each_ref().map(Option::is_none)
     }
 
-    /// Asks `missing` again for the chosen location, and moves off an agent that is now unavailable.
+    /// Asks `missing` again, and moves off an agent that is now unavailable.
     fn recheck(&mut self, cx: &mut Context<Self>) {
-        let location = &self.choices[self.location_ix(cx)].0;
         self.notes = Agent::ALL.map(|agent| {
             (agent != Agent::Shell)
-                .then(|| (self.missing)(location, agent))
+                .then(|| (self.missing)(&self.worktree, agent))
                 .flatten()
         });
         let enabled = self.enabled();
@@ -259,18 +204,9 @@ impl NewTab {
         if self.notes[self.agent].is_some() {
             return false;
         }
-        let (location, worktrees) = &self.choices[self.location_ix(cx)];
-        let row = self
-            .worktree
-            .read(cx)
-            .selected_index(cx)
-            .map_or(0, |ix| ix.row);
-        let path = worktrees
-            .get(row)
-            .map_or_else(|| location.path.clone(), |w| w.path.clone());
         let launch = Launch {
-            location: location.clone(),
-            path,
+            location: self.worktree.clone(),
+            path: self.worktree.path.clone(),
             agent: Agent::ALL[self.agent],
         };
         // Close first: closing hands focus back to the old pane, and `on_launch` focuses the new one.
@@ -372,77 +308,20 @@ fn tip(agent: Agent) -> &'static str {
     }
 }
 
-fn location_label(location: &Location) -> SharedString {
-    let host = match &location.host {
-        Host::Local => "local",
-        Host::Ssh(dest) => dest,
-    };
-    format!("{host} · {}", location.path.display()).into()
-}
-
-/// One label per worktree, or the location's own path when it has none.
-fn worktree_labels((location, worktrees): &(Location, Vec<Worktree>)) -> Labels {
-    if worktrees.is_empty() {
-        return vec![location.path.to_string_lossy().into_owned().into()];
-    }
-    worktrees
-        .iter()
-        .map(|w| {
-            w.branch
-                .clone()
-                .unwrap_or_else(|| format!("detached {}", w.head.get(..7).unwrap_or(&w.head)))
-                .into()
-        })
-        .collect()
-}
-
 impl Render for NewTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows: Vec<_> = (0..Agent::ALL.len()).map(|i| self.option(i, cx)).collect();
         let theme = cx.theme();
-        let field = |label: &'static str, select: Select<Labels>| {
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1p5()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.muted_foreground)
-                        .child(label),
-                )
-                .child(select)
-        };
-        let (location, _) = &self.choices[self.location_ix(cx)];
         let teams_missing = self.notes[Agent::ClaudeTeams as usize].is_some();
-        let on_host = match &location.host {
+        let on_host = match &self.worktree.host {
             Host::Local => "this machine".to_string(),
             Host::Ssh(dest) => dest.clone(),
-        };
-        let icon = match location.host {
-            Host::Local => IconName::Laptop,
-            Host::Ssh(_) => IconName::Server,
         };
         v_flex()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
             .gap_3()
             .py_2()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .pb_2()
-                    .items_start()
-                    .child(field(
-                        "Location",
-                        Select::new(&self.location).icon(Icon::new(icon)),
-                    ))
-                    .child(field(
-                        "Worktree",
-                        Select::new(&self.worktree).icon(Icon::new(IconName::GitBranch)),
-                    )),
-            )
             .child(v_flex().children(rows))
             .when(teams_missing, |col| {
                 col.child(

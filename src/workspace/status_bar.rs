@@ -1,0 +1,23 @@
+use super::*;
+
+impl Workspace {
+    /// What is selected, the quota in the window's true centre, then usage. Both sides grow
+    /// from a zero basis, so they stay equal however much each holds.
+    pub(super) fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let has_projects = self.sidebar.read(cx).has_projects();
+        let left = match (has_projects, &self.current) {
+            (false, _) => Some("No project open"),
+            (true, None) => Some("No worktree selected"),
+            (true, Some(_)) => None,
+        };
+        let side = || h_flex().flex_1().min_w_0().overflow_hidden();
+        StatusBar::new()
+            .child(side().children(left))
+            .child(div().flex_shrink_0().child(self.quota.clone()))
+            .child(
+                side()
+                    .justify_end()
+                    .when(has_projects, |side| side.child(self.status_usage(cx))),
+            )
+    }
+}
