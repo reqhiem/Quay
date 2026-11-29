@@ -13,8 +13,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use crate::agent::Agent;
 use crate::files::FilesPanel;
-use crate::new_tab;
+use crate::new_tab::{self, Launch};
 use crate::project::{Host, Location, Project};
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
 use crate::terminal::TerminalView;
@@ -94,6 +95,8 @@ impl Layout {
 
 struct Pane {
     view: Entity<TerminalView>,
+    /// What the pane runs and where; `launch.path` is its worktree.
+    launch: Launch,
     _focus: Subscription,
 }
 
@@ -163,15 +166,14 @@ impl Workspace {
 
     fn new_pane(
         &mut self,
-        cwd: PathBuf,
-        command: Option<Vec<String>>,
+        launch: Launch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (PaneId, Pane) {
         let id = self.next_pane;
         self.next_pane += 1;
         // The terminal takes focus itself on creation.
-        let view = cx.new(|cx| TerminalView::new(cwd, command, window, cx));
+        let view = cx.new(|cx| TerminalView::new(launch.cwd(), launch.command(), window, cx));
         let handle = view.focus_handle(cx);
         let _focus = cx.on_focus_in(&handle, window, move |this, _, cx| {
             if let Some(tab) = this.tabs.iter_mut().find(|t| t.panes.contains_key(&id)) {
@@ -179,19 +181,33 @@ impl Workspace {
                 cx.notify();
             }
         });
-        (id, Pane { view, _focus })
+        (
+            id,
+            Pane {
+                view,
+                launch,
+                _focus,
+            },
+        )
     }
 
-    /// Opens a tab running `command` (`None` = the user's shell) and activates it.
-    pub fn open_tab(
-        &mut self,
-        title: SharedString,
-        cwd: PathBuf,
-        command: Option<Vec<String>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (id, pane) = self.new_pane(cwd, command, window, cx);
+    /// Tells the sidebar which agents run in which worktree.
+    // ponytail: paths only, so a remote worktree at the same path as a local one shares its agents.
+    fn sync_agents(&self, cx: &mut Context<Self>) {
+        let agents = self
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.panes.values())
+            .map(|pane| (pane.launch.path.clone(), pane.launch.agent))
+            .collect();
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_agents(agents, cx));
+    }
+
+    /// Opens a tab running `launch` and activates it.
+    pub fn open_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
+        let title = launch.agent.label().into();
+        let (id, pane) = self.new_pane(launch, window, cx);
         self.tabs.push(Tab {
             title,
             layout: Layout::Pane(id),
@@ -200,6 +216,7 @@ impl Workspace {
             focused: id,
         });
         self.active = self.tabs.len() - 1;
+        self.sync_agents(cx);
         cx.notify();
     }
 
@@ -207,17 +224,17 @@ impl Workspace {
     pub fn split_pane(
         &mut self,
         axis: Axis,
-        cwd: PathBuf,
-        command: Option<Vec<String>>,
+        launch: Launch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (id, pane) = self.new_pane(cwd, command, window, cx);
+        let (id, pane) = self.new_pane(launch, window, cx);
         let tab = &mut self.tabs[self.active];
         tab.layout.split(tab.focused, id, axis);
         tab.panes.insert(id, pane);
         tab.splits.insert(id, cx.new(|_| ResizableState::default()));
         tab.focused = id;
+        self.sync_agents(cx);
         cx.notify();
     }
 
@@ -233,21 +250,30 @@ impl Workspace {
             |_, _| None,
             move |launch, window, cx| {
                 workspace
-                    .update(cx, |this, cx| {
-                        let title = launch.agent.label().into();
-                        this.open_tab(title, launch.cwd(), launch.command(), window, cx);
-                    })
+                    .update(cx, |this, cx| this.open_tab(launch, window, cx))
                     .ok();
             },
         );
     }
 
+    /// A local shell in the selected worktree.
+    fn shell_here(&self) -> Launch {
+        Launch {
+            location: Location {
+                host: Host::Local,
+                path: self.cwd.clone(),
+            },
+            path: self.cwd.clone(),
+            agent: Agent::Shell,
+        }
+    }
+
     fn new_shell_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_tab("Shell".into(), self.cwd.clone(), None, window, cx);
+        self.open_tab(self.shell_here(), window, cx);
     }
 
     fn split_shell(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
-        self.split_pane(axis, self.cwd.clone(), None, window, cx);
+        self.split_pane(axis, self.shell_here(), window, cx);
     }
 
     fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -276,6 +302,7 @@ impl Workspace {
             self.active -= 1;
         }
         self.active = self.active.min(self.tabs.len() - 1);
+        self.sync_agents(cx);
         self.focus_active(window, cx);
     }
 
@@ -292,6 +319,7 @@ impl Workspace {
         tab.focused = order[if ix == 0 { 1 } else { ix - 1 }];
         tab.layout = layout;
         tab.panes.remove(&closing);
+        self.sync_agents(cx);
         self.focus_active(window, cx);
     }
 
