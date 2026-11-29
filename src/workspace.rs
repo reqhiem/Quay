@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -9,6 +10,7 @@ use gpui_kit::component::{
     menu::DropdownMenu as _,
     resizable::{ResizableState, h_resizable, resizable_panel},
     status_bar::StatusBar,
+    tooltip::{Tooltip, TooltipDefaults},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -34,6 +36,9 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    TooltipDefaults::new()
+        .with_show_delay(Duration::from_millis(400))
+        .install(cx);
     crate::sidebar::init(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-t", NewTab, None),
@@ -256,9 +261,11 @@ impl Workspace {
             .text_xs()
             .children(counts.map(|(agent, n)| {
                 h_flex()
+                    .id(SharedString::from(format!("running-{}", agent.label())))
                     .gap_1p5()
                     .child(agent_tile(agent, cx))
                     .child(n.to_string())
+                    .tooltip(move |window, cx| Tooltip::new(agent.label()).build(window, cx))
             }))
             .child(div().text_color(cx.theme().muted_foreground).child("— tok"))
     }
@@ -465,18 +472,26 @@ impl Workspace {
             )
             .when(focused, |row| {
                 row.child(
-                    action(("split-right", id), IconName::Columns2).on_click(cx.listener(
-                        |this, _, window, cx| this.split_shell(Axis::Horizontal, window, cx),
-                    )),
+                    action(("split-right", id), IconName::Columns2)
+                        .tooltip_with_action("Split right", &SplitRight, None)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.split_shell(Axis::Horizontal, window, cx)
+                        })),
                 )
-                .child(action(("split-down", id), IconName::Rows2).on_click(
-                    cx.listener(|this, _, window, cx| this.split_shell(Axis::Vertical, window, cx)),
-                ))
+                .child(
+                    action(("split-down", id), IconName::Rows2)
+                        .tooltip_with_action("Split down", &SplitDown, None)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.split_shell(Axis::Vertical, window, cx)
+                        })),
+                )
             })
             .child(
-                action(("close-pane", id), IconName::Close).on_click(
-                    cx.listener(move |this, _, window, cx| this.close_pane(id, window, cx)),
-                ),
+                action(("close-pane", id), IconName::Close)
+                    .tooltip_with_action("Close pane", &ClosePane, None)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.close_pane(id, window, cx)),
+                    ),
             )
     }
 
@@ -645,6 +660,7 @@ impl Workspace {
                     .child(
                         icon_button("menu", IconName::Ellipsis)
                             .ml_2()
+                            .tooltip("More actions")
                             .dropdown_menu(move |menu, _, _| {
                                 menu.action_context(pane.clone())
                                     .menu("New tab", Box::new(NewTab))
@@ -656,6 +672,15 @@ impl Workspace {
                     )
                     .child(
                         icon_button("toggle-sidebar", IconName::PanelLeft)
+                            .tooltip_with_action(
+                                if self.sidebar_open {
+                                    "Hide sidebar"
+                                } else {
+                                    "Show sidebar"
+                                },
+                                &ToggleSidebar,
+                                None,
+                            )
                             .selected(self.sidebar_open)
                             .when(self.sidebar_open, |button| button.bg(toggled))
                             .on_click(
@@ -670,13 +695,26 @@ impl Workspace {
                             .overflow_hidden()
                             .children(tabs),
                     )
-                    .child(icon_button("new-tab", IconName::Plus).on_click(
-                        cx.listener(|this, _, window, cx| this.new_tab_dialog(window, cx)),
-                    ))
+                    .child(
+                        icon_button("new-tab", IconName::Plus)
+                            .tooltip_with_action("New tab", &NewTab, None)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.new_tab_dialog(window, cx)),
+                            ),
+                    )
                     .child(div().flex_1())
                     .child(
                         icon_button("toggle-files", IconName::PanelRight)
                             .mr_2()
+                            .tooltip_with_action(
+                                if self.files_open {
+                                    "Hide files panel"
+                                } else {
+                                    "Show files panel"
+                                },
+                                &ToggleFiles,
+                                None,
+                            )
                             .selected(self.files_open)
                             .when(self.files_open, |button| button.bg(toggled))
                             .on_click(
