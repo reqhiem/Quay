@@ -171,9 +171,10 @@ impl Workspace {
         // The terminal takes focus itself on creation.
         let view = cx.new(|cx| TerminalView::new(cwd, command, window, cx));
         let handle = view.focus_handle(cx);
-        let _focus = cx.on_focus_in(&handle, window, move |this, _, _| {
+        let _focus = cx.on_focus_in(&handle, window, move |this, _, cx| {
             if let Some(tab) = this.tabs.iter_mut().find(|t| t.panes.contains_key(&id)) {
                 tab.focused = id;
+                cx.notify();
             }
         });
         (id, Pane { view, _focus })
@@ -276,9 +277,18 @@ impl Workspace {
             Layout::Pane(id) => {
                 let view = tab.panes[id].view.clone();
                 let handle = view.focus_handle(cx);
+                // Only a split needs to show which pane has focus; every pane keeps the
+                // border so focusing one doesn't shift the grid.
+                let marked = tab.panes.len() > 1 && tab.focused == *id;
                 // The terminal has no click handling of its own, so clicking a pane focuses it here.
                 div()
                     .size_full()
+                    .border_1()
+                    .border_color(if marked {
+                        cx.theme().primary
+                    } else {
+                        transparent_black()
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         window.focus(&handle, cx)
                     })
