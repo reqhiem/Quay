@@ -28,9 +28,13 @@ pub fn command(launch: &Launch, session_id: Option<&str>) -> Command {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let session = format!("quay-{}-{n}", std::process::id());
-    let argv = launch
-        .agent
-        .tmux_control(&launch.location, &launch.path, &session, session_id);
+    let argv = launch.agent.tmux_control(
+        &launch.location,
+        &launch.path,
+        &session,
+        session_id,
+        launch.yolo,
+    );
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     command

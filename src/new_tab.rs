@@ -4,8 +4,11 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::{ActiveTheme as _, Icon, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -18,12 +21,14 @@ pub struct Launch {
     /// A path on `location`'s host.
     pub path: PathBuf,
     pub agent: Agent,
+    pub yolo: bool,
 }
 
 impl Launch {
     /// The argv for `TerminalView::new`; `None` runs the local `$SHELL`.
     pub fn command(&self, session_id: Option<&str>) -> Option<Vec<String>> {
-        self.agent.command(&self.location, &self.path, session_id)
+        self.agent
+            .command(&self.location, &self.path, session_id, self.yolo)
     }
 
     /// The local directory for `TerminalView::new`: `path` itself only exists locally,
@@ -97,7 +102,7 @@ pub fn open(
                             .flex_1()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("↑↓ choose · 1–5 pick"),
+                            .child("↑↓ choose · 1–5 pick · N ask"),
                     )
                     .child(
                         Button::new("cancel")
@@ -153,6 +158,7 @@ struct NewTab {
     /// The worktree the tab opens in; its host decides what's missing.
     worktree: Location,
     agent: usize,
+    ask_permission: bool,
     notes: [Option<SharedString>; 5],
     missing: Rc<Missing>,
     on_launch: OnLaunch,
@@ -169,6 +175,7 @@ impl NewTab {
         let mut this = Self {
             worktree,
             agent: 0,
+            ask_permission: false,
             notes: Default::default(),
             missing,
             on_launch,
@@ -208,6 +215,7 @@ impl NewTab {
             location: self.worktree.clone(),
             path: self.worktree.path.clone(),
             agent: Agent::ALL[self.agent],
+            yolo: !self.ask_permission,
         };
         // Close first: closing hands focus back to the old pane, and `on_launch` focuses the new one.
         window.close_dialog(cx);
@@ -225,6 +233,9 @@ impl NewTab {
             "up" => self.agent = step(&enabled, self.agent, -1),
             "down" => self.agent = step(&enabled, self.agent, 1),
             "r" => return self.recheck(cx),
+            "n" if Agent::ALL[self.agent] != Agent::Shell => {
+                self.ask_permission = !self.ask_permission
+            }
             _ => match pick(&enabled, key) {
                 Some(i) => self.agent = i,
                 None => return,
@@ -339,6 +350,28 @@ impl Render for NewTab {
                         ))),
                 )
             })
+            .child(
+                v_flex()
+                    .pl(rems(0.6875))
+                    .gap_1()
+                    .child(
+                        Checkbox::new("normal-mode")
+                            .label("Ask before each action")
+                            .checked(self.ask_permission)
+                            .disabled(Agent::ALL[self.agent] == Agent::Shell)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.ask_permission = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .pl_6()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("When off, the agent runs commands and edits files without asking."),
+                    ),
+            )
     }
 }
 
