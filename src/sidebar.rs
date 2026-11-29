@@ -70,6 +70,8 @@ pub struct ProjectsSidebar {
     /// The open "add SSH location" form with the project it belongs to.
     adding_ssh: Option<(usize, Entity<AddSshForm>)>,
     agents: Vec<(PathBuf, Agent)>,
+    /// Takes focus when a form closes, so app shortcuts keep working.
+    focus: FocusHandle,
 }
 
 impl EventEmitter<WorktreeSelected> for ProjectsSidebar {}
@@ -77,6 +79,7 @@ impl EventEmitter<WorktreeSelected> for ProjectsSidebar {}
 impl ProjectsSidebar {
     pub fn new(projects: Vec<Project>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
+            focus: cx.focus_handle(),
             projects: Vec::new(),
             selected: None,
             creating: None,
@@ -265,19 +268,25 @@ impl ProjectsSidebar {
             .map(|l| l.location.clone())
             .collect();
         let form = cx.new(|cx| AddSshForm::new(project.name.clone(), existing, window, cx));
-        cx.subscribe(&form, move |this, _, event: &SshFormClosed, cx| {
-            this.adding_ssh = None;
-            if let Some(location) = event.added.clone() {
-                let project = &mut this.projects[p];
-                project.locations.push(LocationState {
-                    location,
-                    worktrees: Load::Loading,
-                });
-                this.load(p, this.projects[p].locations.len() - 1, cx);
-                this.save(cx);
-            }
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &form,
+            window,
+            move |this, _, event: &SshFormClosed, window, cx| {
+                this.adding_ssh = None;
+                // The form's input is gone; without this nothing holds focus and shortcuts go dead.
+                this.focus.focus(window, cx);
+                if let Some(location) = event.added.clone() {
+                    let project = &mut this.projects[p];
+                    project.locations.push(LocationState {
+                        location,
+                        worktrees: Load::Loading,
+                    });
+                    this.load(p, this.projects[p].locations.len() - 1, cx);
+                    this.save(cx);
+                }
+                cx.notify();
+            },
+        )
         .detach();
         self.adding_ssh = Some((p, form));
         cx.notify();
@@ -1113,6 +1122,8 @@ impl Render for ProjectsSidebar {
                     false,
                     cx,
                 )
+                .role(Role::Button)
+                .aria_label(project.name.clone())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.projects[p].expanded ^= true;
                     cx.notify();
@@ -1233,6 +1244,8 @@ impl Render for ProjectsSidebar {
                                 selected,
                                 cx,
                             )
+                            .role(Role::Button)
+                            .aria_label(worktree_label(w))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected = Some(key.clone());
                                 cx.emit(WorktreeSelected {
@@ -1291,6 +1304,7 @@ impl Render for ProjectsSidebar {
 
         v_flex()
             .id("projects")
+            .track_focus(&self.focus)
             .w(rems(17.5))
             .h_full()
             .flex_shrink_0()
