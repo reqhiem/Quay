@@ -160,6 +160,19 @@ impl ProjectsSidebar {
         cx.notify();
     }
 
+    /// The loaded worktree at `path`, in any project.
+    pub fn worktree(&self, path: &Path) -> Option<&Worktree> {
+        self.projects
+            .iter()
+            .flat_map(|p| &p.locations)
+            .filter_map(|l| match &l.worktrees {
+                Load::Loaded(list) => Some(list),
+                _ => None,
+            })
+            .flatten()
+            .find(|w| w.path == path)
+    }
+
     /// The first project's name and its locations with their loaded worktrees.
     // ponytail: one project until projects are persisted.
     pub fn choices(&self) -> (String, Vec<(Location, Vec<Worktree>)>) {

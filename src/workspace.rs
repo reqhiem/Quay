@@ -167,6 +167,8 @@ impl Workspace {
             .map_or(launch_dir, |l| l.path.clone());
         let sidebar = cx.new(|cx| ProjectsSidebar::new(projects, window, cx));
         let files = cx.new(|cx| FilesPanel::new(cwd.clone(), window, cx));
+        // Pane headers show the sidebar's branch names.
+        let refresh = cx.observe(&sidebar, |_, _, cx| cx.notify());
         let retarget = cx.subscribe(&sidebar, |this, _, event: &WorktreeSelected, cx| {
             if event.host() == &Host::Local {
                 this.cwd = event.path().to_path_buf();
@@ -184,7 +186,7 @@ impl Workspace {
             cwd,
             sidebar_open: true,
             files_open: true,
-            _subscriptions: vec![retarget],
+            _subscriptions: vec![refresh, retarget],
         };
         this.new_shell_tab(window, cx);
         this
@@ -419,11 +421,18 @@ impl Workspace {
         let theme = cx.theme();
         let agent = pane.launch.agent;
         let path = &pane.launch.path;
-        let worktree = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned();
+        // The branch as the sidebar last loaded it; the directory name until then.
+        let worktree = match self.sidebar.read(cx).worktree(path) {
+            Some(w) => w
+                .branch
+                .clone()
+                .unwrap_or_else(|| w.head.chars().take(7).collect()),
+            None => path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+        };
         let action = |id: (&'static str, PaneId), icon: IconName| {
             Button::new(id).icon(icon).ghost().xsmall()
         };
