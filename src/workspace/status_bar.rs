@@ -26,7 +26,15 @@ impl Workspace {
         });
         let side = || h_flex().flex_1().min_w_0().overflow_hidden();
         StatusBar::new()
-            .child(side().children(left).children(host))
+            .child(
+                side()
+                    .gap_2()
+                    .children(left)
+                    .children(host)
+                    .when(self.current.is_some(), |s| {
+                        s.child(div().flex_shrink_0().child(self.ports.clone()))
+                    }),
+            )
             .child(div().flex_shrink_0().child(self.quota.clone()))
             .child(
                 side()

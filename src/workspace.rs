@@ -26,6 +26,7 @@ use crate::editor::{self, Choice, FileEvent, FileView, confirm};
 use crate::files::{self, FileRequest, FilesPanel, OpenFile};
 use crate::history::History;
 use crate::new_tab::{self, Launch};
+use crate::ports::PortsSummary;
 use crate::project::{self, Host, Location};
 use crate::quota::QuotaSummary;
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected, WorktreeStatus};
@@ -102,6 +103,7 @@ pub struct Workspace {
     focus: FocusHandle,
     sidebar_open: bool,
     files_open: bool,
+    ports: Entity<PortsSummary>,
     quota: Entity<QuotaSummary>,
     _usage: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -155,6 +157,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             sidebar_open: true,
             files_open: true,
+            ports: cx.new(|_| PortsSummary::new()),
             quota: cx.new(QuotaSummary::new),
             _usage: Self::watch_usage(cx),
             _subscriptions: vec![refresh, select, open, file_op, quit],

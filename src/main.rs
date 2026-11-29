@@ -5,6 +5,7 @@ mod files;
 mod history;
 mod new_tab;
 mod path_drop;
+mod ports;
 mod project;
 mod quota;
 mod sidebar;

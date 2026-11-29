@@ -345,6 +345,9 @@ impl Workspace {
     ) {
         self.files
             .update(cx, |files, cx| files.set_worktree(worktree.clone(), cx));
+        self.ports.update(cx, |ports, cx| {
+            ports.set_host(worktree.as_ref().map(|w| w.host.clone()), cx)
+        });
         self.current = worktree;
         let saved = self
             .current
