@@ -2,7 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Escape, Input, InputEvent, InputState},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -46,6 +52,8 @@ struct ProjectState {
 pub struct ProjectsSidebar {
     projects: Vec<ProjectState>,
     selected: Option<(Host, PathBuf)>,
+    /// The open "new worktree" form with the (project, location) it belongs to.
+    creating: Option<(usize, usize, Entity<NewWorktreeForm>)>,
 }
 
 impl EventEmitter<WorktreeSelected> for ProjectsSidebar {}
@@ -71,6 +79,7 @@ impl ProjectsSidebar {
         let this = Self {
             projects,
             selected: None,
+            creating: None,
         };
         for (p, project) in this.projects.iter().enumerate() {
             for l in 0..project.locations.len() {
@@ -112,6 +121,201 @@ impl ProjectsSidebar {
             .ok();
         })
         .detach();
+    }
+
+    fn new_worktree(&mut self, p: usize, l: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &self.projects[p].locations[l];
+        // The first listed worktree is the main checkout; the location itself may be a linked one.
+        let repo = match &state.worktrees {
+            Load::Loaded(list) if !list.is_empty() => list[0].path.clone(),
+            _ => state.location.path.clone(),
+        };
+        let (host, location) = (host_name(&state.location.host), state.location.clone());
+        let form = cx.new(|cx| NewWorktreeForm::new(host, location, repo, window, cx));
+        cx.subscribe(&form, move |this, _, event: &FormClosed, cx| {
+            this.creating = None;
+            if event.created {
+                this.load(p, l, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        self.creating = Some((p, l, form));
+        cx.notify();
+    }
+}
+
+struct FormClosed {
+    created: bool,
+}
+
+/// Inline "new worktree" form, shown under its location.
+struct NewWorktreeForm {
+    host: String,
+    location: Location,
+    /// The main checkout the new worktree's path is derived from.
+    repo: PathBuf,
+    input: Entity<InputState>,
+    error: Option<String>,
+    busy: bool,
+    _input_events: Subscription,
+}
+
+impl EventEmitter<FormClosed> for NewWorktreeForm {}
+
+impl NewWorktreeForm {
+    fn new(
+        host: String,
+        location: Location,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("feature/name"));
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let _input_events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => this.create(cx),
+            _ => {}
+        });
+        Self {
+            host,
+            location,
+            repo,
+            input,
+            error: None,
+            busy: false,
+            _input_events,
+        }
+    }
+
+    fn branch(&self, cx: &App) -> String {
+        self.input.read(cx).value().trim().to_owned()
+    }
+
+    fn create(&mut self, cx: &mut Context<Self>) {
+        let branch = self.branch(cx);
+        if self.busy {
+            return;
+        }
+        if branch.is_empty() {
+            self.error = Some("Enter a branch name.".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let location = self.location.clone();
+        let path = default_path(&self.repo, &branch);
+        let task = cx.background_spawn(async move {
+            worktree::create(&location, &path, &branch).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => cx.emit(FormClosed { created: true }),
+                    Err(e) => this.error = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl Render for NewWorktreeForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let path = default_path(&self.repo, &self.branch(cx));
+        let (title, hint) = match self.location.host {
+            Host::Local => (
+                format!("New worktree on {}", self.host),
+                path.display().to_string(),
+            ),
+            Host::Ssh(_) => (
+                format!("New worktree on {} (ssh)", self.host),
+                format!("{}:{}", self.host, path.display()),
+            ),
+        };
+        v_flex()
+            .gap_2p5()
+            .m_1()
+            .p_2p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.input)
+            .bg(theme.popover)
+            .text_size(rems(0.8125))
+            .on_action(cx.listener(|_, _: &Escape, _, cx| {
+                cx.emit(FormClosed { created: false });
+            }))
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(title))
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Branch"),
+                    )
+                    .child(
+                        Input::new(&self.input)
+                            .prefix(Icon::new(IconName::GitBranch).size_3p5())
+                            .disabled(self.busy),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(rems(0.6875))
+                            .text_color(theme.muted_foreground)
+                            .child(hint),
+                    ),
+            )
+            .children(
+                self.error
+                    .clone()
+                    .map(|e| div().text_xs().text_color(theme.danger).child(e)),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_1p5()
+                    .child(Button::new("new-worktree-cancel").label("Cancel").on_click(
+                        cx.listener(|_, _, _, cx| {
+                            cx.emit(FormClosed { created: false });
+                        }),
+                    ))
+                    .child(
+                        Button::new("new-worktree-create")
+                            .primary()
+                            .label("Create")
+                            .loading(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
+                    ),
+            )
+    }
+}
+
+/// Where a new worktree for `branch` goes: `<repo's parent>/<repo>-wt/<branch>`, slashes flattened.
+fn default_path(repo: &Path, branch: &str) -> PathBuf {
+    let name = repo
+        .file_name()
+        .map_or("repo".into(), |n| n.to_string_lossy());
+    repo.with_file_name(format!("{name}-wt"))
+        .join(branch.replace('/', "-"))
+}
+
+fn host_name(host: &Host) -> String {
+    match host {
+        Host::Local => HOSTNAME.clone(),
+        Host::Ssh(h) => h.clone(),
     }
 }
 
@@ -216,7 +420,7 @@ impl Render for ProjectsSidebar {
             if !project.expanded {
                 continue;
             }
-            for state in &project.locations {
+            for (l, state) in project.locations.iter().enumerate() {
                 let loc = &state.location;
                 let loc_id = format!(
                     "{}:{}:{}",
@@ -234,10 +438,7 @@ impl Render for ProjectsSidebar {
                             .size_4()
                             .text_color(muted),
                         )
-                        .child(div().flex_shrink_0().child(match &loc.host {
-                            Host::Local => HOSTNAME.clone(),
-                            Host::Ssh(h) => h.clone(),
-                        }))
+                        .child(div().flex_shrink_0().child(host_name(&loc.host)))
                         .child(
                             div()
                                 .flex_1()
@@ -247,6 +448,16 @@ impl Render for ProjectsSidebar {
                                 .text_xs()
                                 .text_color(muted)
                                 .child(display_path(loc)),
+                        )
+                        .child(
+                            Button::new(ElementId::from(format!("new-worktree:{loc_id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .tooltip("New worktree…")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.new_worktree(p, l, window, cx)
+                                })),
                         )
                         .into_any_element(),
                 );
@@ -292,6 +503,10 @@ impl Render for ProjectsSidebar {
                         }
                     }
                 }
+                if let Some((_, _, form)) = self.creating.as_ref().filter(|c| (c.0, c.1) == (p, l))
+                {
+                    rows.push(form.clone().into_any_element());
+                }
             }
         }
 
@@ -319,5 +534,20 @@ impl Render for ProjectsSidebar {
                     .child(Icon::new(IconName::Plus).size_4()),
             )
             .children(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_path;
+    use std::path::Path;
+
+    #[test]
+    fn default_path_should_sit_in_a_sibling_wt_dir_with_flattened_branch() {
+        assert_eq!(
+            default_path(Path::new("/srv/quay"), "feat/ci-cache"),
+            Path::new("/srv/quay-wt/feat-ci-cache")
+        );
+        assert_eq!(default_path(Path::new("/"), "x"), Path::new("/repo-wt/x"));
     }
 }
