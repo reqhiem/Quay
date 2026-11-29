@@ -8,14 +8,21 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
 
+use crate::agent::Agent;
+
 const REFRESH: Duration = Duration::from_secs(5 * 60);
+/// Three missed refreshes: the last good reading is no longer current.
+const STALE_SECS: u64 = 15 * 60;
 const PROVIDERS: [&str; 3] = ["Claude", "Codex", "Antigravity"];
+const AGENTS: [Agent; 3] = [Agent::ClaudeCode, Agent::Codex, Agent::Antigravity];
 /// Rollouts scanned for a `token_count` event before giving up on Codex.
 const CODEX_SCAN: usize = 20;
 /// First `agy` to run print-mode `/usage` as a command; older ones prompt the model, costing quota.
@@ -42,9 +49,65 @@ impl Limit {
     }
 }
 
-type Readings = [Option<Vec<Limit>>; 3];
+#[derive(Clone)]
+struct Reading {
+    limits: Vec<Limit>,
+    plan: Option<String>,
+    /// Unix seconds.
+    read_at: u64,
+}
+
+impl Reading {
+    fn new(limits: Vec<Limit>, plan: Option<String>) -> Self {
+        Self {
+            limits,
+            plan,
+            read_at: now(),
+        }
+    }
+
+    fn peak(&self, at: u64) -> f64 {
+        self.limits
+            .iter()
+            .map(|l| l.used_at(at))
+            .fold(0.0, f64::max)
+    }
+
+    fn stale(&self, at: u64) -> bool {
+        at.saturating_sub(self.read_at) > STALE_SECS
+    }
+}
+
+type Readings = [Option<Reading>; 3];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Level {
+    Normal,
+    High,
+    Critical,
+}
+
+impl Level {
+    /// From the value as displayed, so 89.6 shows "90%" and is critical.
+    fn of(pct: f64) -> Self {
+        match pct.round() {
+            p if p >= 90.0 => Self::Critical,
+            p if p >= 75.0 => Self::High,
+            _ => Self::Normal,
+        }
+    }
+
+    fn color(self, cx: &App) -> Hsla {
+        match self {
+            Self::Normal => cx.theme().primary,
+            Self::High => cx.theme().warning,
+            Self::Critical => cx.theme().danger,
+        }
+    }
+}
 
 pub struct QuotaSummary {
+    loaded: bool,
     readings: Readings,
     _refresh: Task<()>,
 }
@@ -61,6 +124,7 @@ impl QuotaSummary {
                             *old = new;
                         }
                     }
+                    this.loaded = true;
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -70,59 +134,251 @@ impl QuotaSummary {
             }
         });
         Self {
+            loaded: false,
             readings: Default::default(),
             _refresh: refresh,
         }
     }
 }
 
+fn tile(agent: Agent, dim: bool, cx: &App) -> Div {
+    h_flex()
+        .size_4()
+        .flex_shrink_0()
+        .justify_center()
+        .rounded_sm()
+        .bg(cx.theme().list_hover)
+        .when(dim, |t| t.opacity(0.5))
+        .child(
+            Icon::empty()
+                .path(agent.icon_path())
+                .size_3()
+                .text_color(agent.tint(cx)),
+        )
+}
+
+fn meter(id: impl Into<ElementId>, pct: f64, color: Hsla) -> Progress {
+    Progress::new(id).xsmall().value(pct as f32).color(color)
+}
+
+fn ago(secs: u64) -> String {
+    if secs < 60 {
+        "just now".into()
+    } else {
+        format!("{} ago", until(secs))
+    }
+}
+
 impl Render for QuotaSummary {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let subtle = cx.theme().muted_foreground;
+        let text = |t: &'static str| h_flex().h_5().px_2().text_xs().text_color(subtle).child(t);
+        if !self.loaded {
+            return text("Reading quotas…").into_any_element();
+        }
+        let readings = self.readings.clone();
         let at = now();
-        let shown: Vec<_> = PROVIDERS
+        let mono = cx.theme().mono_font_family.clone();
+        let segments = AGENTS
             .into_iter()
-            .zip(&self.readings)
-            .filter_map(|(name, limits)| Some((name, limits.clone()?)))
-            .collect();
-        let summary = shown
-            .iter()
-            .map(|(name, limits)| {
-                let peak = limits.iter().map(|l| l.used_at(at)).fold(0.0, f64::max);
-                format!("{name} {peak:.0}%")
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
-        h_flex()
-            .id("quota-summary")
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(summary)
-            .when(!shown.is_empty(), |chip| {
-                chip.tooltip(move |window, cx| {
-                    let shown = shown.clone();
-                    Tooltip::element(move |_, _| {
-                        let now = now();
-                        v_flex().children(shown.iter().flat_map(|(name, limits)| {
-                            limits.iter().map(move |l| {
-                                let reset = l
-                                    .resets_at
-                                    .filter(|&at| at > now)
-                                    .map(|at| format!(" · resets in {}", until(at - now)))
-                                    .unwrap_or_default();
-                                format!("{name} {}: {:.0}%{reset}", l.label, l.used_at(now))
-                            })
-                        }))
+            .zip(&readings)
+            .enumerate()
+            .filter_map(|(i, (agent, reading))| Some((i, agent, reading.as_ref()?)))
+            .map(|(i, agent, reading)| {
+                let pct = reading.peak(at);
+                let level = Level::of(pct);
+                let stale = reading.stale(at);
+                let tone = if stale { subtle } else { level.color(cx) };
+                h_flex()
+                    .gap_1p5()
+                    .child(tile(agent, stale, cx))
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .child(meter(("quota-chip-meter", i), pct, tone)),
+                    )
+                    .when(level == Level::Critical, |s| {
+                        s.child(Icon::new(IconName::TriangleAlert).size_3().text_color(tone))
                     })
-                    .build(window, cx)
-                })
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(if stale || level == Level::Normal {
+                                subtle
+                            } else {
+                                tone
+                            })
+                            .child(format!("{pct:.0}%")),
+                    )
             })
+            .collect::<Vec<_>>();
+        let chip = if segments.is_empty() {
+            h_flex().child(div().text_xs().child("Quota unavailable"))
+        } else {
+            h_flex().gap_3().children(segments)
+        };
+        Popover::new("quota-card")
+            .anchor(Anchor::BottomCenter)
+            .appearance(false)
+            .trigger(
+                Button::new("quota-chip")
+                    .ghost()
+                    .h(px(20.))
+                    .px_2()
+                    .child(chip),
+            )
+            .content(move |_, _, cx| card(&readings, cx))
+            .into_any_element()
     }
+}
+
+fn card(readings: &Readings, cx: &App) -> Div {
+    let theme = cx.theme();
+    let at = now();
+    let subtle = theme.muted_foreground;
+    let mono = theme.mono_font_family.clone();
+    let newest = readings.iter().flatten().map(|r| r.read_at).max();
+    let blocks = AGENTS
+        .into_iter()
+        .zip(PROVIDERS)
+        .zip(readings)
+        .enumerate()
+        .map(|(i, ((agent, name), reading))| {
+            let stale = reading.as_ref().is_some_and(|r| r.stale(at));
+            let status = match reading {
+                None => Some(div().text_xs().text_color(subtle).child("Unavailable")),
+                Some(r) if stale => Some(
+                    div()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(format!("As of {}", ago(at - r.read_at))),
+                ),
+                Some(_) => None,
+            };
+            let rows = reading
+                .iter()
+                .flat_map(|r| &r.limits)
+                .enumerate()
+                .map(|(j, l)| {
+                    let pct = l.used_at(at);
+                    let level = Level::of(pct);
+                    let tone = if stale { subtle } else { level.color(cx) };
+                    let reset = l
+                        .resets_at
+                        .filter(|&t| t > at)
+                        .map_or("—".to_string(), |t| format!("in {}", until(t - at)));
+                    h_flex()
+                        .h(px(18.))
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(112.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(subtle)
+                                .child(l.label.clone()),
+                        )
+                        .child(div().flex_1().child(meter(
+                            ("quota-row-meter", i * 8 + j),
+                            pct,
+                            tone,
+                        )))
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .text_right()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(if stale {
+                                    subtle
+                                } else if level == Level::Normal {
+                                    theme.foreground
+                                } else {
+                                    tone
+                                })
+                                .child(format!("{pct:.0}%")),
+                        )
+                        .child(
+                            div()
+                                .w(px(68.))
+                                .text_right()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(subtle)
+                                .child(reset),
+                        )
+                });
+            v_flex()
+                .gap_1p5()
+                .child(div().h_px().bg(theme.border))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(tile(agent, reading.is_none() || stale, cx))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if reading.is_some() {
+                                    theme.foreground
+                                } else {
+                                    subtle
+                                })
+                                .child(name),
+                        )
+                        .children(
+                            reading
+                                .iter()
+                                .filter_map(|r| r.plan.clone())
+                                .map(|plan| div().text_xs().text_color(subtle).child(plan)),
+                        )
+                        .child(div().flex_1())
+                        .children(status),
+                )
+                .children(rows)
+        });
+    v_flex()
+        .w(px(340.))
+        .p_3()
+        .gap_2p5()
+        .rounded(px(6.))
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.input)
+        .shadow_lg()
+        .child(
+            h_flex()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child("Quota"),
+                )
+                .children(newest.map(|t| {
+                    div()
+                        .text_xs()
+                        .text_color(subtle)
+                        .child(format!("Updated {}", ago(at.saturating_sub(t))))
+                })),
+        )
+        .children(blocks)
 }
 
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// "max" to "Max"; anything that isn't a plain word is dropped rather than shown.
+fn plan_name(raw: &str) -> Option<String> {
+    let mut chars = raw.chars();
+    let first = chars.next()?;
+    (raw.len() <= 16 && raw.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then(|| first.to_uppercase().chain(chars).collect())
 }
 
 fn until(secs: u64) -> String {
@@ -136,7 +392,7 @@ fn until(secs: u64) -> String {
 
 /// Blocking; every source is local or bounded by a timeout.
 fn fetch() -> Readings {
-    let nonempty = |l: Option<Vec<Limit>>| l.filter(|l| !l.is_empty());
+    let nonempty = |r: Option<Reading>| r.filter(|r| !r.limits.is_empty());
     // In parallel, so a slow agy delays the first paint by its own time, not the sum.
     thread::scope(|s| {
         let [claude, codex, agy] = [claude, codex, antigravity].map(|f| s.spawn(f));
@@ -191,7 +447,7 @@ fn run(command: &mut Command, input: Option<&str>, timeout: Duration) -> Option<
     }
 }
 
-fn claude() -> Option<Vec<Limit>> {
+fn claude() -> Option<Reading> {
     let path = config_dir("CLAUDE_CONFIG_DIR", ".claude")?.join(".credentials.json");
     let credentials: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     let token = credentials
@@ -210,7 +466,14 @@ fn claude() -> Option<Vec<Limit>> {
         Some(&format!("header = \"Authorization: Bearer {token}\"\n")),
         Duration::from_secs(15),
     )?;
-    Some(claude_limits(&serde_json::from_str(&body).ok()?))
+    let plan = credentials
+        .pointer("/claudeAiOauth/subscriptionType")
+        .and_then(Value::as_str)
+        .and_then(plan_name);
+    Some(Reading::new(
+        claude_limits(&serde_json::from_str(&body).ok()?),
+        plan,
+    ))
 }
 
 fn claude_limits(usage: &Value) -> Vec<Limit> {
@@ -231,7 +494,7 @@ fn claude_limits(usage: &Value) -> Vec<Limit> {
 }
 
 /// Codex writes its rate limits into every `token_count` event of its session logs.
-fn codex() -> Option<Vec<Limit>> {
+fn codex() -> Option<Reading> {
     let sessions = config_dir("CODEX_HOME", ".codex")?.join("sessions");
     newest_rollouts(&sessions)
         .into_iter()
@@ -241,7 +504,14 @@ fn codex() -> Option<Vec<Limit>> {
             log.lines()
                 .rev()
                 .filter(|line| line.contains("\"token_count\""))
-                .find_map(|line| codex_limits(&serde_json::from_str(line).ok()?))
+                .find_map(|line| {
+                    let event: Value = serde_json::from_str(line).ok()?;
+                    let plan = event
+                        .pointer("/payload/rate_limits/plan_type")
+                        .and_then(Value::as_str)
+                        .and_then(plan_name);
+                    Some(Reading::new(codex_limits(&event)?, plan))
+                })
         })
 }
 
@@ -303,7 +573,7 @@ fn codex_limits(event: &Value) -> Option<Vec<Limit>> {
     (!windows.is_empty()).then_some(windows)
 }
 
-fn antigravity() -> Option<Vec<Limit>> {
+fn antigravity() -> Option<Reading> {
     if AGY_BILLED.load(Ordering::Relaxed) {
         return None;
     }
@@ -340,7 +610,8 @@ fn antigravity() -> Option<Vec<Limit>> {
         AGY_BILLED.store(true, Ordering::Relaxed);
         return None;
     }
-    replies.iter().find_map(antigravity_limits)
+    let limits = replies.iter().find_map(antigravity_limits)?;
+    Some(Reading::new(limits, None))
 }
 
 fn agy_version(output: &str) -> Option<(u64, u64, u64)> {
@@ -458,8 +729,8 @@ fn rfc3339(text: &str) -> Option<u64> {
 mod tests {
     // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
     use super::{
-        AGY_MIN, Limit, PROVIDERS, agy_version, antigravity_limits, claude_limits, codex_limits,
-        fetch, ran_model_turn, rfc3339, until,
+        AGY_MIN, Level, Limit, PROVIDERS, Reading, STALE_SECS, agy_version, antigravity_limits,
+        claude_limits, codex_limits, fetch, plan_name, ran_model_turn, rfc3339, until,
     };
     use serde_json::json;
 
@@ -571,6 +842,32 @@ mod tests {
     }
 
     #[test]
+    fn level_follows_the_displayed_percentage() {
+        assert_eq!(Level::of(74.4), Level::Normal);
+        assert_eq!(Level::of(74.5), Level::High);
+        assert_eq!(Level::of(89.4), Level::High);
+        assert_eq!(Level::of(89.6), Level::Critical);
+    }
+
+    #[test]
+    fn reading_goes_stale_after_fifteen_minutes() {
+        let reading = Reading {
+            limits: vec![],
+            plan: None,
+            read_at: 1_000,
+        };
+        assert!(!reading.stale(1_000 + STALE_SECS));
+        assert!(reading.stale(1_001 + STALE_SECS));
+    }
+
+    #[test]
+    fn plan_names_are_capitalised_and_sanitised() {
+        assert_eq!(plan_name("max").as_deref(), Some("Max"));
+        assert_eq!(plan_name("a b"), None);
+        assert_eq!(plan_name(""), None);
+    }
+
+    #[test]
     fn until_formats_the_largest_units() {
         assert_eq!(until(30), "1m");
         assert_eq!(until(2 * 3600 + 15 * 60), "2h 15m");
@@ -584,7 +881,7 @@ mod tests {
         for (name, limits) in PROVIDERS.into_iter().zip(fetch()) {
             match limits {
                 Some(limits) => {
-                    for l in limits {
+                    for l in limits.limits {
                         println!("{name} {}: {:.1}% reset {:?}", l.label, l.used, l.resets_at);
                     }
                 }
