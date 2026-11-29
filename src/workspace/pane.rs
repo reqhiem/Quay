@@ -1,0 +1,314 @@
+use super::*;
+
+/// A pane's content: one terminal, or a whole Claude Code team in tmux.
+pub(super) enum PaneView {
+    Terminal(Entity<TerminalView>),
+    Team(Entity<TeamsView>),
+}
+
+impl PaneView {
+    pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            PaneView::Terminal(view) => view.focus_handle(cx),
+            PaneView::Team(view) => view.focus_handle(cx),
+        }
+    }
+
+    pub(super) fn element(&self) -> AnyElement {
+        match self {
+            PaneView::Terminal(view) => view.clone().into_any_element(),
+            PaneView::Team(view) => view.clone().into_any_element(),
+        }
+    }
+}
+
+pub(super) struct Pane {
+    pub(super) view: PaneView,
+    /// What the pane runs and where; `launch.path` is its worktree.
+    pub(super) launch: Launch,
+    /// `Some` once the program exited, with its exit code when it has one.
+    pub(super) exited: Option<Option<i32>>,
+    /// Follows the agent's log; `None` where none can be read.
+    pub(super) tracker: Option<Arc<Mutex<Tracker>>>,
+    /// Token use as last read; for a team, the lead's.
+    pub(super) usage: Option<Usage>,
+    pub(super) _subscriptions: Vec<Subscription>,
+}
+
+impl Pane {
+    /// Teammates still running in the pane's team, if it holds one.
+    pub(super) fn teammates(&self, cx: &App) -> usize {
+        match &self.view {
+            PaneView::Team(_) => self.running(cx).saturating_sub(1),
+            PaneView::Terminal(_) => 0,
+        }
+    }
+
+    /// Whether the program, or a teammate, waits for the user, who isn't already in it.
+    pub(super) fn waiting(&self, window: &Window, cx: &App) -> bool {
+        match &self.view {
+            PaneView::Terminal(view) => {
+                let view = view.read(cx);
+                Status::of(self.exited, view.needs_input(), view.has_focus(window))
+                    == Status::NeedsInput
+            }
+            PaneView::Team(team) => self.exited.is_none() && team.read(cx).needs_input(window, cx),
+        }
+    }
+
+    /// How many programs the pane runs: a team counts each of its panes.
+    pub(super) fn running(&self, cx: &App) -> usize {
+        match (&self.view, self.exited) {
+            (_, Some(_)) => 0,
+            (PaneView::Terminal(_), None) => 1,
+            (PaneView::Team(team), None) => team.read(cx).live_panes(),
+        }
+    }
+}
+
+impl Workspace {
+    /// Starts `launch` in a new terminal for pane `id`.
+    pub(super) fn new_pane(
+        &mut self,
+        id: PaneId,
+        launch: Launch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pane {
+        // A fresh one each start: Claude refuses a session id it already has a log for.
+        let tracker = Tracker::new(&launch);
+        let session_id = tracker.as_ref().and_then(Tracker::session_id);
+        // The view takes focus itself on creation.
+        let view =
+            match launch.agent {
+                // ponytail: a remote team needs tmux 3.2+ on the host and isn't checked for it.
+                Agent::ClaudeTeams => {
+                    let command = teams::command(&launch, session_id);
+                    PaneView::Team(cx.new(|cx| TeamsView::new(command, window, cx)))
+                }
+                _ => PaneView::Terminal(cx.new(|cx| {
+                    TerminalView::new(launch.cwd(), launch.command(session_id), window, cx)
+                })),
+            };
+        let handle = view.focus_handle(cx);
+        let focus = cx.on_focus_in(&handle, window, move |this, window, cx| {
+            if let Some(tab) = this
+                .tabs
+                .iter_mut()
+                .filter_map(Tab::panes_mut)
+                .find(|t| t.panes.contains_key(&id))
+            {
+                tab.focused = id;
+                // Focus listeners run during the frame that already rendered the old marker;
+                // notify on the next frame, or the border and split buttons wait for input.
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+            }
+        });
+        let mut subscriptions = vec![focus];
+        match &view {
+            PaneView::Terminal(view) => {
+                let mut rang = false;
+                subscriptions.extend([
+                    cx.subscribe(view, move |this, _, event, cx| {
+                        this.pane_exited(id, event, cx)
+                    }),
+                    // A background tab isn't painted, so its bell must wake the title bar.
+                    cx.observe(view, move |_, view, cx| {
+                        let now = view.read(cx).needs_input();
+                        if std::mem::replace(&mut rang, now) != now {
+                            cx.notify();
+                        }
+                    }),
+                ]);
+            }
+            PaneView::Team(view) => subscriptions.extend([
+                cx.subscribe(view, move |this, _, event, cx| {
+                    this.pane_exited(id, event, cx)
+                }),
+                // Teammates come and go.
+                cx.observe(view, |this, _, cx| {
+                    this.sync_agents(cx);
+                    cx.notify();
+                }),
+            ]),
+        }
+        Pane {
+            view,
+            launch,
+            exited: None,
+            tracker: tracker.map(|t| Arc::new(Mutex::new(t))),
+            usage: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Rereads the logs of live agent panes every 2 s, off the main thread.
+    pub(super) fn watch_usage(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let Ok(trackers) = this.update(cx, |this, _| {
+                    this.tabs
+                        .iter()
+                        .filter_map(Tab::panes)
+                        .flat_map(|tab| &tab.panes)
+                        .filter(|(_, pane)| pane.exited.is_none())
+                        .filter_map(|(id, pane)| Some((*id, pane.tracker.clone()?)))
+                        .collect::<Vec<_>>()
+                }) else {
+                    break;
+                };
+                if trackers.is_empty() {
+                    continue;
+                }
+                let read = cx
+                    .background_executor()
+                    .spawn(async move {
+                        trackers
+                            .into_iter()
+                            .filter_map(|(id, tracker)| Some((id, tracker.lock().ok()?.refresh()?)))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let applied = this.update(cx, |this, cx| {
+                    let mut changed = false;
+                    for (id, usage) in read {
+                        let pane = this
+                            .tabs
+                            .iter_mut()
+                            .filter_map(Tab::panes_mut)
+                            .find_map(|tab| tab.panes.get_mut(&id));
+                        if let Some(pane) = pane
+                            && pane.usage != Some(usage)
+                        {
+                            pane.usage = Some(usage);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    pub(super) fn pane_exited(
+        &mut self,
+        id: PaneId,
+        event: &TerminalEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let TerminalEvent::Exited(code) = event;
+        let Some(pane) = self
+            .tabs
+            .iter_mut()
+            .filter_map(Tab::panes_mut)
+            .find_map(|t| t.panes.get_mut(&id))
+        else {
+            return;
+        };
+        pane.exited = Some(*code);
+        self.sync_agents(cx);
+        cx.notify();
+    }
+
+    /// Runs an exited pane of the active tab again, in place.
+    pub(super) fn restart_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old) = self.tabs[self.active]
+            .panes_mut()
+            .and_then(|tab| tab.panes.remove(&id))
+        else {
+            return;
+        };
+        let pane = self.new_pane(id, old.launch, window, cx);
+        if let Some(tab) = self.tabs[self.active].panes_mut() {
+            tab.panes.insert(id, pane);
+        }
+        self.sync_agents(cx);
+        cx.notify();
+    }
+
+    /// Every pane with a program still running, with how many it runs.
+    pub(super) fn live_panes<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Pane, usize)> {
+        self.tabs
+            .iter()
+            .filter_map(Tab::panes)
+            .flat_map(|tab| tab.panes.values())
+            .map(|pane| (pane, pane.running(cx)))
+            .filter(|(_, n)| *n > 0)
+    }
+
+    /// Each running agent with how many panes run it, then token use: the active tab's, the
+    /// share of context its focused pane fills, and all tabs' together.
+    pub(super) fn status_usage(&self, cx: &Context<Self>) -> Div {
+        let counts = Agent::ALL.into_iter().filter_map(|agent| {
+            let n: usize = self
+                .live_panes(cx)
+                .filter(|(p, _)| p.launch.agent == agent)
+                .map(|(_, n)| n)
+                .sum();
+            (n > 0).then_some((agent, n))
+        });
+        h_flex()
+            .gap_3()
+            .text_xs()
+            .children(counts.map(|(agent, n)| {
+                h_flex()
+                    .id(SharedString::from(format!("running-{}", agent.label())))
+                    .gap_1p5()
+                    .child(agent_tile(agent, cx))
+                    .child(n.to_string())
+                    .tooltip(move |window, cx| Tooltip::new(agent.label()).build(window, cx))
+            }))
+            .child(
+                div()
+                    .id("token-usage")
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.usage_label())
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Tokens in this tab · context used · tokens in all tabs")
+                            .build(window, cx)
+                    }),
+            )
+    }
+
+    /// `45k · 23% · Σ 210k`; "—" for what no log tells.
+    pub(super) fn usage_label(&self) -> String {
+        let tokens = |panes: &HashMap<PaneId, Pane>| {
+            panes
+                .values()
+                .filter_map(|pane| pane.usage.map(|u| u.tokens))
+                .reduce(|a, b| a + b)
+        };
+        let all = self.tabs.iter().filter_map(Tab::panes);
+        let Some(total) = all
+            .filter_map(|tab| tokens(&tab.panes))
+            .reduce(|a, b| a + b)
+        else {
+            return "— tok".into();
+        };
+        let tab = self.tabs.get(self.active).and_then(Tab::panes);
+        let here = tab.and_then(|tab| tokens(&tab.panes));
+        let context = tab.and_then(|tab| tab.panes.get(&tab.focused)?.usage?.context);
+        let here = here.map_or_else(|| "—".into(), usage::short);
+        let context = context.map_or_else(String::new, |c| format!(" · {:.0}%", c * 100.0));
+        format!("{here}{context} · Σ {}", usage::short(total))
+    }
+
+    /// Tells the sidebar which agents run in which worktree.
+    // ponytail: paths only, so a remote worktree at the same path as a local one shares its agents.
+    pub(super) fn sync_agents(&self, cx: &mut Context<Self>) {
+        let agents = self
+            .live_panes(cx)
+            .flat_map(|(pane, n)| {
+                std::iter::repeat_n((pane.launch.path.clone(), pane.launch.agent), n)
+            })
+            .collect();
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.set_agents(agents, cx));
+    }
+}
