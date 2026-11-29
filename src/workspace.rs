@@ -19,7 +19,7 @@ use crate::files::FilesPanel;
 use crate::new_tab::{self, Launch};
 use crate::project::{Host, Location, Project};
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
-use crate::terminal::TerminalView;
+use crate::terminal::{TerminalEvent, TerminalView};
 
 actions!(
     workspace,
@@ -110,7 +110,9 @@ struct Pane {
     view: Entity<TerminalView>,
     /// What the pane runs and where; `launch.path` is its worktree.
     launch: Launch,
-    _focus: Subscription,
+    /// `Some` once the program exited, with its exit code when it has one.
+    exited: Option<Option<i32>>,
+    _subscriptions: [Subscription; 2],
 }
 
 struct Tab {
@@ -182,31 +184,53 @@ impl Workspace {
         this
     }
 
+    fn next_pane_id(&mut self) -> PaneId {
+        self.next_pane += 1;
+        self.next_pane - 1
+    }
+
+    /// Starts `launch` in a new terminal for pane `id`.
     fn new_pane(
         &mut self,
+        id: PaneId,
         launch: Launch,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (PaneId, Pane) {
-        let id = self.next_pane;
-        self.next_pane += 1;
+    ) -> Pane {
         // The terminal takes focus itself on creation.
         let view = cx.new(|cx| TerminalView::new(launch.cwd(), launch.command(), window, cx));
         let handle = view.focus_handle(cx);
-        let _focus = cx.on_focus_in(&handle, window, move |this, _, cx| {
+        let focus = cx.on_focus_in(&handle, window, move |this, _, cx| {
             if let Some(tab) = this.tabs.iter_mut().find(|t| t.panes.contains_key(&id)) {
                 tab.focused = id;
                 cx.notify();
             }
         });
-        (
-            id,
-            Pane {
-                view,
-                launch,
-                _focus,
-            },
-        )
+        let exit = cx.subscribe(&view, move |this, _, TerminalEvent::Exited(code), cx| {
+            let Some(pane) = this.tabs.iter_mut().find_map(|t| t.panes.get_mut(&id)) else {
+                return;
+            };
+            pane.exited = Some(*code);
+            this.sync_agents(cx);
+            cx.notify();
+        });
+        Pane {
+            view,
+            launch,
+            exited: None,
+            _subscriptions: [focus, exit],
+        }
+    }
+
+    /// Runs an exited pane of the active tab again, in place.
+    fn restart_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old) = self.tabs[self.active].panes.remove(&id) else {
+            return;
+        };
+        let pane = self.new_pane(id, old.launch, window, cx);
+        self.tabs[self.active].panes.insert(id, pane);
+        self.sync_agents(cx);
+        cx.notify();
     }
 
     /// Tells the sidebar which agents run in which worktree.
@@ -216,6 +240,7 @@ impl Workspace {
             .tabs
             .iter()
             .flat_map(|tab| tab.panes.values())
+            .filter(|pane| pane.exited.is_none())
             .map(|pane| (pane.launch.path.clone(), pane.launch.agent))
             .collect();
         self.sidebar
@@ -225,7 +250,8 @@ impl Workspace {
     /// Opens a tab running `launch` and activates it.
     pub fn open_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
         let agent = launch.agent;
-        let (id, pane) = self.new_pane(launch, window, cx);
+        let id = self.next_pane_id();
+        let pane = self.new_pane(id, launch, window, cx);
         self.tabs.push(Tab {
             agent,
             layout: Layout::Pane(id),
@@ -246,7 +272,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (id, pane) = self.new_pane(launch, window, cx);
+        let id = self.next_pane_id();
+        let pane = self.new_pane(id, launch, window, cx);
         let tab = &mut self.tabs[self.active];
         tab.layout.split(tab.focused, id, axis);
         tab.panes.insert(id, pane);
@@ -365,6 +392,11 @@ impl Workspace {
         let action = |id: (&'static str, PaneId), icon: IconName| {
             Button::new(id).icon(icon).ghost().xsmall()
         };
+        let status = match pane.exited {
+            None => theme.success,
+            Some(Some(0)) => theme.muted_foreground,
+            Some(_) => theme.danger,
+        };
         h_flex()
             .h(rems(1.875))
             .flex_shrink_0()
@@ -384,9 +416,12 @@ impl Workspace {
                     .size(rems(0.4375))
                     .flex_shrink_0()
                     .rounded_full()
-                    .bg(theme.success),
+                    .bg(status),
             )
             .child(agent.label())
+            .when(pane.exited.is_some(), |row| {
+                row.child(div().text_color(status).child("· exited"))
+            })
             .child(
                 Icon::new(IconName::GitBranch)
                     .size_3p5()
@@ -418,6 +453,40 @@ impl Workspace {
             )
     }
 
+    /// Figma's error callout for an exited pane; Enter-to-restart is a button here because
+    /// the dead terminal still takes the keys.
+    fn exit_callout(&self, id: PaneId, code: Option<i32>, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let message = match code {
+            Some(code) => format!("Process exited with code {code}. Ctrl+Shift+W closes the pane."),
+            None => "Process exited. Ctrl+Shift+W closes the pane.".into(),
+        };
+        h_flex()
+            .flex_shrink_0()
+            .m_3()
+            .px_2p5()
+            .py_2()
+            .gap_2()
+            .rounded(theme.radius)
+            .bg(theme.danger.opacity(0.12))
+            .text_size(rems(0.8125))
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .size_4()
+                    .text_color(theme.danger),
+            )
+            .child(div().flex_1().min_w_0().child(message))
+            .child(
+                Button::new(("restart-pane", id))
+                    .label("Restart")
+                    .outline()
+                    .small()
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.restart_pane(id, window, cx)),
+                    ),
+            )
+    }
+
     fn render_layout(&self, tab: &Tab, layout: &Layout, cx: &Context<Self>) -> AnyElement {
         match layout {
             Layout::Pane(id) => {
@@ -440,7 +509,16 @@ impl Workspace {
                         window.focus(&handle, cx)
                     })
                     .child(self.pane_header(*id, pane, tab.focused == *id, cx))
-                    .child(div().flex_1().min_h_0().child(view))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .when(pane.exited.is_some(), |term| term.opacity(0.6))
+                            .child(view),
+                    )
+                    .when_some(pane.exited, |pane, code| {
+                        pane.child(self.exit_callout(*id, code, cx))
+                    })
                     .into_any_element()
             }
             Layout::Split { id, axis, a, b } => h_resizable(("split", *id))
