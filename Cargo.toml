@@ -3,6 +3,17 @@ name = "quay"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+description = "Rust-native ADE for running CLI coding agents side by side"
+
+[package.metadata.deb]
+maintainer = "Joel Perca <joelperca.vc@gmail.com>"
+section = "devel"
+assets = [
+    ["target/release/quay", "usr/bin/", "755"],
+    ["assets/quay.desktop", "usr/share/applications/", "644"],
+    ["assets/icons/app/quay.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["assets/icons/app/quay-256.png", "usr/share/icons/hicolor/256x256/apps/quay.png", "644"],
+]
 
 [dependencies]
 alacritty_terminal = "0.26"
