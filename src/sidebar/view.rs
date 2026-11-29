@@ -317,64 +317,56 @@ impl Render for ProjectsSidebar {
                     Load::Failed(e) => rows.push(
                         note(format!("Can't list worktrees: {e}"), theme.danger).into_any_element(),
                     ),
-                    Load::Loaded(list) => {
-                        for (i, w) in list.iter().enumerate() {
-                            let key = Location {
-                                host: loc.host.clone(),
-                                path: w.path.clone(),
-                            };
-                            let selected = self.selected.as_ref() == Some(&key);
-                            // The first listed worktree is the main checkout; the location may be another.
-                            let removable = i > 0 && w.path != loc.path;
-                            let item =
-                                actionable(
-                                    row(
-                                        format!(
-                                            "worktree:{}:{}",
-                                            host_key(&loc.host),
-                                            w.path.display()
-                                        ),
-                                        rems(2.),
-                                        cx,
-                                    ),
-                                    selected,
-                                    cx,
-                                )
-                                .role(Role::Button)
-                                .aria_label(worktree_label(w))
-                                .child(Icon::new(IconName::GitBranch).size_4().text_color(muted))
-                                .child(div().flex_1().min_w_0().truncate().child(worktree_label(w)))
-                                .children(self.status_badges(&key, cx))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| this.select(Some(key.clone()), cx),
-                                ));
-                            rows.push(if removable {
-                                let (sidebar, w, location) =
-                                    (cx.entity().downgrade(), w.clone(), loc.clone());
-                                item.context_menu(move |menu, _, _| {
-                                    let (sidebar, w, location) =
-                                        (sidebar.clone(), w.clone(), location.clone());
-                                    menu.item(
-                                        PopupMenuItem::new("Remove worktree…")
-                                            .icon(IconName::Trash)
-                                            .on_click(move |_, window, cx| {
-                                                let (w, location) = (w.clone(), location.clone());
-                                                sidebar
-                                                    .update(cx, |this, cx| {
-                                                        this.remove_worktree(
-                                                            location, w, window, cx,
-                                                        )
-                                                    })
-                                                    .ok();
-                                            }),
-                                    )
-                                })
-                                .into_any_element()
-                            } else {
-                                item.into_any_element()
-                            });
-                        }
-                    }
+                    Load::Loaded(_) => {}
+                }
+                for (i, w) in state.rows().iter().enumerate() {
+                    let key = Location {
+                        host: loc.host.clone(),
+                        path: w.path.clone(),
+                    };
+                    let selected = self.selected.as_ref() == Some(&key);
+                    // The first listed worktree is the main checkout; the location may be another.
+                    let removable = i > 0 && w.path != loc.path;
+                    let item = actionable(
+                        row(
+                            format!("worktree:{}:{}", host_key(&loc.host), w.path.display()),
+                            rems(2.),
+                            cx,
+                        ),
+                        selected,
+                        cx,
+                    )
+                    .role(Role::Button)
+                    .aria_label(worktree_label(w))
+                    .child(Icon::new(IconName::GitBranch).size_4().text_color(muted))
+                    .child(div().flex_1().min_w_0().truncate().child(worktree_label(w)))
+                    .children(self.status_badges(&key, cx))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.select(Some(key.clone()), cx)),
+                    );
+                    rows.push(if removable {
+                        let (sidebar, w, location) =
+                            (cx.entity().downgrade(), w.clone(), loc.clone());
+                        item.context_menu(move |menu, _, _| {
+                            let (sidebar, w, location) =
+                                (sidebar.clone(), w.clone(), location.clone());
+                            menu.item(
+                                PopupMenuItem::new("Remove worktree…")
+                                    .icon(IconName::Trash)
+                                    .on_click(move |_, window, cx| {
+                                        let (w, location) = (w.clone(), location.clone());
+                                        sidebar
+                                            .update(cx, |this, cx| {
+                                                this.remove_worktree(location, w, window, cx)
+                                            })
+                                            .ok();
+                                    }),
+                            )
+                        })
+                        .into_any_element()
+                    } else {
+                        item.into_any_element()
+                    });
                 }
                 if let Some((_, _, form)) = self.creating.as_ref().filter(|c| (c.0, c.1) == (p, l))
                 {

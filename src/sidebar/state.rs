@@ -85,15 +85,24 @@ impl LocationState {
         }
     }
 
-    /// Whether the location row is itself a worktree to select: when no listed worktree is the
-    /// location and the listing failed or came back empty, or while it is selected or has tabs.
+    /// The worktree rows to show; a failed reload keeps the last listing's.
+    pub(super) fn rows(&self) -> &[Worktree] {
+        match &self.worktrees {
+            Load::Loading => &[],
+            Load::Loaded(list) => list,
+            Load::Failed(_) => &self.known,
+        }
+    }
+
+    /// Whether the location row is itself a worktree to select: when no worktree row is the
+    /// location and there are no rows, or while it is selected or has tabs.
     pub(super) fn selectable(&self, selected: bool, tabs: usize) -> bool {
+        let rows = self.rows();
         match &self.worktrees {
             Load::Loading => selected || tabs > 0,
-            Load::Failed(_) => true,
-            Load::Loaded(list) => {
-                !list.iter().any(|w| w.path == self.location.path)
-                    && (list.is_empty() || selected || tabs > 0)
+            _ => {
+                !rows.iter().any(|w| w.path == self.location.path)
+                    && (rows.is_empty() || selected || tabs > 0)
             }
         }
     }

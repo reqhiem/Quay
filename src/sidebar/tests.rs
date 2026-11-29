@@ -60,6 +60,32 @@ fn location_should_be_selectable_when_its_listing_failed() {
     assert!(state(Load::Failed("down".into())).selectable(false, 0));
 }
 
+fn failed_after(known: Vec<Worktree>) -> LocationState {
+    LocationState {
+        known,
+        ..state(Load::Failed("down".into()))
+    }
+}
+
+#[test]
+fn rows_should_keep_the_last_listing_when_a_reload_failed() {
+    let failed = failed_after(vec![worktree("/home/u/repo")]);
+    assert_eq!(failed.rows().len(), 1);
+}
+
+#[test]
+fn location_should_not_be_selectable_after_a_failed_reload_when_a_known_row_is_the_location() {
+    assert!(!failed_after(vec![worktree("~/repo")]).selectable(true, 2));
+}
+
+#[test]
+fn location_should_stay_selectable_after_a_failed_reload_only_while_selected_or_with_tabs() {
+    let failed = failed_after(vec![worktree("/home/u/repo")]);
+    assert!(
+        failed.selectable(false, 2) && failed.selectable(true, 0) && !failed.selectable(false, 0)
+    );
+}
+
 #[test]
 fn location_should_stay_selectable_while_it_has_tabs_after_listing_other_paths() {
     let listed = state(Load::Loaded(vec![worktree("/home/u/repo")]));
