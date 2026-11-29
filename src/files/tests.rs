@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use super::{parse_branch, parse_status, relevant};
+use super::watch::relevant;
+use super::{parse_branch, parse_status};
 
 #[test]
 fn drops_git_and_ignored_noise_only() {
