@@ -1,8 +1,9 @@
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
-use super::{
-    AGY_MIN, Level, Limit, PROVIDERS, Reading, STALE_SECS, agy_version, antigravity_limits,
-    claude_limits, codex_limits, fetch, plan_name, ran_model_turn, rfc3339, until,
+use super::fetch::{
+    AGY_MIN, agy_version, antigravity_limits, claude_limits, codex_limits, fetch, ran_model_turn,
+    rfc3339,
 };
+use super::{Level, Limit, PROVIDERS, Reading, STALE_SECS, plan_name, until};
 use serde_json::json;
 
 #[test]
