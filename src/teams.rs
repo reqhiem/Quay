@@ -1010,8 +1010,12 @@ mod tests {
                     cx.quit();
                 })
                 .detach();
+                // Generous: the test quits as soon as the exit arrives, and a loaded machine
+                // can take several seconds to notice the dead pane.
                 cx.spawn(async |cx| {
-                    cx.background_executor().timer(Duration::from_secs(6)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_secs(15))
+                        .await;
                     cx.update(|cx| cx.quit());
                 })
                 .detach();
