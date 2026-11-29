@@ -1,3 +1,4 @@
+mod files;
 mod project;
 mod sidebar;
 mod theme;
@@ -11,11 +12,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use files::FilesPanel;
 use project::{Host, Location, Project};
-use sidebar::ProjectsSidebar;
+use sidebar::{ProjectsSidebar, WorktreeSelected};
 
 struct Workspace {
     sidebar: Entity<ProjectsSidebar>,
+    files: Entity<FilesPanel>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
@@ -28,11 +32,22 @@ impl Workspace {
                 .map_or("/".into(), |n| n.to_string_lossy().into_owned()),
             locations: vec![Location {
                 host: Host::Local,
-                path: cwd,
+                path: cwd.clone(),
             }],
         };
+        let sidebar = cx.new(|cx| ProjectsSidebar::new(vec![project], window, cx));
+        let files = cx.new(|cx| FilesPanel::new(cwd, window, cx));
+        let retarget = cx.subscribe(&sidebar, |this, _, event: &WorktreeSelected, cx| {
+            if event.host() == &Host::Local {
+                let path = event.path().to_path_buf();
+                this.files
+                    .update(cx, |files, cx| files.set_worktree(path, cx));
+            }
+        });
         Self {
-            sidebar: cx.new(|cx| ProjectsSidebar::new(vec![project], window, cx)),
+            sidebar,
+            files,
+            _subscriptions: vec![retarget],
         }
     }
 }
@@ -57,14 +72,7 @@ impl Render for Workspace {
                             .child(TabBar::new("tabs").child(Tab::new().label("Shell")))
                             .child(div().flex_1().p_4().child("Tabs")),
                     )
-                    .child(
-                        v_flex()
-                            .w_64()
-                            .p_2()
-                            .border_l_1()
-                            .border_color(theme.border)
-                            .child("Files"),
-                    ),
+                    .child(self.files.clone()),
             )
             .child(StatusBar::new().left("No agents").right("0 tokens"))
     }

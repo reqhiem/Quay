@@ -1,0 +1,450 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::tree::{TreeItem, TreeState, tree};
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+#[derive(Debug, PartialEq)]
+struct Change {
+    /// M modified, A added, D deleted, R renamed, ? untracked, U unmerged.
+    status: char,
+    path: String,
+}
+
+struct Snapshot {
+    branch: Option<String>,
+    files: Vec<String>,
+    changes: Vec<Change>,
+}
+
+enum Load {
+    Loading,
+    Loaded,
+    Failed(String),
+}
+
+pub struct FilesPanel {
+    worktree: PathBuf,
+    tree: Entity<TreeState>,
+    state: Load,
+    branch: Option<String>,
+    changes: Vec<Change>,
+    letters: Rc<HashMap<String, char>>,
+    changes_open: bool,
+    // Replacing the task cancels the previous load, so a stale result never lands.
+    _load: Task<()>,
+}
+
+impl FilesPanel {
+    pub fn new(worktree: PathBuf, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self {
+            worktree,
+            tree: cx.new(|cx| TreeState::new(cx)),
+            state: Load::Loading,
+            branch: None,
+            changes: Vec::new(),
+            letters: Rc::default(),
+            changes_open: true,
+            _load: Task::ready(()),
+        };
+        this.load(cx);
+        this
+    }
+
+    pub fn set_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if path == self.worktree {
+            return;
+        }
+        self.worktree = path;
+        self.apply(
+            Ok(Snapshot {
+                branch: None,
+                files: Vec::new(),
+                changes: Vec::new(),
+            }),
+            cx,
+        );
+        self.state = Load::Loading;
+        self.load(cx);
+    }
+
+    // ponytail: one snapshot per worktree, no refresh; add a watcher or manual reload when needed.
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let path = self.worktree.clone();
+        let task = cx.background_spawn(async move { snapshot(&path) });
+        self._load = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| this.apply(result, cx)).ok();
+        });
+    }
+
+    fn apply(&mut self, result: Result<Snapshot, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(s) => {
+                self.letters = Rc::new(
+                    s.changes
+                        .iter()
+                        .map(|c| (c.path.clone(), c.status))
+                        .collect(),
+                );
+                let items = tree_items(&s.files);
+                self.tree.update(cx, |t, cx| t.set_items(items, cx));
+                self.branch = s.branch;
+                self.changes = s.changes;
+                self.state = Load::Loaded;
+            }
+            Err(e) => self.state = Load::Failed(e),
+        }
+        cx.notify();
+    }
+}
+
+fn status_color(status: char, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match status {
+        'A' | '?' => theme.success,
+        'D' | 'U' => theme.danger,
+        _ => theme.warning,
+    }
+}
+
+fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
+fn snapshot(path: &Path) -> Result<Snapshot, String> {
+    let status = git(
+        path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-b",
+            "--untracked-files=all",
+        ],
+    )?;
+    let (branch, changes) = parse_status(&String::from_utf8_lossy(&status));
+    let listed = git(
+        path,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+    )?;
+    // Nested repos are listed as `dir/`; skip them.
+    let mut files: Vec<String> = listed
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty() && !p.ends_with(b"/"))
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(Snapshot {
+        branch,
+        files,
+        changes,
+    })
+}
+
+fn parse_branch(line: &str) -> Option<String> {
+    if line.starts_with("HEAD (no branch)") {
+        return None;
+    }
+    let line = line
+        .strip_prefix("No commits yet on ")
+        .or_else(|| line.strip_prefix("Initial commit on "))
+        .unwrap_or(line);
+    line.split("...")
+        .next()?
+        .split(' ')
+        .next()
+        .map(str::to_owned)
+}
+
+/// Parses `git status --porcelain=v1 -z -b`.
+fn parse_status(out: &str) -> (Option<String>, Vec<Change>) {
+    let mut branch = None;
+    let mut changes = Vec::new();
+    let mut fields = out.split('\0').filter(|f| !f.is_empty());
+    while let Some(f) = fields.next() {
+        if let Some(b) = f.strip_prefix("## ") {
+            branch = parse_branch(b);
+            continue;
+        }
+        let (Some(xy), Some(path)) = (f.get(..2), f.get(3..)) else {
+            continue;
+        };
+        let (x, y) = (xy.as_bytes()[0] as char, xy.as_bytes()[1] as char);
+        let status = if xy == "??" {
+            '?'
+        } else if xy.contains('U') || matches!(xy, "AA" | "DD") {
+            'U'
+        } else if y != ' ' {
+            y
+        } else {
+            x
+        };
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            fields.next(); // the original path of a rename or copy
+        }
+        changes.push(Change {
+            status,
+            path: path.to_owned(),
+        });
+    }
+    (branch, changes)
+}
+
+#[derive(Default)]
+struct Dir {
+    dirs: BTreeMap<String, Dir>,
+    files: Vec<String>,
+}
+
+/// Folders first, then files; ids are repo-relative paths.
+fn tree_items(files: &[String]) -> Vec<TreeItem> {
+    fn items(dir: &Dir, prefix: &str) -> Vec<TreeItem> {
+        let dirs = dir.dirs.iter().map(|(name, d)| {
+            let id = format!("{prefix}{name}");
+            TreeItem::new(id.clone(), name.clone()).children(items(d, &format!("{id}/")))
+        });
+        let files = dir
+            .files
+            .iter()
+            .map(|f| TreeItem::new(f.clone(), f.rsplit('/').next().unwrap_or(f).to_owned()));
+        dirs.chain(files).collect()
+    }
+
+    let mut root = Dir::default();
+    for file in files {
+        let mut dir = &mut root;
+        let mut parts: Vec<&str> = file.split('/').collect();
+        parts.pop();
+        for part in parts {
+            dir = dir.dirs.entry(part.to_owned()).or_default();
+        }
+        dir.files.push(file.clone());
+    }
+    items(&root, "")
+}
+
+impl Render for FilesPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+        let hover = theme.list_hover;
+
+        let name = self.branch.clone().unwrap_or_else(|| {
+            self.worktree
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        });
+
+        let body = match &self.state {
+            Load::Loading => div()
+                .px_2()
+                .text_xs()
+                .text_color(muted)
+                .child("Loading…")
+                .into_any_element(),
+            Load::Failed(e) => div()
+                .px_2()
+                .text_xs()
+                .text_color(theme.danger)
+                .child(e.clone())
+                .into_any_element(),
+            Load::Loaded => {
+                let letters = self.letters.clone();
+                let mono = mono.clone();
+                tree(&self.tree, move |_, entry, _, _, cx| {
+                    let theme = cx.theme();
+                    let item = entry.item();
+                    let letter = letters.get(&*item.id).copied();
+                    let icon = if !entry.is_folder() {
+                        IconName::File
+                    } else if entry.is_expanded() {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    };
+                    ListItem::new(ElementId::from(item.id.clone()))
+                        .h(rems(1.625))
+                        .py_0()
+                        .pl(rems(0.5 + 0.875 * entry.depth() as f32))
+                        .pr_2()
+                        .rounded_sm()
+                        .text_size(rems(0.8125))
+                        .text_color(theme.sidebar_foreground)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(item.label.clone()),
+                                )
+                                .when_some(letter, |row, c| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(mono.clone())
+                                            .text_color(status_color(c, cx))
+                                            .child(c.to_string()),
+                                    )
+                                }),
+                        )
+                })
+                .into_any_element()
+            }
+        };
+
+        let rows = self.changes.iter().map(|c| {
+            h_flex()
+                .id(ElementId::from(format!("change:{}", c.path)))
+                .h(rems(1.625))
+                .px_2()
+                .gap_1p5()
+                .flex_shrink_0()
+                .rounded_sm()
+                .text_size(rems(0.8125))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(mono.clone())
+                        .text_color(status_color(c.status, cx))
+                        .child(c.status.to_string()),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(c.path.clone()))
+        });
+
+        v_flex()
+            .w_72()
+            .h_full()
+            .flex_shrink_0()
+            .p_2()
+            .gap_px()
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
+            .border_l_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                div()
+                    .h_8()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("Files · {name}")),
+                    )
+                    .child(Icon::new(IconName::Ellipsis).size_4()),
+            )
+            .child(v_flex().flex_1().min_h_0().child(body))
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .pt_2()
+                    .gap_px()
+                    .border_t_1()
+                    .border_color(theme.sidebar_border)
+                    .child(
+                        h_flex()
+                            .id("changes-toggle")
+                            .h_8()
+                            .px_2()
+                            .gap_1p5()
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |s| s.bg(hover))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.changes_open ^= true;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if self.changes_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size_3p5(),
+                            )
+                            .child(div().flex_1().child("Changes"))
+                            .child(self.changes.len().to_string()),
+                    )
+                    .when(self.changes_open, |s| {
+                        s.child(
+                            v_flex()
+                                .id("changes")
+                                .max_h(rems(12.))
+                                .overflow_y_scroll()
+                                .children(rows),
+                        )
+                    }),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_branch, parse_status};
+
+    #[test]
+    fn parses_status_branch_and_changes() {
+        let out = "## main...origin/main [ahead 1]\0 M src/a.rs\0A  b.rs\0R  new.rs\0old.rs\0?? c.rs\0 D d.rs\0";
+        let (branch, changes) = parse_status(out);
+        assert_eq!(branch.as_deref(), Some("main"));
+        let got: Vec<_> = changes
+            .iter()
+            .map(|c| (c.status, c.path.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ('M', "src/a.rs"),
+                ('A', "b.rs"),
+                ('R', "new.rs"),
+                ('?', "c.rs"),
+                ('D', "d.rs")
+            ]
+        );
+        assert_eq!(
+            parse_branch("No commits yet on main").as_deref(),
+            Some("main")
+        );
+        assert_eq!(parse_branch("HEAD (no branch)"), None);
+    }
+}
