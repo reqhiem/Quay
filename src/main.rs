@@ -1,3 +1,4 @@
+mod agent;
 mod files;
 mod project;
 mod sidebar;
