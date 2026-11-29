@@ -263,6 +263,7 @@ impl Workspace {
             path: key.path.clone(),
             location: key,
             agent: Agent::Shell,
+            yolo: false,
         })
     }
 

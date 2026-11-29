@@ -69,6 +69,16 @@ impl Agent {
         }
     }
 
+    fn yolo_flag(self) -> Option<&'static str> {
+        match self {
+            Agent::ClaudeCode | Agent::ClaudeTeams | Agent::Antigravity => {
+                Some("--dangerously-skip-permissions")
+            }
+            Agent::Codex => Some("--dangerously-bypass-approvals-and-sandbox"),
+            Agent::Shell => None,
+        }
+    }
+
     /// The command line the agent runs, `None` for a plain shell.
     fn line(self) -> Option<&'static str> {
         match self {
@@ -106,14 +116,15 @@ impl Agent {
         location: &Location,
         path: &Path,
         session_id: Option<&str>,
+        yolo: bool,
     ) -> Option<Vec<String>> {
         match &location.host {
-            Host::Local => Some(vec![shell(), "-lic".into(), self.inner(session_id)?]),
+            Host::Local => Some(vec![shell(), "-lic".into(), self.inner(session_id, yolo)?]),
             Host::Ssh(dest) => {
                 let remote = format!(
                     "cd {} && {}",
                     remote_path(&path.to_string_lossy()),
-                    self.run(session_id)
+                    self.run(session_id, yolo)
                 );
                 Some(["ssh", "-t", "--", dest, &remote].map(String::from).into())
             }
@@ -130,6 +141,7 @@ impl Agent {
         path: &Path,
         session: &str,
         session_id: Option<&str>,
+        yolo: bool,
     ) -> Vec<String> {
         let tmux = ["tmux", "-L", "quay", "-f", "/dev/null", "-C", "new-session"];
         let tmux = tmux
@@ -139,7 +151,7 @@ impl Agent {
         let dir = path.to_string_lossy();
         match &location.host {
             Host::Local => {
-                let run = self.command(location, path, session_id);
+                let run = self.command(location, path, session_id, yolo);
                 let run = run.unwrap_or_else(|| vec![shell(), "-l".into()]);
                 let start = ["-c".into(), dir.into_owned(), "--".into()];
                 tmux.chain(start).chain(run).collect()
@@ -150,7 +162,7 @@ impl Agent {
                     "cd {} && exec {} {}",
                     remote_path(&dir),
                     tmux.join(" "),
-                    quote(&self.run(session_id))
+                    quote(&self.run(session_id, yolo))
                 );
                 ["ssh", "-T", "--", dest, &remote].map(String::from).into()
             }
@@ -158,17 +170,20 @@ impl Agent {
     }
 
     /// The agent's line, replacing the login shell once PATH is set up.
-    fn inner(self, session_id: Option<&str>) -> Option<String> {
-        let line = self.line()?;
-        Some(match session_id {
-            Some(id) if self.program() == "claude" => format!("exec {line} --session-id {id}"),
-            _ => format!("exec {line}"),
-        })
+    fn inner(self, session_id: Option<&str>, yolo: bool) -> Option<String> {
+        let mut line = format!("exec {}", self.line()?);
+        if let Some(flag) = self.yolo_flag().filter(|_| yolo) {
+            line = format!("{line} {flag}");
+        }
+        if let Some(id) = session_id.filter(|_| self.program() == "claude") {
+            line = format!("{line} --session-id {id}");
+        }
+        Some(line)
     }
 
     /// The agent, or a shell, through the remote login shell.
-    fn run(self, session_id: Option<&str>) -> String {
-        match self.inner(session_id) {
+    fn run(self, session_id: Option<&str>, yolo: bool) -> String {
+        match self.inner(session_id, yolo) {
             Some(inner) => format!(r#"exec "$SHELL" -lic {}"#, quote(&inner)),
             None => r#"exec "$SHELL" -l"#.into(),
         }
@@ -194,18 +209,25 @@ mod tests {
     #[test]
     fn command_should_run_local_agents_through_the_login_shell() {
         let argv = Agent::Codex
-            .command(&at(Host::Local), Path::new("/w"), None)
+            .command(&at(Host::Local), Path::new("/w"), None, true)
             .unwrap();
-        assert_eq!(argv[1..], ["-lic", "exec codex"]);
         assert_eq!(
-            Agent::Shell.command(&at(Host::Local), Path::new("/w"), None),
+            argv[1..],
+            [
+                "-lic",
+                "exec codex --dangerously-bypass-approvals-and-sandbox"
+            ]
+        );
+        assert_eq!(
+            Agent::Shell.command(&at(Host::Local), Path::new("/w"), None, true),
             None
         );
     }
 
     #[test]
     fn tmux_control_should_start_teams_on_the_quay_socket() {
-        let argv = Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1", None);
+        let argv =
+            Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1", None, true);
         assert_eq!(
             argv[..16],
             [
@@ -230,13 +252,17 @@ mod tests {
         assert_eq!(argv[17], "-lic");
         assert_eq!(
             argv[18],
-            format!("exec {}", Agent::ClaudeTeams.line().unwrap())
+            format!(
+                "exec {} --dangerously-skip-permissions",
+                Agent::ClaudeTeams.line().unwrap()
+            )
         );
         let remote = Agent::ClaudeTeams.tmux_control(
             &at(Host::Ssh("me@box".into())),
             Path::new("/srv"),
             "s1",
             None,
+            true,
         );
         assert_eq!(remote[..4], ["ssh", "-T", "--", "me@box"]);
         let line = Agent::ClaudeTeams.line().unwrap();
@@ -246,7 +272,7 @@ mod tests {
                 "cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 {}",
                 quote(&format!(
                     r#"exec "$SHELL" -lic {}"#,
-                    quote(&format!("exec {line}"))
+                    quote(&format!("exec {line} --dangerously-skip-permissions"))
                 ))
             )
         );
@@ -275,19 +301,25 @@ mod tests {
     #[test]
     fn command_should_pass_the_session_id_to_claude_only() {
         let local = at(Host::Local);
-        let claude = Agent::ClaudeCode.command(&local, Path::new("/w"), Some("abc"));
-        assert_eq!(claude.unwrap()[2], "exec claude --session-id abc");
-        let teams = Agent::ClaudeTeams.command(&local, Path::new("/w"), Some("abc"));
-        assert!(teams.unwrap()[2].ends_with("}}' --session-id abc"));
-        let codex = Agent::Codex.command(&local, Path::new("/w"), Some("abc"));
-        assert_eq!(codex.unwrap()[2], "exec codex");
+        let claude = Agent::ClaudeCode.command(&local, Path::new("/w"), Some("abc"), true);
+        assert_eq!(
+            claude.unwrap()[2],
+            "exec claude --dangerously-skip-permissions --session-id abc"
+        );
+        let teams = Agent::ClaudeTeams.command(&local, Path::new("/w"), Some("abc"), true);
+        assert!(teams.unwrap()[2].ends_with("}}' --dangerously-skip-permissions --session-id abc"));
+        let codex = Agent::Codex.command(&local, Path::new("/w"), Some("abc"), true);
+        assert_eq!(
+            codex.unwrap()[2],
+            "exec codex --dangerously-bypass-approvals-and-sandbox"
+        );
     }
 
     #[test]
     fn command_should_quote_the_remote_path_for_ssh() {
         let host = Host::Ssh("me@box".into());
         let argv = Agent::ClaudeCode
-            .command(&at(host.clone()), Path::new("/srv/it's here"), None)
+            .command(&at(host.clone()), Path::new("/srv/it's here"), None, false)
             .unwrap();
         assert_eq!(argv[..4], ["ssh", "-t", "--", "me@box"]);
         assert_eq!(
@@ -295,8 +327,24 @@ mod tests {
             r#"cd '/srv/it'\''s here' && exec "$SHELL" -lic 'exec claude'"#
         );
         let shell = Agent::Shell
-            .command(&at(host), Path::new("/srv"), None)
+            .command(&at(host), Path::new("/srv"), None, true)
             .unwrap();
         assert_eq!(shell[4], r#"cd '/srv' && exec "$SHELL" -l"#);
+    }
+
+    #[test]
+    fn command_should_flag_every_agent_in_yolo_mode_and_none_otherwise() {
+        let local = at(Host::Local);
+        let line = |agent: Agent, yolo| agent.command(&local, Path::new("/w"), None, yolo);
+        let flags = [
+            (Agent::ClaudeCode, "--dangerously-skip-permissions"),
+            (Agent::Antigravity, "--dangerously-skip-permissions"),
+            (Agent::Codex, "--dangerously-bypass-approvals-and-sandbox"),
+        ];
+        for (agent, flag) in flags {
+            assert!(line(agent, true).unwrap()[2].ends_with(flag));
+            assert!(!line(agent, false).unwrap()[2].contains("dangerously"));
+        }
+        assert_eq!(line(Agent::Shell, true), None);
     }
 }
