@@ -21,10 +21,10 @@ use gpui_kit::*;
 use crate::agent::Agent;
 use crate::project::{Host, Location, Project, Worktree};
 
-actions!(sidebar, [RemoveWorktree]);
+actions!(sidebar, [ConfirmRemove]);
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("ctrl-enter", RemoveWorktree, None)]);
+    cx.bind_keys([KeyBinding::new("ctrl-enter", ConfirmRemove, None)]);
 }
 use crate::worktree;
 
@@ -198,31 +198,33 @@ impl ProjectsSidebar {
 
     fn load(&self, p: usize, l: usize, cx: &mut Context<Self>) {
         let location = self.projects[p].locations[l].location.clone();
-        let task = cx
-            .background_spawn(async move { worktree::list(&location).map_err(|e| e.to_string()) });
+        let listed = location.clone();
+        let task =
+            cx.background_spawn(async move { worktree::list(&listed).map_err(|e| e.to_string()) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                let Some(state) = this
+                // Match by value: a removal meanwhile may have moved the location to another slot,
+                // or taken it away.
+                for state in this
                     .projects
-                    .get_mut(p)
-                    .and_then(|p| p.locations.get_mut(l))
-                else {
-                    return;
-                };
-                state.worktrees = match result {
-                    Ok(list) => {
-                        // Start on the worktree the project was opened at.
-                        if this.selected.is_none()
-                            && state.location.host == Host::Local
-                            && list.iter().any(|w| w.path == state.location.path)
-                        {
-                            this.selected = Some((Host::Local, state.location.path.clone()));
-                        }
-                        Load::Loaded(list)
-                    }
-                    Err(e) => Load::Failed(e),
-                };
+                    .iter_mut()
+                    .flat_map(|p| &mut p.locations)
+                    .filter(|state| state.location == location)
+                {
+                    state.worktrees = match &result {
+                        Ok(list) => Load::Loaded(list.clone()),
+                        Err(e) => Load::Failed(e.clone()),
+                    };
+                }
+                // Start on the worktree the project was opened at.
+                if let Ok(list) = &result
+                    && this.selected.is_none()
+                    && location.host == Host::Local
+                    && list.iter().any(|w| w.path == location.path)
+                {
+                    this.selected = Some((Host::Local, location.path.clone()));
+                }
                 cx.notify();
             })
             .ok();
@@ -281,6 +283,107 @@ impl ProjectsSidebar {
         cx.notify();
     }
 
+    /// Asks before taking a location out of its project; the project's last one takes the project too.
+    fn remove_location(&mut self, p: usize, l: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let project = &self.projects[p];
+        let location = &project.locations[l].location;
+        let (host, path, name) = (
+            host_name(&location.host),
+            location.path.display(),
+            &project.name,
+        );
+        let last = project.locations.len() == 1;
+        let (title, action, body): (SharedString, _, _) = if last {
+            (
+                format!("Remove project {name}?").into(),
+                "Remove project",
+                format!(
+                    "{path} on {host} is the project's last location, so the project goes too. Nothing on {host} is deleted."
+                ),
+            )
+        } else {
+            (
+                format!("Remove location {host} from {name}?").into(),
+                "Remove location",
+                format!("{path} on {host} leaves the project. Nothing on {host} is deleted."),
+            )
+        };
+        let dialog = cx.new(|cx| LocationDialog {
+            focus: cx.focus_handle(),
+            body: body.into(),
+        });
+        cx.subscribe(&dialog, move |this, _, _: &Confirmed, cx| {
+            this.drop_location(p, l, cx)
+        })
+        .detach();
+        // Enter must never remove: it cancels, and only the button or Ctrl+Enter removes.
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |modal, window, cx| {
+            if initial_focus.replace(false) {
+                let focus = dialog.read(cx).focus.clone();
+                focus.focus(window, cx);
+            }
+            let confirm = dialog.clone();
+            modal
+                .title(title.clone())
+                .close_button(false)
+                .w(rems(30.).to_pixels(window.rem_size()))
+                .child(dialog.clone())
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("remove").danger().label(action).on_click(
+                            move |_, window, cx| {
+                                confirm.update(cx, |dialog, cx| dialog.confirm(window, cx))
+                            },
+                        )),
+                )
+        });
+    }
+
+    fn drop_location(&mut self, p: usize, l: usize, cx: &mut Context<Self>) {
+        // Open forms address locations by position, which this shifts.
+        self.creating = None;
+        self.adding_ssh = None;
+        let state = if self.projects[p].locations.len() == 1 {
+            self.projects.remove(p).locations.remove(l)
+        } else {
+            self.projects[p].locations.remove(l)
+        };
+        // Don't leave the files panel on a worktree that is no longer listed.
+        let on_removed = |sel: &(Host, PathBuf)| {
+            sel.0 == state.location.host
+                && matches!(&state.worktrees, Load::Loaded(list) if list.iter().any(|w| w.path == sel.1))
+        };
+        if self.selected.as_ref().is_some_and(on_removed) {
+            let next = self
+                .projects
+                .iter()
+                .flat_map(|p| &p.locations)
+                .find_map(|s| match &s.worktrees {
+                    Load::Loaded(list) => list
+                        .first()
+                        .map(|w| (s.location.host.clone(), w.path.clone())),
+                    _ => None,
+                });
+            if let Some((host, path)) = &next {
+                cx.emit(WorktreeSelected {
+                    host: host.clone(),
+                    path: path.clone(),
+                });
+            }
+            self.selected = next;
+        }
+        self.save(cx);
+        cx.notify();
+    }
+
     /// Counts the worktree's uncommitted changes in the background, then asks for confirmation.
     fn remove_worktree(
         &mut self,
@@ -312,7 +415,15 @@ impl ProjectsSidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let location = self.projects[p].locations[l].location.clone();
+        // The location may have been removed while its changes were being counted.
+        let Some(location) = self
+            .projects
+            .get(p)
+            .and_then(|p| p.locations.get(l))
+            .map(|state| state.location.clone())
+        else {
+            return;
+        };
         let host = host_name(&location.host);
         let name = worktree_label(&worktree);
         let title: SharedString = format!("Remove worktree {name} on {host}?").into();
@@ -457,7 +568,7 @@ impl Render for RemoveDialog {
         let n = self.changes;
         v_flex()
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &RemoveWorktree, window, cx| this.remove(window, cx)))
+            .on_action(cx.listener(|this, _: &ConfirmRemove, window, cx| this.remove(window, cx)))
             .gap_3()
             .child(
                 div()
@@ -494,6 +605,33 @@ impl Render for RemoveDialog {
                         cx.notify();
                     }))
             }))
+    }
+}
+
+struct Confirmed;
+
+/// Body of the location remove confirmation.
+struct LocationDialog {
+    focus: FocusHandle,
+    body: SharedString,
+}
+
+impl EventEmitter<Confirmed> for LocationDialog {}
+
+impl LocationDialog {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(Confirmed);
+        window.close_dialog(cx);
+    }
+}
+
+impl Render for LocationDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &ConfirmRemove, window, cx| this.confirm(window, cx)))
+            .text_color(cx.theme().muted_foreground)
+            .child(self.body.clone())
     }
 }
 
@@ -1054,6 +1192,23 @@ impl Render for ProjectsSidebar {
                                     this.new_worktree(p, l, window, cx)
                                 })),
                         )
+                        .context_menu({
+                            let sidebar = cx.entity().downgrade();
+                            move |menu, _, _| {
+                                let sidebar = sidebar.clone();
+                                menu.item(
+                                    PopupMenuItem::new("Remove location…")
+                                        .icon(IconName::Trash)
+                                        .on_click(move |_, window, cx| {
+                                            sidebar
+                                                .update(cx, |this, cx| {
+                                                    this.remove_location(p, l, window, cx)
+                                                })
+                                                .ok();
+                                        }),
+                                )
+                            }
+                        })
                         .into_any_element(),
                 );
                 match &state.worktrees {
