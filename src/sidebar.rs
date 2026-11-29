@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::LazyLock;
 
 use gpui_kit::assets::IconName;
@@ -183,7 +182,7 @@ impl ProjectsSidebar {
     ) {
         let location = self.projects[p].locations[l].location.clone();
         let path = worktree.path.clone();
-        let task = cx.background_spawn(async move { uncommitted(&location, &path) });
+        let task = cx.background_spawn(async move { worktree::uncommitted(&location, &path).ok() });
         cx.spawn_in(window, async move |this, cx| {
             let changes = task.await;
             this.update_in(cx, |this, window, cx| {
@@ -258,27 +257,6 @@ fn worktree_label(w: &Worktree) -> String {
     w.branch
         .clone()
         .unwrap_or_else(|| w.head.chars().take(7).collect())
-}
-
-/// Uncommitted changes in the worktree at `path`; `None` when they can't be counted.
-// ponytail: counting runs git directly, so SSH locations aren't counted (removal then
-// relies on git refusing a dirty tree); expose a remote runner in worktree.rs to fix.
-fn uncommitted(location: &Location, path: &Path) -> Option<usize> {
-    if location.host != Host::Local {
-        return None;
-    }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()?;
-    out.status.success().then(|| {
-        out.stdout
-            .split(|&b| b == b'\n')
-            .filter(|l| !l.is_empty())
-            .count()
-    })
 }
 
 struct Removed;

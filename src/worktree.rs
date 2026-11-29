@@ -41,6 +41,15 @@ pub fn remove(location: &Location, path: &Path, force: bool) -> io::Result<()> {
     run(location, &args).map(drop)
 }
 
+/// Uncommitted changes in the worktree at `path` on `location`'s host.
+pub fn uncommitted(location: &Location, path: &Path) -> io::Result<usize> {
+    let worktree = Location {
+        host: location.host.clone(),
+        path: path.to_owned(),
+    };
+    run(&worktree, &["status", "--porcelain"]).map(|out| out.lines().count())
+}
+
 pub fn delete_branch(location: &Location, branch: &str) -> io::Result<()> {
     run(location, &["branch", "-D", "--", branch]).map(drop)
 }
@@ -184,6 +193,7 @@ mod tests {
 
         // a dirty worktree is kept unless forced
         std::fs::write(new.join("dirty"), "x").unwrap();
+        assert_eq!(uncommitted(&loc, &new).unwrap(), 1);
         assert!(remove(&loc, &new, false).is_err());
         remove(&loc, &new, true).unwrap();
         assert_eq!(list(&loc).unwrap().len(), 1);
