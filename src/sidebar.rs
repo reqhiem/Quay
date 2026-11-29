@@ -226,7 +226,7 @@ impl ProjectsSidebar {
                         Err(e) => Load::Failed(e.clone()),
                     };
                 }
-                if this.selected.is_none() {
+                if this.selected.is_none() && this.find_location(&location).is_some() {
                     let first = first_selection(&location, &result);
                     this.select(first, cx);
                 }
