@@ -230,12 +230,13 @@ impl TeamsView {
         }
     }
 
-    /// One cell row in the border above the pane: the agent for the lead, the title for teammates.
+    /// One cell row in the border above the pane: "team-lead" or the teammate's pane title.
     fn header(&self, pane: &TeamPane, cell: Size<Pixels>, cx: &App) -> Div {
         let theme = cx.theme();
         let lead = self.titles.first().is_none_or(|(id, _)| *id == pane.id);
         let name = match self.titles.iter().find(|(id, _)| *id == pane.id) {
-            _ if lead => Agent::ClaudeCode.label().to_owned(),
+            // Claude's own name for the lead.
+            _ if lead => "team-lead".to_owned(),
             Some((_, title)) => title.clone(),
             None => String::new(),
         };
