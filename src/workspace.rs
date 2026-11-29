@@ -608,10 +608,20 @@ impl Workspace {
         }
     }
 
-    /// Makes tab `ix` the active one: records it in the history.
-    fn activate(&mut self, ix: usize, _cx: &mut Context<Self>) {
+    /// Makes tab `ix` the active one: records it in the history and points the files panel
+    /// at its worktree, remote or not.
+    fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.active = ix;
         self.history.visit(self.tabs[ix].id());
+        if let Some(tab) = self.tabs[ix].panes() {
+            let launch = &tab.panes[&tab.focused].launch;
+            let worktree = Location {
+                host: launch.location.host.clone(),
+                path: launch.path.clone(),
+            };
+            self.files
+                .update(cx, |files, cx| files.set_worktree(worktree, cx));
+        }
     }
 
     /// Back or forward to the previous or next active tab.
