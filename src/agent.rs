@@ -99,12 +99,13 @@ impl Agent {
 
     /// The argv of a tmux control client (`-C`, on plain pipes) for a new session `session`
     /// on Quay's own tmux server (`-L quay`), running the agent in `path`; over `ssh -T` for a
-    /// remote location.
+    /// remote location. No config file (`-f /dev/null`): a user's hooks or `remain-on-exit`
+    /// would fight the layout Quay imposes.
     pub fn tmux_control(self, location: &Location, path: &Path, session: &str) -> Vec<String> {
-        let tmux = ["tmux", "-L", "quay", "-C", "new-session", "-s", session];
+        let tmux = ["tmux", "-L", "quay", "-f", "/dev/null", "-C", "new-session"];
         let tmux = tmux
             .into_iter()
-            .chain(["-x", "80", "-y", "24"])
+            .chain(["-s", session, "-x", "80", "-y", "24"])
             .map(String::from);
         let dir = path.to_string_lossy();
         match &location.host {
@@ -173,11 +174,13 @@ mod tests {
     fn tmux_control_should_start_teams_on_the_quay_socket() {
         let argv = Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1");
         assert_eq!(
-            argv[..14],
+            argv[..16],
             [
                 "tmux",
                 "-L",
                 "quay",
+                "-f",
+                "/dev/null",
                 "-C",
                 "new-session",
                 "-s",
@@ -192,7 +195,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            argv[15..],
+            argv[17..],
             [
                 "-lic",
                 r#"env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux; exec "$SHELL""#
@@ -206,7 +209,7 @@ mod tests {
         assert_eq!(remote[..4], ["ssh", "-T", "--", "me@box"]);
         assert_eq!(
             remote[4],
-            r#"cd '/srv' && exec tmux -L quay -C new-session -s s1 -x 80 -y 24 'exec "$SHELL" -lic '\''env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux; exec "$SHELL"'\'''"#
+            r#"cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 'exec "$SHELL" -lic '\''env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux; exec "$SHELL"'\'''"#
         );
     }
 
