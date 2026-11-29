@@ -23,7 +23,7 @@ use gpui_kit::*;
 
 use crate::agent::Agent;
 use crate::editor::{self, Choice, FileEvent, FileView, confirm};
-use crate::files::{self, FilesPanel, OpenFile};
+use crate::files::{self, FileRequest, FilesPanel, OpenFile};
 use crate::history::History;
 use crate::new_tab::{self, Launch};
 use crate::project::{self, Host, Location};
@@ -69,6 +69,7 @@ pub fn init(cx: &mut App) {
 
 mod dialogs;
 mod empty;
+mod file_ops;
 mod layout;
 mod pane;
 mod pane_view;
@@ -118,6 +119,11 @@ impl Workspace {
         let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.0.clone(), window, cx)
         });
+        let file_op = cx.subscribe_in(
+            &files,
+            window,
+            |this, _, event: &FileRequest, window, cx| this.file_request(event, window, cx),
+        );
         // Alt+F4 and the window manager's close; the title bar's own button asks the same.
         let workspace = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -136,7 +142,7 @@ impl Workspace {
             files_open: true,
             quota: cx.new(QuotaSummary::new),
             _usage: Self::watch_usage(cx),
-            _subscriptions: vec![refresh, select, open],
+            _subscriptions: vec![refresh, select, open, file_op],
         };
         window.focus(&this.focus, cx);
         this
