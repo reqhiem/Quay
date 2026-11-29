@@ -64,6 +64,7 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+mod dialogs;
 mod layout;
 mod pane_view;
 mod status_bar;
@@ -705,122 +706,6 @@ impl Workspace {
         });
     }
 
-    /// Asks whether to save a file tab's changes before closing it; Enter never discards.
-    fn save_then_close(
-        &mut self,
-        view: Entity<FileView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name = view
-            .read(cx)
-            .file()
-            .path
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let title: SharedString = format!("Save changes to \"{name}\"?").into();
-        let workspace = cx.weak_entity();
-        let close = Rc::new(move |save: bool, window: &mut Window, cx: &mut App| {
-            if save && let Err(e) = view.update(cx, |view, cx| view.write(false, cx)) {
-                // Keep the tab, and the changes, when they couldn't be written.
-                let message = format!("Couldn't save {name}: {e}");
-                return window.push_notification(Notification::error(message), cx);
-            }
-            window.close_dialog(cx);
-            workspace
-                .update(cx, |this, cx| {
-                    let ix = this
-                        .tabs
-                        .iter()
-                        .position(|tab| matches!(tab, Tab::File(file) if file.view == view));
-                    if let Some(ix) = ix {
-                        this.close_tab_now(ix, window, cx);
-                    }
-                })
-                .ok();
-        });
-        let focus = cx.focus_handle();
-        let initial_focus = Cell::new(true);
-        window.open_dialog(cx, move |modal, window, cx| {
-            if initial_focus.replace(false) {
-                focus.focus(window, cx);
-            }
-            let (discard, save) = (Rc::clone(&close), Rc::clone(&close));
-            modal
-                .title(title.clone())
-                .close_button(false)
-                .w(rems(26.).to_pixels(window.rem_size()))
-                .child(
-                    div()
-                        .track_focus(&focus)
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Your changes will be lost if you don't save them."),
-                )
-                .footer(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .child(
-                            Button::new("cancel")
-                                .label("Cancel")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("discard")
-                                .danger()
-                                .label("Discard")
-                                .on_click(move |_, window, cx| discard(false, window, cx)),
-                        )
-                        .child(
-                            Button::new("save")
-                                .primary()
-                                .label("Save")
-                                .on_click(move |_, window, cx| save(true, window, cx)),
-                        ),
-                )
-        });
-    }
-
-    /// Whether the window may close now. With unsaved file tabs it asks first, and its
-    /// Save all and Discard buttons close the window themselves.
-    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let dirty: Vec<_> = self
-            .tabs
-            .iter()
-            .filter_map(|tab| match tab {
-                Tab::File(tab) if tab.view.read(cx).is_dirty() => Some(tab.view.clone()),
-                _ => None,
-            })
-            .collect();
-        if dirty.is_empty() {
-            return true;
-        }
-        let mut lines: Vec<SharedString> = dirty
-            .iter()
-            .map(|view| view.read(cx).relative_path().into())
-            .collect();
-        let title = match dirty.as_slice() {
-            [view] => format!("Save changes to \"{}\"?", view.read(cx).name()),
-            views => format!("Save changes to {} files?", views.len()),
-        };
-        lines.push("Your changes will be lost if you don't save them.".into());
-        let discard = Rc::new(|window: &mut Window, _: &mut App| window.remove_window());
-        let save_all = Rc::new(move |window: &mut Window, cx: &mut App| {
-            for view in &dirty {
-                if let Err(e) = view.update(cx, |view, cx| view.write(false, cx)) {
-                    // Keep the window, and the files' changes, when one couldn't be written.
-                    let name = view.read(cx).relative_path();
-                    let message = format!("Couldn't save {name}: {e}");
-                    return window.push_notification(Notification::error(message), cx);
-                }
-            }
-            window.remove_window()
-        });
-        let choices: Vec<Choice> = vec![("Discard", true, discard), ("Save all", false, save_all)];
-        confirm(window, cx, title.into(), lines, choices);
-        false
-    }
-
     fn close_tab_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
@@ -867,67 +752,6 @@ impl Workspace {
         tab.panes.remove(&closing);
         self.sync_agents(cx);
         self.focus_active(window, cx);
-    }
-
-    /// Runs `close` at once when no teammates run, otherwise once the user confirms that
-    /// ending the team stops them. Closing a team's pane ends its tmux session.
-    fn end_team_then(
-        &mut self,
-        teammates: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        close: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        if teammates == 0 {
-            return close(self, window, cx);
-        }
-        let workspace = cx.weak_entity();
-        let end = Rc::new(move |window: &mut Window, cx: &mut App| {
-            window.close_dialog(cx);
-            workspace
-                .update(cx, |this, cx| close(this, window, cx))
-                .ok();
-        });
-        let body = match teammates {
-            1 => "1 teammate will stop.".to_owned(),
-            n => format!("{n} teammates will stop."),
-        };
-        let focus = cx.focus_handle();
-        // Enter must never end the team: it cancels, and only the button or Ctrl+Enter ends it.
-        let initial_focus = Cell::new(true);
-        window.open_dialog(cx, move |modal, window, cx| {
-            if initial_focus.replace(false) {
-                focus.focus(window, cx);
-            }
-            let (on_action, on_click) = (Rc::clone(&end), Rc::clone(&end));
-            modal
-                .title("End team session?")
-                .close_button(false)
-                .w(rems(26.).to_pixels(window.rem_size()))
-                .child(
-                    div()
-                        .track_focus(&focus)
-                        .on_action(move |_: &EndTeam, window, cx| on_action(window, cx))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(body.clone()),
-                )
-                .footer(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .child(
-                            Button::new("cancel")
-                                .label("Cancel")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("end-team")
-                                .danger()
-                                .label("End team session")
-                                .on_click(move |_, window, cx| on_click(window, cx)),
-                        ),
-                )
-        });
     }
 }
 
