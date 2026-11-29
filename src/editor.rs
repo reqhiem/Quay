@@ -4,7 +4,6 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
 use std::time::SystemTime;
 
@@ -80,8 +79,7 @@ fn read(file: &Location) -> Result<String, String> {
     let Host::Ssh(dest) = &file.host else {
         return read_local(path);
     };
-    let out = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "--", dest, &remote_read(path)])
+    let out = worktree::ssh(dest, &remote_read(path))
         .output()
         .map_err(|e| format!("Can't open this file: {e}."))?;
     if !out.status.success() {
