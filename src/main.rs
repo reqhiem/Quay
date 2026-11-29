@@ -1,17 +1,41 @@
 mod project;
+mod sidebar;
 mod theme;
 mod worktree;
 
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
-    sidebar::{Sidebar, SidebarMenu},
     status_bar::StatusBar,
     tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::*;
 
-struct Workspace;
+use project::{Host, Location, Project};
+use sidebar::ProjectsSidebar;
+
+struct Workspace {
+    sidebar: Entity<ProjectsSidebar>,
+}
+
+impl Workspace {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // ponytail: one project from the launch directory until projects are persisted.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
+        let project = Project {
+            name: cwd
+                .file_name()
+                .map_or("/".into(), |n| n.to_string_lossy().into_owned()),
+            locations: vec![Location {
+                host: Host::Local,
+                path: cwd,
+            }],
+        };
+        Self {
+            sidebar: cx.new(|cx| ProjectsSidebar::new(vec![project], window, cx)),
+        }
+    }
+}
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -25,7 +49,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .items_stretch()
-                    .child(Sidebar::<SidebarMenu>::new("projects").header("Projects"))
+                    .child(self.sidebar.clone())
                     .child(
                         v_flex()
                             .flex_1()
@@ -48,7 +72,7 @@ impl Render for Workspace {
 
 fn main() {
     application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             theme::apply_theme(cx);
@@ -59,7 +83,9 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Workspace))
-                .expect("failed to open window");
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Workspace::new(window, cx))
+            })
+            .expect("failed to open window");
         });
 }
