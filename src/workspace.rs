@@ -1,10 +1,13 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::DropdownMenu as _,
@@ -32,7 +35,8 @@ actions!(
         SplitDown,
         ClosePane,
         ToggleSidebar,
-        ToggleFiles
+        ToggleFiles,
+        EndTeam
     ]
 );
 
@@ -48,6 +52,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-w", ClosePane, None),
         KeyBinding::new("ctrl-shift-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-f", ToggleFiles, None),
+        KeyBinding::new("ctrl-enter", EndTeam, None),
     ]);
 }
 
@@ -144,6 +149,14 @@ struct Pane {
 }
 
 impl Pane {
+    /// Teammates still running in the pane's team, if it holds one.
+    fn teammates(&self, cx: &App) -> usize {
+        match &self.view {
+            PaneView::Team(_) => self.running(cx).saturating_sub(1),
+            PaneView::Terminal(_) => 0,
+        }
+    }
+
     /// How many programs the pane runs: a team counts each of its panes.
     fn running(&self, cx: &App) -> usize {
         match (&self.view, self.exited) {
@@ -449,6 +462,16 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let teammates = tab.panes.values().map(|p| p.teammates(cx)).sum();
+        self.end_team_then(teammates, window, cx, move |this, window, cx| {
+            this.close_tab_now(ix, window, cx)
+        });
+    }
+
+    fn close_tab_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
@@ -467,10 +490,18 @@ impl Workspace {
 
     /// Closes pane `closing` of the active tab; the last pane of a tab closes the tab.
     fn close_pane(&mut self, closing: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active];
+        let teammates = tab.panes.get(&closing).map_or(0, |p| p.teammates(cx));
+        self.end_team_then(teammates, window, cx, move |this, window, cx| {
+            this.close_pane_now(closing, window, cx)
+        });
+    }
+
+    fn close_pane_now(&mut self, closing: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let tab = &mut self.tabs[self.active];
         let order = tab.layout.panes();
         let Some(layout) = tab.layout.clone().remove(closing) else {
-            return self.close_tab(self.active, window, cx);
+            return self.close_tab_now(self.active, window, cx);
         };
         if tab.focused == closing {
             // Focus falls to the pane before the closed one, or the next if it was first.
@@ -481,6 +512,67 @@ impl Workspace {
         tab.panes.remove(&closing);
         self.sync_agents(cx);
         self.focus_active(window, cx);
+    }
+
+    /// Runs `close` at once when no teammates run, otherwise once the user confirms that
+    /// ending the team stops them. Closing a team's pane ends its tmux session.
+    fn end_team_then(
+        &mut self,
+        teammates: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        close: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if teammates == 0 {
+            return close(self, window, cx);
+        }
+        let workspace = cx.weak_entity();
+        let end = Rc::new(move |window: &mut Window, cx: &mut App| {
+            window.close_dialog(cx);
+            workspace
+                .update(cx, |this, cx| close(this, window, cx))
+                .ok();
+        });
+        let body = match teammates {
+            1 => "1 teammate will stop.".to_owned(),
+            n => format!("{n} teammates will stop."),
+        };
+        let focus = cx.focus_handle();
+        // Enter must never end the team: it cancels, and only the button or Ctrl+Enter ends it.
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |modal, window, cx| {
+            if initial_focus.replace(false) {
+                focus.focus(window, cx);
+            }
+            let (on_action, on_click) = (Rc::clone(&end), Rc::clone(&end));
+            modal
+                .title("End team session?")
+                .close_button(false)
+                .w(rems(26.).to_pixels(window.rem_size()))
+                .child(
+                    div()
+                        .track_focus(&focus)
+                        .on_action(move |_: &EndTeam, window, cx| on_action(window, cx))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(body.clone()),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("end-team")
+                                .danger()
+                                .label("End team session")
+                                .on_click(move |_, window, cx| on_click(window, cx)),
+                        ),
+                )
+        });
     }
 
     /// Agent, status, worktree and the pane's actions; splits only on the focused pane.
