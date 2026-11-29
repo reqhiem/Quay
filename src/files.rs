@@ -138,6 +138,10 @@ fn start_watching(
     .unwrap_or_default();
     let mut git = git.lines().map(PathBuf::from);
     let (git_dir, common_dir) = (git.next(), git.next());
+    // Outside a checkout (a home folder, say) every write would rerun a git that fails.
+    if git_dir.is_none() {
+        return Err(format!("{} is not a git worktree", root.display()));
+    }
 
     let own_root = root.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -378,6 +382,10 @@ impl FilesPanel {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        // A save can ask for a refresh while nothing is selected.
+        if self.worktree == idle() {
+            return;
+        }
         let path = self.worktree.clone();
         let task = cx.background_spawn(async move { snapshot(&path) });
         self._load = cx.spawn(async move |this, cx| {
