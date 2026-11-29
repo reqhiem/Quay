@@ -723,7 +723,7 @@ impl FileView {
             return Ok(());
         };
         // A clean buffer is written only to recreate a file deleted on disk.
-        if !self.dirty && self.stale != Some(None) {
+        if !self.dirty && identity(&self.file.path).is_some() {
             return Ok(());
         }
         let text = editor.read(cx).value();
