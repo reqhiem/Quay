@@ -22,7 +22,7 @@ use alacritty_terminal::{
     selection::{Selection, SelectionType},
     sync::FairMutex,
     term::{Config, TermMode, cell::Flags, test::TermSize},
-    tty::{self, Options, Pty, Shell},
+    tty::{self, ChildEvent, EventedPty, Options, Pty, Shell},
     vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
 };
 use gpui_kit::component::ActiveTheme as _;
@@ -237,6 +237,12 @@ impl TerminalView {
         }
     }
 
+    /// `Some` once the child has exited, with its exit code when it has one.
+    fn exit_status(&mut self) -> Option<Option<i32>> {
+        let ChildEvent::Exited(status) = self.pty.as_mut()?.next_child_event()?;
+        Some(status.and_then(|status| status.code()))
+    }
+
     fn resize(&mut self, cols: usize, rows: usize, cell: Size<Pixels>) {
         let term = &mut self.emulator.term;
         if (term.columns(), term.screen_lines()) == (cols, rows) {
@@ -248,6 +254,13 @@ impl TerminalView {
         }
     }
 }
+
+pub enum TerminalEvent {
+    /// The program closed the terminal; carries its exit code when it exited normally.
+    Exited(Option<i32>),
+}
+
+impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -763,7 +776,27 @@ fn pump(mut reader: File, cx: &mut Context<TerminalView>) -> Task<()> {
                 view.feed(&bytes);
                 cx.notify();
             });
-            if fed.is_err() || closed {
+            if fed.is_err() {
+                break;
+            }
+            if closed {
+                // The PTY can close a moment before the SIGCHLD that carries the exit status.
+                let mut code = None;
+                for _ in 0..20 {
+                    match view.update(cx, |view, _| view.exit_status()) {
+                        Ok(Some(status)) => {
+                            code = status;
+                            break;
+                        }
+                        Ok(None) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let _ = view.update(cx, |_, cx| cx.emit(TerminalEvent::Exited(code)));
                 break;
             }
             // The poll above never pends under sustained output; yield so frames and keys get through.
@@ -868,7 +901,15 @@ fn control(key: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, io::Read, path::Path, rc::Rc, sync::Mutex, thread, time::Duration};
+    use std::{
+        cell::RefCell,
+        io::Read,
+        path::Path,
+        rc::Rc,
+        sync::{Mutex, MutexGuard},
+        thread,
+        time::Duration,
+    };
 
     use alacritty_terminal::{
         grid::Dimensions,
@@ -880,7 +921,9 @@ mod tests {
     };
 
     // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
-    use super::{Emulator, TerminalView, key_bytes, paste_bytes, spawn, window_size, writer};
+    use super::{
+        Emulator, TerminalEvent, TerminalView, key_bytes, paste_bytes, spawn, window_size, writer,
+    };
 
     fn screen_text(emulator: &Emulator) -> String {
         let term = &emulator.term;
@@ -1030,12 +1073,44 @@ mod tests {
         assert!(screen_text(&emulator).starts_with("hidden"));
     }
 
+    fn one_app_at_a_time() -> MutexGuard<'static, ()> {
+        static APP: Mutex<()> = Mutex::new(());
+        APP.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn exit_is_reported_with_its_code() {
+        let _app = one_app_at_a_time();
+        let argv = ["/bin/sh", "-c", "exit 3"].map(String::from).to_vec();
+        let exited = Rc::new(RefCell::new(None));
+        let seen = Rc::clone(&exited);
+        gpui_kit::application()
+            .with_windowing(WindowingRequest::Headless)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let (_, view) =
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        cx.new(|cx| TerminalView::new("/".into(), Some(argv), window, cx))
+                    })
+                    .expect("headless window");
+                cx.subscribe(&view, move |_, TerminalEvent::Exited(code), cx| {
+                    *seen.borrow_mut() = Some(*code);
+                    cx.quit();
+                })
+                .detach();
+                cx.spawn(async |cx| {
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        assert_eq!(*exited.borrow(), Some(Some(3)));
+    }
+
     /// Runs `script` in the whole view on a headless GPUI app (real PTY, reader thread, pump,
     /// key dispatch), types `keys`, and returns the grid once `done` holds or time runs out.
     fn headless(script: &str, keys: Vec<Keystroke>, done: fn(&str) -> bool) -> String {
-        // One GPUI app at a time per process.
-        static APP: Mutex<()> = Mutex::new(());
-        let _app = APP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _app = one_app_at_a_time();
         let argv = ["/bin/sh", "-c", script].map(String::from).to_vec();
         let shown = Rc::new(RefCell::new(String::new()));
         let seen = Rc::clone(&shown);
