@@ -23,8 +23,8 @@ pub struct Launch {
 
 impl Launch {
     /// The argv for `TerminalView::new`; `None` runs the local `$SHELL`.
-    pub fn command(&self) -> Option<Vec<String>> {
-        self.agent.command(&self.location, &self.path)
+    pub fn command(&self, session_id: Option<&str>) -> Option<Vec<String>> {
+        self.agent.command(&self.location, &self.path, session_id)
     }
 
     /// The local directory for `TerminalView::new`: `path` itself only exists locally,

@@ -99,15 +99,21 @@ impl Agent {
     /// The argv for a terminal pane, `None` to run the local `$SHELL` in the pane's cwd.
     /// `path` is a path on `location`'s host. Agents run through the login shell so PATH and
     /// version managers apply; the agent exiting ends the pane, which offers Restart.
+    /// `session_id` starts Claude Code under that id, so its log can be found.
     /// ponytail: a remote `~` is not expanded, and the remote login shell must accept `&&`.
-    pub fn command(self, location: &Location, path: &Path) -> Option<Vec<String>> {
+    pub fn command(
+        self,
+        location: &Location,
+        path: &Path,
+        session_id: Option<&str>,
+    ) -> Option<Vec<String>> {
         match &location.host {
-            Host::Local => Some(vec![shell(), "-lic".into(), self.inner()?]),
+            Host::Local => Some(vec![shell(), "-lic".into(), self.inner(session_id)?]),
             Host::Ssh(dest) => {
                 let remote = format!(
                     "cd {} && {}",
                     remote_path(&path.to_string_lossy()),
-                    self.run()
+                    self.run(session_id)
                 );
                 Some(["ssh", "-t", "--", dest, &remote].map(String::from).into())
             }
@@ -118,7 +124,13 @@ impl Agent {
     /// on Quay's own tmux server (`-L quay`), running the agent in `path`; over `ssh -T` for a
     /// remote location. No config file (`-f /dev/null`): a user's hooks or options would fight
     /// the layout and pane handling Quay imposes.
-    pub fn tmux_control(self, location: &Location, path: &Path, session: &str) -> Vec<String> {
+    pub fn tmux_control(
+        self,
+        location: &Location,
+        path: &Path,
+        session: &str,
+        session_id: Option<&str>,
+    ) -> Vec<String> {
         let tmux = ["tmux", "-L", "quay", "-f", "/dev/null", "-C", "new-session"];
         let tmux = tmux
             .into_iter()
@@ -127,7 +139,7 @@ impl Agent {
         let dir = path.to_string_lossy();
         match &location.host {
             Host::Local => {
-                let run = self.command(location, path);
+                let run = self.command(location, path, session_id);
                 let run = run.unwrap_or_else(|| vec![shell(), "-l".into()]);
                 let start = ["-c".into(), dir.into_owned(), "--".into()];
                 tmux.chain(start).chain(run).collect()
@@ -138,7 +150,7 @@ impl Agent {
                     "cd {} && exec {} {}",
                     remote_path(&dir),
                     tmux.join(" "),
-                    quote(&self.run())
+                    quote(&self.run(session_id))
                 );
                 ["ssh", "-T", "--", dest, &remote].map(String::from).into()
             }
@@ -146,13 +158,17 @@ impl Agent {
     }
 
     /// The agent's line, replacing the login shell once PATH is set up.
-    fn inner(self) -> Option<String> {
-        self.line().map(|line| format!("exec {line}"))
+    fn inner(self, session_id: Option<&str>) -> Option<String> {
+        let line = self.line()?;
+        Some(match session_id {
+            Some(id) if self.program() == "claude" => format!("exec {line} --session-id {id}"),
+            _ => format!("exec {line}"),
+        })
     }
 
     /// The agent, or a shell, through the remote login shell.
-    fn run(self) -> String {
-        match self.inner() {
+    fn run(self, session_id: Option<&str>) -> String {
+        match self.inner(session_id) {
             Some(inner) => format!(r#"exec "$SHELL" -lic {}"#, quote(&inner)),
             None => r#"exec "$SHELL" -l"#.into(),
         }
@@ -178,18 +194,18 @@ mod tests {
     #[test]
     fn command_should_run_local_agents_through_the_login_shell() {
         let argv = Agent::Codex
-            .command(&at(Host::Local), Path::new("/w"))
+            .command(&at(Host::Local), Path::new("/w"), None)
             .unwrap();
         assert_eq!(argv[1..], ["-lic", "exec codex"]);
         assert_eq!(
-            Agent::Shell.command(&at(Host::Local), Path::new("/w")),
+            Agent::Shell.command(&at(Host::Local), Path::new("/w"), None),
             None
         );
     }
 
     #[test]
     fn tmux_control_should_start_teams_on_the_quay_socket() {
-        let argv = Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1");
+        let argv = Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1", None);
         assert_eq!(
             argv[..16],
             [
@@ -220,6 +236,7 @@ mod tests {
             &at(Host::Ssh("me@box".into())),
             Path::new("/srv"),
             "s1",
+            None,
         );
         assert_eq!(remote[..4], ["ssh", "-T", "--", "me@box"]);
         let line = Agent::ClaudeTeams.line().unwrap();
@@ -256,17 +273,30 @@ mod tests {
     }
 
     #[test]
+    fn command_should_pass_the_session_id_to_claude_only() {
+        let local = at(Host::Local);
+        let claude = Agent::ClaudeCode.command(&local, Path::new("/w"), Some("abc"));
+        assert_eq!(claude.unwrap()[2], "exec claude --session-id abc");
+        let teams = Agent::ClaudeTeams.command(&local, Path::new("/w"), Some("abc"));
+        assert!(teams.unwrap()[2].ends_with("}}' --session-id abc"));
+        let codex = Agent::Codex.command(&local, Path::new("/w"), Some("abc"));
+        assert_eq!(codex.unwrap()[2], "exec codex");
+    }
+
+    #[test]
     fn command_should_quote_the_remote_path_for_ssh() {
         let host = Host::Ssh("me@box".into());
         let argv = Agent::ClaudeCode
-            .command(&at(host.clone()), Path::new("/srv/it's here"))
+            .command(&at(host.clone()), Path::new("/srv/it's here"), None)
             .unwrap();
         assert_eq!(argv[..4], ["ssh", "-t", "--", "me@box"]);
         assert_eq!(
             argv[4],
             r#"cd '/srv/it'\''s here' && exec "$SHELL" -lic 'exec claude'"#
         );
-        let shell = Agent::Shell.command(&at(host), Path::new("/srv")).unwrap();
+        let shell = Agent::Shell
+            .command(&at(host), Path::new("/srv"), None)
+            .unwrap();
         assert_eq!(shell[4], r#"cd '/srv' && exec "$SHELL" -l"#);
     }
 }

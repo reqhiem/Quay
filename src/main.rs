@@ -11,6 +11,7 @@ mod teams;
 mod terminal;
 mod theme;
 mod tmux;
+mod usage;
 mod workspace;
 mod worktree;
 
