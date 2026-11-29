@@ -1,5 +1,6 @@
+use super::csv::parse_csv;
 use super::io::{SaveError, conflicts, decode, identity, remote_read, save_file, write_atomic};
-use super::{Fingerprint, Kind, kind, parse_csv};
+use super::{Fingerprint, Kind, kind};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
