@@ -251,6 +251,15 @@ impl ProjectsSidebar {
             .find(|w| w.path == key.path)
     }
 
+    /// Holds focus on the sidebar when a closing form had it, or shortcuts go dead once the
+    /// form's input is gone. A form that finishes in the background must not take focus
+    /// from wherever the user went meanwhile.
+    fn keep_focus(&self, window: &mut Window, cx: &mut App) {
+        if self.focus.contains_focused(window, cx) || window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
+    }
+
     /// The only writer of `selected`, so the workspace hears of every change.
     fn select(&mut self, selected: Option<Location>, cx: &mut Context<Self>) {
         if self.selected != selected {
@@ -327,8 +336,7 @@ impl ProjectsSidebar {
             window,
             move |this, _, event: &FormClosed, window, cx| {
                 this.creating = None;
-                // Same as the SSH form: refocus or shortcuts go dead once the form's input is gone.
-                this.focus.focus(window, cx);
+                this.keep_focus(window, cx);
                 if event.created {
                     this.load(listed.clone(), cx);
                 }
@@ -365,8 +373,7 @@ impl ProjectsSidebar {
             window,
             move |this, _, event: &SshFormClosed, window, cx| {
                 this.adding_ssh = None;
-                // The form's input is gone; without this nothing holds focus and shortcuts go dead.
-                this.focus.focus(window, cx);
+                this.keep_focus(window, cx);
                 match (event.added.clone(), p) {
                     (Some(location), Some(p)) => {
                         this.projects[p]
