@@ -15,3 +15,8 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# ponytail: vendored for a Vulkan-first wgpu instance (see vendor/gpui-pre-wgpu/src/wgpu_context.rs);
+# drop once gpui-pre-wgpu stops creating the GL backend eagerly.
+[patch.crates-io]
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
