@@ -146,11 +146,26 @@ impl FilesPanel {
 
     /// The git status letter of `file`, an absolute path in this worktree.
     pub fn status(&self, file: &Location) -> Option<char> {
+        self.letters.get(self.relative(file)?).copied()
+    }
+
+    /// Selects `file` in the tree, opening its folders, when it is in this worktree.
+    pub fn reveal(&mut self, file: &Location, cx: &mut Context<Self>) {
+        let Some(id) = self.relative(file).map(SharedString::from) else {
+            return;
+        };
+        self.tree.update(cx, |tree, cx| {
+            tree.reveal_item(&id, ScrollStrategy::Nearest, cx);
+            let ix = tree.index_of(&id);
+            tree.set_selected_index(ix, cx);
+        });
+    }
+
+    fn relative<'a>(&self, file: &'a Location) -> Option<&'a str> {
         if file.host != self.worktree.host {
             return None;
         }
-        let relative = file.path.strip_prefix(&self.worktree.path).ok()?;
-        self.letters.get(relative.to_str()?).copied()
+        file.path.strip_prefix(&self.worktree.path).ok()?.to_str()
     }
 
     fn open(&self, relative: &str, cx: &mut Context<Self>) {

@@ -536,6 +536,10 @@ impl Workspace {
     fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
         // A hidden terminal that kept focus would keep eating keystrokes.
         window.focus(&self.tabs[self.active].focus_handle(cx), cx);
+        if let Tab::File(tab) = &self.tabs[self.active] {
+            let file = tab.view.read(cx).file().clone();
+            self.files.update(cx, |files, cx| files.reveal(&file, cx));
+        }
         cx.notify();
     }
 
