@@ -164,7 +164,7 @@ impl TerminalView {
         }
     }
 
-    fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let bracketed = self
             .emulator
             .term
@@ -242,8 +242,9 @@ impl TerminalView {
         }
     }
 
-    fn release(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        if self.reports_mouse(&event.modifiers)
+    fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !cx.has_active_drag()
+            && self.reports_mouse(&event.modifiers)
             && let Some(button) = button_code(event.button)
         {
             self.report(button, event.position, &event.modifiers, false);
@@ -263,6 +264,9 @@ impl TerminalView {
     }
 
     fn drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if cx.has_active_drag() {
+            return;
+        }
         if self.reports_mouse(&event.modifiers) {
             let mode = *self.emulator.term.mode();
             let held = event.pressed_button.and_then(button_code);

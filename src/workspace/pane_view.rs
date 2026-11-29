@@ -1,4 +1,8 @@
+use std::any::Any;
+
+use super::pane::PaneView;
 use super::*;
+use crate::path_drop::{DraggedPath, path_text};
 
 impl Workspace {
     /// The branch as the sidebar last loaded it; the directory name until then, or for a
@@ -140,20 +144,59 @@ impl Workspace {
                 // Only a split needs to show which pane has focus; every pane keeps the
                 // border so focusing one doesn't shift the grid.
                 let marked = tab.panes.len() > 1 && tab.focused == *id;
+                let host = pane.launch.location.host.clone();
+                let root = pane.launch.path.clone();
+                let terminal = match &pane.view {
+                    PaneView::Terminal(view) => Some(view.clone()),
+                    PaneView::Team(_) => None,
+                };
+                let primary = cx.theme().primary;
+                let is_terminal = terminal.is_some();
+                let local = host == Host::Local;
+                let accepts = {
+                    let host = host.clone();
+                    move |dragged: &dyn Any, _: &mut Window, _: &mut App| match dragged
+                        .downcast_ref::<DraggedPath>()
+                    {
+                        Some(d) => d.0.host == host,
+                        None => local,
+                    }
+                };
                 // The terminal has no click handling of its own, so clicking a pane focuses it here,
                 // unless a team inside already focused the teammate under the click.
                 v_flex()
+                    .relative()
                     .size_full()
                     .border_1()
-                    .border_color(if marked {
-                        cx.theme().primary
-                    } else {
-                        transparent_black()
-                    })
+                    .border_color(if marked { primary } else { transparent_black() })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         if !handle.contains_focused(window, cx) {
                             window.focus(&handle, cx)
                         }
+                    })
+                    .when_some(terminal, |pane, terminal| {
+                        let (files, view) = (terminal.clone(), terminal.clone());
+                        let (files_focus, view_focus) =
+                            (terminal.focus_handle(cx), terminal.focus_handle(cx));
+                        pane.can_drop(accepts.clone())
+                            .drag_over::<DraggedPath>(move |s, _, _, _| s.border_color(primary))
+                            .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(primary))
+                            .on_drop::<DraggedPath>({
+                                let root = root.clone();
+                                move |dragged, window, cx| {
+                                    let text = path_text([dragged.0.path.as_path()], &root);
+                                    window.focus(&files_focus, cx);
+                                    files.update(cx, |term, cx| term.paste_text(&text, cx));
+                                }
+                            })
+                            .on_drop::<ExternalPaths>(move |dropped, window, cx| {
+                                let text =
+                                    path_text(dropped.paths().iter().map(|p| p.as_path()), &root);
+                                if !text.is_empty() {
+                                    window.focus(&view_focus, cx);
+                                    view.update(cx, |term, cx| term.paste_text(&text, cx));
+                                }
+                            })
                     })
                     .child(self.pane_header(*id, pane, tab.focused == *id, window, cx))
                     .child(
@@ -165,6 +208,20 @@ impl Workspace {
                     )
                     .when_some(pane.exited, |pane, code| {
                         pane.child(self.exit_callout(*id, code, cx))
+                    })
+                    .when(is_terminal, |pane| {
+                        pane.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .can_drop(accepts)
+                                .drag_over::<DraggedPath>(move |s, _, _, _| {
+                                    s.bg(primary.opacity(0.16))
+                                })
+                                .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                                    s.bg(primary.opacity(0.16))
+                                }),
+                        )
                     })
                     .into_any_element()
             }
