@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
-use crate::editor::{self, FileView};
+use crate::editor::{self, FileEvent, FileView};
 use crate::files::{self, FilesPanel, OpenFile};
 use crate::new_tab::{self, Launch};
 use crate::project::{self, Host, Location, Project};
@@ -476,9 +476,12 @@ impl Workspace {
         let view = cx.new(|cx| FileView::new(path, root, files, window, cx));
         // The tab shows the file's unsaved state.
         let dirty = cx.observe(&view, |_, _, cx| cx.notify());
+        let saved = cx.subscribe(&view, |this, _, FileEvent::Saved, cx| {
+            this.files.update(cx, |files, cx| files.refresh(cx))
+        });
         self.tabs.push(Tab::File(FileTab {
             view,
-            _subscriptions: vec![dirty],
+            _subscriptions: vec![dirty, saved],
         }));
         self.active = self.tabs.len() - 1;
         self.focus_active(window, cx);

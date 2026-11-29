@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::tree::{TreeItem, TreeState, tree};
+use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -39,31 +40,77 @@ enum Load {
     Failed(String),
 }
 
+/// How often the panel rereads git while the window is active.
+const POLL: Duration = Duration::from_secs(2);
+
 pub struct FilesPanel {
     worktree: PathBuf,
     tree: Entity<TreeState>,
     state: Load,
     branch: Option<String>,
+    files: Vec<String>,
     changes: Vec<Change>,
     letters: Rc<HashMap<String, char>>,
+    /// Open folders, kept across reloads since a reload rebuilds the tree.
+    expanded: HashSet<SharedString>,
     changes_open: bool,
     // Replacing the task cancels the previous load, so a stale result never lands.
     _load: Task<()>,
+    _poll: Task<()>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<OpenFile> for FilesPanel {}
 
 impl FilesPanel {
-    pub fn new(worktree: PathBuf, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(worktree: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let tree = cx.new(|cx| TreeState::new(cx));
+        let expanded = cx.subscribe(&tree, |this, _, event: &TreeEvent, _| match event {
+            TreeEvent::Expanded(id) => {
+                this.expanded.insert(id.clone());
+            }
+            TreeEvent::Collapsed(id) => {
+                this.expanded.remove(id);
+            }
+        });
+        // ponytail: polls git; a file watcher would react faster and idle cheaper.
+        let poll = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                let Ok(path) = this.update_in(cx, |this, window, _| {
+                    window.is_window_active().then(|| this.worktree.clone())
+                }) else {
+                    break;
+                };
+                let Some(path) = path else { continue };
+                let read = path.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { snapshot(&read) })
+                    .await;
+                let applied = this.update(cx, |this, cx| {
+                    if this.worktree == path {
+                        this.apply(result, cx);
+                    }
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        });
         let mut this = Self {
             worktree,
-            tree: cx.new(|cx| TreeState::new(cx)),
+            tree,
             state: Load::Loading,
             branch: None,
+            files: Vec::new(),
             changes: Vec::new(),
             letters: Rc::default(),
+            expanded: HashSet::new(),
             changes_open: true,
             _load: Task::ready(()),
+            _poll: poll,
+            _subscriptions: vec![expanded],
         };
         this.load(cx);
         this
@@ -74,6 +121,7 @@ impl FilesPanel {
             return;
         }
         self.worktree = path;
+        self.expanded.clear();
         self.apply(
             Ok(Snapshot {
                 branch: None,
@@ -96,7 +144,11 @@ impl FilesPanel {
         cx.emit(OpenFile(self.worktree.join(relative)));
     }
 
-    // ponytail: one snapshot per worktree, no refresh; add a watcher or manual reload when needed.
+    /// Rereads the tree and git changes now, e.g. after a save.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         let path = self.worktree.clone();
         let task = cx.background_spawn(async move { snapshot(&path) });
@@ -109,14 +161,33 @@ impl FilesPanel {
     fn apply(&mut self, result: Result<Snapshot, String>, cx: &mut Context<Self>) {
         match result {
             Ok(s) => {
+                let loaded = matches!(self.state, Load::Loaded);
+                if loaded
+                    && s.files == self.files
+                    && s.changes == self.changes
+                    && s.branch == self.branch
+                {
+                    return;
+                }
+                if !loaded || s.files != self.files {
+                    // Rebuilding drops the selection and folds every folder; put both back.
+                    let items = tree_items(&s.files, &self.expanded);
+                    self.tree.update(cx, |tree, cx| {
+                        let selected = tree.selected_item().map(|item| item.id.clone());
+                        tree.set_items(items, cx);
+                        if let Some(id) = selected {
+                            let ix = tree.index_of(&id);
+                            tree.set_selected_index(ix, cx);
+                        }
+                    });
+                    self.files = s.files;
+                }
                 self.letters = Rc::new(
                     s.changes
                         .iter()
                         .map(|c| (c.path.clone(), c.status))
                         .collect(),
                 );
-                let items = tree_items(&s.files);
-                self.tree.update(cx, |t, cx| t.set_items(items, cx));
                 self.branch = s.branch;
                 self.changes = s.changes;
                 self.state = Load::Loaded;
@@ -244,11 +315,13 @@ struct Dir {
 }
 
 /// Folders first, then files; ids are repo-relative paths.
-fn tree_items(files: &[String]) -> Vec<TreeItem> {
-    fn items(dir: &Dir, prefix: &str) -> Vec<TreeItem> {
+fn tree_items(files: &[String], expanded: &HashSet<SharedString>) -> Vec<TreeItem> {
+    fn items(dir: &Dir, prefix: &str, expanded: &HashSet<SharedString>) -> Vec<TreeItem> {
         let dirs = dir.dirs.iter().map(|(name, d)| {
             let id = format!("{prefix}{name}");
-            TreeItem::new(id.clone(), name.clone()).children(items(d, &format!("{id}/")))
+            TreeItem::new(id.clone(), name.clone())
+                .expanded(expanded.contains(id.as_str()))
+                .children(items(d, &format!("{id}/"), expanded))
         });
         let files = dir
             .files
@@ -267,7 +340,7 @@ fn tree_items(files: &[String]) -> Vec<TreeItem> {
         }
         dir.files.push(file.clone());
     }
-    items(&root, "")
+    items(&root, "", expanded)
 }
 
 impl Render for FilesPanel {
