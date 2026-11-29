@@ -328,6 +328,34 @@ fn idle() -> Location {
     }
 }
 
+pub fn icon_for(name: &str, is_folder: bool, expanded: bool) -> IconName {
+    if is_folder {
+        return if expanded {
+            IconName::FolderOpen
+        } else {
+            IconName::Folder
+        };
+    }
+    let name = name.to_ascii_lowercase();
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    match (name.as_str(), ext) {
+        (_, "lock") | ("package-lock.json", _) => IconName::FileLock,
+        (".env" | ".editorconfig", _) | (_, "env") => IconName::FileCog,
+        (_, "sh" | "bash" | "zsh" | "fish") => IconName::FileTerminal,
+        (
+            _,
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "java" | "kt"
+            | "swift" | "rb",
+        ) => IconName::FileCode,
+        (_, "json" | "yaml" | "yml" | "toml") => IconName::FileBraces,
+        (_, "md" | "txt" | "rst") => IconName::FileText,
+        (_, "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico") => IconName::FileImage,
+        (_, "csv" | "tsv") => IconName::FileSpreadsheet,
+        (_, "zip" | "tar" | "gz") => IconName::FileArchive,
+        _ => IconName::File,
+    }
+}
+
 fn status_color(status: char, cx: &App) -> Hsla {
     let theme = cx.theme();
     match status {
@@ -372,13 +400,14 @@ impl Render for FilesPanel {
                     let item = entry.item();
                     let letter = letters.get(&*item.id).copied();
                     let (panel, id) = (panel.clone(), item.id.clone());
-                    let icon = if !entry.is_folder() {
-                        IconName::File
+                    let chevron = if !entry.is_folder() {
+                        None
                     } else if entry.is_expanded() {
-                        IconName::ChevronDown
+                        Some(IconName::ChevronDown)
                     } else {
-                        IconName::ChevronRight
+                        Some(IconName::ChevronRight)
                     };
+                    let icon = icon_for(&item.label, entry.is_folder(), entry.is_expanded());
                     ListItem::new(ElementId::from(item.id.clone()))
                         .h(rems(1.625))
                         .py_0()
@@ -396,6 +425,13 @@ impl Render for FilesPanel {
                             h_flex()
                                 .w_full()
                                 .gap_1p5()
+                                .when_some(chevron, |row, chevron| {
+                                    row.child(
+                                        Icon::new(chevron)
+                                            .size_4()
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                })
                                 .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
                                 .child(
                                     div()

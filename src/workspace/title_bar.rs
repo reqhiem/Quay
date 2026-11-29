@@ -1,4 +1,5 @@
 use super::*;
+use crate::files::icon_for;
 
 impl Workspace {
     /// Tab `ix` of the selected worktree.
@@ -65,8 +66,10 @@ impl Workspace {
                     // Figma: a remote file is read-only and says where it lives.
                     let (icon, label) = match &file.host {
                         Host::Ssh(dest) => (IconName::Lock, format!("{name} · {dest}")),
-                        Host::Local if view.is_dirty() => (IconName::File, format!("{name} ●")),
-                        Host::Local => (IconName::File, name),
+                        Host::Local if view.is_dirty() => {
+                            (icon_for(&name, false, false), format!("{name} ●"))
+                        }
+                        Host::Local => (icon_for(&name, false, false), name),
                     };
                     row.child(
                         Icon::new(icon)
