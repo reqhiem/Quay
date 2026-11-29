@@ -465,7 +465,8 @@ fn claude() -> Option<Reading> {
     }
     let body = run(
         Command::new("curl")
-            .args(["-s", "--fail", "--max-time", "10", "--config", "-"])
+            // -q first: skip ~/.curlrc, which could turn on tracing and log the auth header.
+            .args(["-q", "-s", "--fail", "--max-time", "10", "--config", "-"])
             .args(["-H", "anthropic-beta: oauth-2025-04-20"])
             .arg("https://api.anthropic.com/api/oauth/usage"),
         Some(&format!("header = \"Authorization: Bearer {token}\"\n")),
