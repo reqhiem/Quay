@@ -448,12 +448,14 @@ mod live {
                         }
                     }
                     Event::LayoutChange { layout, .. } => {
-                        for (pane, rect) in layout.panes() {
-                            if !emulators.iter().any(|(p, _)| *p == pane) {
-                                emulators.push((
-                                    pane,
-                                    Emulator::new(rect.width.into(), rect.height.into()),
-                                ));
+                        // Size every emulator from the layout tmux confirms, never from pixels.
+                        let panes = layout.panes();
+                        emulators.retain(|(p, _)| panes.iter().any(|(q, _)| q == p));
+                        for (pane, rect) in panes {
+                            let (cols, rows) = (rect.width.into(), rect.height.into());
+                            match emulators.iter_mut().find(|(p, _)| *p == pane) {
+                                Some((_, e)) => e.resize(cols, rows),
+                                None => emulators.push((pane, Emulator::new(cols, rows))),
                             }
                         }
                         last_layout = Some(layout);
@@ -487,6 +489,7 @@ mod live {
             eprintln!("tmux not installed; skipping");
             return;
         };
+        server.send("refresh-client -C 120x40");
         let mut emulators = vec![(0, Emulator::new(120, 40))];
 
         server.send(&send_keys(0, "echo hol\u{e1}-$((40+2))\r".as_bytes()));
@@ -509,6 +512,18 @@ mod live {
             .pump(&mut emulators, |_| false)
             .expect("layout confirmed");
         assert_eq!(confirmed.panes(), wanted.panes());
+        for (pane, rect) in confirmed.panes() {
+            let e = &emulators
+                .iter()
+                .find(|(p, _)| *p == pane)
+                .expect("emulator")
+                .1;
+            assert_eq!(
+                e.size(),
+                (rect.width.into(), rect.height.into()),
+                "pane %{pane}"
+            );
+        }
 
         server.send(&send_keys(3, b"echo in-pane-three\r"));
         server.pump(&mut emulators, |e| {
@@ -517,5 +532,26 @@ mod live {
         });
         let three = &emulators.iter().find(|(p, _)| *p == 3).expect("pane 3").1;
         assert!(three.text().contains("in-pane-three"), "{}", three.text());
+
+        // The window follows the declared client size; tmux rescales the custom layout.
+        server.send("refresh-client -C 90x30");
+        let shrunk = server
+            .pump(&mut emulators, |_| false)
+            .expect("resize confirmed");
+        assert!(
+            shrunk
+                .panes()
+                .iter()
+                .all(|(_, r)| r.x + r.width <= 90 && r.y + r.height <= 30),
+            "panes fit the 90x30 client: {:?}",
+            shrunk.panes()
+        );
+
+        server.send("kill-pane -t %2");
+        server.pump(&mut emulators, |e| e.len() == 3);
+        assert!(
+            emulators.iter().all(|(p, _)| *p != 2),
+            "closed pane dropped"
+        );
     }
 }

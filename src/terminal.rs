@@ -552,6 +552,17 @@ impl Emulator {
         }
     }
 
+    /// The grid size in cells, `(columns, rows)`.
+    #[cfg(test)]
+    pub(crate) fn size(&self) -> (usize, usize) {
+        (self.term.columns(), self.term.screen_lines())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resize(&mut self, cols: usize, rows: usize) {
+        self.term.resize(TermSize::new(cols, rows));
+    }
+
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.parser.advance(&mut self.term, bytes);
         // vte holds output back during a synchronized update (ESC[?2026h) until the program
