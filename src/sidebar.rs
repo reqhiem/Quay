@@ -68,6 +68,27 @@ fn location_status<'a>(
         .map(|(_, status)| status)
 }
 
+/// What to select when `location` has been listed and nothing is selected yet: the worktree
+/// the location names, else its first listed one, else the location itself when nothing is
+/// listed. A host that couldn't be reached isn't a place to start.
+fn first_selection(
+    location: &Location,
+    listed: &Result<Vec<Worktree>, String>,
+) -> Option<Location> {
+    match listed {
+        Ok(list) if list.iter().any(|w| w.path == location.path) => Some(location.clone()),
+        Ok(list) => Some(list.first().map_or_else(
+            || location.clone(),
+            |w| Location {
+                host: location.host.clone(),
+                path: w.path.clone(),
+            },
+        )),
+        Err(_) if location.host == Host::Local => Some(location.clone()),
+        Err(_) => None,
+    }
+}
+
 /// "1 tab", "3 tabs".
 fn tabs_phrase(n: usize) -> String {
     if n == 1 {
@@ -144,16 +165,18 @@ impl ProjectsSidebar {
             status: HashMap::new(),
         };
         for project in projects {
-            this.push_project(project, cx);
+            // Saved projects start collapsed after the first.
+            let expanded = this.projects.is_empty();
+            this.push_project(project, expanded, cx);
         }
         this
     }
 
-    fn push_project(&mut self, project: Project, cx: &mut Context<Self>) {
+    fn push_project(&mut self, project: Project, expanded: bool, cx: &mut Context<Self>) {
         let p = self.projects.len();
         self.projects.push(ProjectState {
             name: project.name,
-            expanded: p == 0,
+            expanded,
             locations: project
                 .locations
                 .into_iter()
@@ -191,7 +214,7 @@ impl ProjectsSidebar {
                         .any(|l| l.location.host == Host::Local && l.location.path == path)
                 });
                 if !known {
-                    this.push_project(Project::local(path), cx);
+                    this.push_project(Project::local(path), true, cx);
                     this.save(cx);
                     cx.notify();
                 }
@@ -303,13 +326,9 @@ impl ProjectsSidebar {
                         Err(e) => Load::Failed(e.clone()),
                     };
                 }
-                // Start on the worktree the project was opened at.
-                if let Ok(list) = &result
-                    && this.selected.is_none()
-                    && location.host == Host::Local
-                    && list.iter().any(|w| w.path == location.path)
-                {
-                    this.select(Some(location.clone()), cx);
+                if this.selected.is_none() {
+                    let first = first_selection(&location, &result);
+                    this.select(first, cx);
                 }
                 cx.notify();
             })
@@ -383,7 +402,8 @@ impl ProjectsSidebar {
                         this.save(cx);
                     }
                     (Some(location), None) => {
-                        let name = location.path.file_name().map_or_else(
+                        // `~` names no folder; the host does.
+                        let name = location.path.file_name().filter(|n| *n != "~").map_or_else(
                             || host_name(&location.host),
                             |n| n.to_string_lossy().into_owned(),
                         );
@@ -392,6 +412,7 @@ impl ProjectsSidebar {
                                 name,
                                 locations: vec![location],
                             },
+                            true,
                             cx,
                         );
                         this.save(cx);
@@ -637,7 +658,10 @@ fn worktree_label(w: &Worktree) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Host, Load, Location, LocationState, Worktree, WorktreeStatus, location_status};
+    use super::{
+        Host, Load, Location, LocationState, Worktree, WorktreeStatus, first_selection,
+        location_status,
+    };
     use std::collections::HashMap;
 
     fn worktree(path: &str) -> Worktree {
@@ -656,6 +680,40 @@ mod tests {
                 path: "~/repo".into(),
             })
         }
+    }
+
+    #[test]
+    fn first_selection_should_take_the_first_worktree_when_the_location_is_listed_canonically() {
+        let location = Location {
+            host: Host::Ssh("box".into()),
+            path: "~/repo".into(),
+        };
+        let listed = Ok(vec![worktree("/home/u/repo"), worktree("/home/u/repo-wt")]);
+        assert_eq!(
+            first_selection(&location, &listed).map(|l| l.path),
+            Some("/home/u/repo".into())
+        );
+    }
+
+    #[test]
+    fn first_selection_should_take_a_local_folder_that_isnt_a_checkout() {
+        let location = Location {
+            host: Host::Local,
+            path: "/home/u".into(),
+        };
+        assert_eq!(
+            first_selection(&location, &Err("not a git repository".into())),
+            Some(location)
+        );
+    }
+
+    #[test]
+    fn first_selection_should_skip_an_unreachable_host() {
+        let location = Location {
+            host: Host::Ssh("box".into()),
+            path: "/srv".into(),
+        };
+        assert_eq!(first_selection(&location, &Err("timeout".into())), None);
     }
 
     #[test]
