@@ -74,7 +74,7 @@ impl Reading {
     }
 
     fn stale(&self, at: u64) -> bool {
-        at.saturating_sub(self.read_at) > STALE_SECS
+        at.saturating_sub(self.read_at) >= STALE_SECS
     }
 }
 
@@ -185,7 +185,8 @@ impl Render for QuotaSummary {
             .enumerate()
             .filter_map(|(i, (agent, reading))| Some((i, agent, reading.as_ref()?)))
             .map(|(i, agent, reading)| {
-                let pct = reading.peak(at);
+                // Rounded once so the colour and the label always agree.
+                let pct = reading.peak(at).round();
                 let level = Level::of(pct);
                 let stale = reading.stale(at);
                 let tone = if stale { subtle } else { level.color(cx) };
@@ -197,7 +198,7 @@ impl Render for QuotaSummary {
                             .w(px(24.))
                             .child(meter(("quota-chip-meter", i), pct, tone)),
                     )
-                    .when(level == Level::Critical, |s| {
+                    .when(!stale && level == Level::Critical, |s| {
                         s.child(Icon::new(IconName::TriangleAlert).size_3().text_color(tone))
                     })
                     .child(
@@ -214,7 +215,12 @@ impl Render for QuotaSummary {
             })
             .collect::<Vec<_>>();
         let chip = if segments.is_empty() {
-            h_flex().child(div().text_xs().child("Quota unavailable"))
+            h_flex().child(
+                div()
+                    .text_xs()
+                    .text_color(subtle)
+                    .child("Quota unavailable"),
+            )
         } else {
             h_flex().gap_3().children(segments)
         };
@@ -226,6 +232,7 @@ impl Render for QuotaSummary {
                     .ghost()
                     .h(px(20.))
                     .px_2()
+                    .rounded_sm()
                     .child(chip),
             )
             .content(move |_, _, cx| card(&readings, cx))
@@ -261,9 +268,9 @@ fn card(readings: &Readings, cx: &App) -> Div {
                 .flat_map(|r| &r.limits)
                 .enumerate()
                 .map(|(j, l)| {
-                    let pct = l.used_at(at);
+                    let pct = l.used_at(at).round();
                     let level = Level::of(pct);
-                    let tone = if stale { subtle } else { level.color(cx) };
+                    let tone = level.color(cx);
                     let reset = l
                         .resets_at
                         .filter(|&t| t > at)
@@ -280,7 +287,7 @@ fn card(readings: &Readings, cx: &App) -> Div {
                                 .child(l.label.clone()),
                         )
                         .child(div().flex_1().child(meter(
-                            ("quota-row-meter", i * 8 + j),
+                            ("quota-row-meter", i * 64 + j),
                             pct,
                             tone,
                         )))
@@ -290,9 +297,7 @@ fn card(readings: &Readings, cx: &App) -> Div {
                                 .text_right()
                                 .font_family(mono.clone())
                                 .text_xs()
-                                .text_color(if stale {
-                                    subtle
-                                } else if level == Level::Normal {
+                                .text_color(if level == Level::Normal {
                                     theme.foreground
                                 } else {
                                     tone
@@ -315,10 +320,10 @@ fn card(readings: &Readings, cx: &App) -> Div {
                 .child(
                     h_flex()
                         .gap_1p5()
-                        .child(tile(agent, reading.is_none() || stale, cx))
+                        .child(tile(agent, reading.is_none(), cx))
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(rems(0.8125))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if reading.is_some() {
                                     theme.foreground
@@ -352,7 +357,7 @@ fn card(readings: &Readings, cx: &App) -> Div {
                 .justify_between()
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(rems(0.8125))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child("Quota"),
@@ -510,7 +515,16 @@ fn codex() -> Option<Reading> {
                         .pointer("/payload/rate_limits/plan_type")
                         .and_then(Value::as_str)
                         .and_then(plan_name);
-                    Some(Reading::new(codex_limits(&event)?, plan))
+                    let mut reading = Reading::new(codex_limits(&event)?, plan);
+                    // The log can be days old; its age is how stale this reading is.
+                    if let Some(t) = event
+                        .get("timestamp")
+                        .and_then(Value::as_str)
+                        .and_then(rfc3339)
+                    {
+                        reading.read_at = t;
+                    }
+                    Some(reading)
                 })
         })
 }
@@ -856,8 +870,8 @@ mod tests {
             plan: None,
             read_at: 1_000,
         };
-        assert!(!reading.stale(1_000 + STALE_SECS));
-        assert!(reading.stale(1_001 + STALE_SECS));
+        assert!(!reading.stale(999 + STALE_SECS));
+        assert!(reading.stale(1_000 + STALE_SECS));
     }
 
     #[test]
