@@ -1,8 +1,11 @@
+use std::cell::Cell;
+use std::fmt;
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use gpui_kit::assets::IconName;
@@ -278,6 +281,104 @@ fn identity(path: &Path) -> Option<Identity> {
         mtime: meta.modified().ok()?,
         len: meta.len(),
     })
+}
+
+/// Whether writing over `path` would lose someone else's changes: the file is there, and not as
+/// it was loaded or last saved. A file deleted since then isn't one; saving recreates it.
+fn conflicts(known: Option<Identity>, now: Option<Identity>) -> bool {
+    now.is_some() && now != known
+}
+
+#[derive(Debug)]
+pub enum SaveError {
+    /// The file changed on disk since it was loaded or last saved.
+    Changed,
+    Io(io::Error),
+}
+
+impl From<io::Error> for SaveError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Changed => f.write_str("it changed on disk"),
+            Self::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+/// Writes `bytes` over `path` unless it changed since `known`, and returns how the file looks now.
+fn save_file(
+    path: &Path,
+    bytes: &[u8],
+    known: Option<Identity>,
+    overwrite: bool,
+) -> Result<Option<Identity>, SaveError> {
+    if !overwrite && conflicts(known, identity(path)) {
+        return Err(SaveError::Changed);
+    }
+    write_atomic(path, bytes)?;
+    Ok(identity(path))
+}
+
+/// A label, whether it is destructive, and what it does once the dialog has closed.
+pub(crate) type Choice = (&'static str, bool, Rc<dyn Fn(&mut Window, &mut App)>);
+
+/// Asks before something that can't be undone. Enter never runs a choice: the dialog's focus
+/// starts on its text, so Enter cancels, and only a click runs one.
+pub(crate) fn confirm(
+    window: &mut Window,
+    cx: &mut App,
+    title: SharedString,
+    lines: Vec<SharedString>,
+    choices: Vec<Choice>,
+) {
+    let focus = cx.focus_handle();
+    let initial_focus = Cell::new(true);
+    window.open_dialog(cx, move |modal, window, cx| {
+        if initial_focus.replace(false) {
+            focus.focus(window, cx);
+        }
+        let buttons = choices.iter().map(|(label, danger, run)| {
+            let run = Rc::clone(run);
+            let button = Button::new(*label)
+                .label(*label)
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    run(window, cx)
+                });
+            if *danger {
+                button.danger()
+            } else {
+                button.primary()
+            }
+        });
+        modal
+            .title(title.clone())
+            .close_button(false)
+            .w(rems(26.).to_pixels(window.rem_size()))
+            .child(
+                v_flex()
+                    .track_focus(&focus)
+                    .text_color(cx.theme().muted_foreground)
+                    .children(lines.clone()),
+            )
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .children(buttons),
+            )
+    });
 }
 
 pub enum FileEvent {
@@ -593,8 +694,17 @@ impl FileView {
         cx.notify();
     }
 
-    /// Saves the editor's text if it changed since it was loaded or last saved.
-    pub fn write(&mut self, cx: &mut Context<Self>) -> io::Result<()> {
+    /// The file's name, for dialogs and messages.
+    pub fn name(&self) -> String {
+        self.file
+            .path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    }
+
+    /// Saves the editor's text if it changed since it was loaded or last saved. Refuses with
+    /// [`SaveError::Changed`] to overwrite a file that changed on disk, unless `overwrite`.
+    pub fn write(&mut self, overwrite: bool, cx: &mut Context<Self>) -> Result<(), SaveError> {
         let Body::Text { editor, .. } = &self.body else {
             return Ok(());
         };
@@ -603,9 +713,8 @@ impl FileView {
             return Ok(());
         }
         let text = editor.read(cx).value();
-        write_atomic(&self.file.path, text.as_bytes())?;
+        self.disk = save_file(&self.file.path, text.as_bytes(), self.disk, overwrite)?;
         self.saved = Fingerprint::of(&text);
-        self.disk = identity(&self.file.path);
         self.stale = None;
         self.dirty = false;
         cx.emit(FileEvent::Saved);
@@ -614,10 +723,32 @@ impl FileView {
     }
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(e) = self.write(cx) {
-            let message = format!("Couldn't save {}: {e}", self.file.path.display());
-            window.push_notification(Notification::error(message), cx);
+        match self.write(false, cx) {
+            Ok(()) => {}
+            Err(SaveError::Changed) => {
+                let view = cx.entity();
+                let overwrite = Rc::new(move |window: &mut Window, cx: &mut App| {
+                    view.update(cx, |view, cx| {
+                        if let Err(e) = view.write(true, cx) {
+                            view.save_failed(&e, window, cx);
+                        }
+                    })
+                });
+                confirm(
+                    window,
+                    cx,
+                    format!("Overwrite \"{}\"?", self.name()).into(),
+                    vec!["It changed on disk since you opened it.".into()],
+                    vec![("Overwrite", true, overwrite)],
+                );
+            }
+            Err(e) => self.save_failed(&e, window, cx),
         }
+    }
+
+    fn save_failed(&self, error: &SaveError, window: &mut Window, cx: &mut App) {
+        let message = format!("Couldn't save {}: {error}", self.file.path.display());
+        window.push_notification(Notification::error(message), cx);
     }
 
     /// Breadcrumb, git status, then the preview toggle and the file's format.
@@ -779,7 +910,10 @@ impl Render for FileView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fingerprint, Kind, decode, identity, kind, parse_csv, remote_read, write_atomic};
+    use super::{
+        Fingerprint, Kind, SaveError, conflicts, decode, identity, kind, parse_csv, remote_read,
+        save_file, write_atomic,
+    };
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
@@ -821,6 +955,47 @@ mod tests {
         assert_ne!(identity(&file), loaded);
         std::fs::remove_file(&file).unwrap();
         assert_eq!(identity(&file), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conflicts_should_ignore_deleted_files() {
+        let dir = std::env::temp_dir().join(format!("quay-conflict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let known = identity(&file);
+        assert!(!conflicts(known, known));
+        std::fs::write(&file, "bb").unwrap();
+        assert!(conflicts(known, identity(&file)));
+        assert!(!conflicts(known, None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_file_should_refuse_a_changed_file_unless_told_to_overwrite() {
+        let dir = std::env::temp_dir().join(format!("quay-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let known = identity(&file);
+
+        // Someone else writes a different length in between.
+        std::fs::write(&file, "theirs").unwrap();
+        let refused = save_file(&file, b"mine", known, false);
+        assert!(matches!(refused, Err(SaveError::Changed)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+
+        let saved = save_file(&file, b"mine", known, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        assert_eq!(saved, identity(&file));
+        // Saved: the new identity is the baseline, so the next save goes through.
+        assert!(save_file(&file, b"again", saved, false).is_ok());
+
+        // A deleted file is recreated without asking.
+        std::fs::remove_file(&file).unwrap();
+        assert!(save_file(&file, b"back", saved, false).is_ok());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "back");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

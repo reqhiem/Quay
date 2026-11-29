@@ -591,7 +591,7 @@ impl Workspace {
         let title: SharedString = format!("Save changes to \"{name}\"?").into();
         let workspace = cx.weak_entity();
         let close = Rc::new(move |save: bool, window: &mut Window, cx: &mut App| {
-            if save && let Err(e) = view.update(cx, |view, cx| view.write(cx)) {
+            if save && let Err(e) = view.update(cx, |view, cx| view.write(false, cx)) {
                 // Keep the tab, and the changes, when they couldn't be written.
                 let message = format!("Couldn't save {name}: {e}");
                 return window.push_notification(Notification::error(message), cx);
