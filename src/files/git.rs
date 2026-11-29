@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui_kit::component::tree::TreeItem;
 use gpui_kit::*;
@@ -7,7 +7,13 @@ use super::{Change, Snapshot};
 use crate::project::{Host, Location};
 use crate::worktree;
 
-pub(super) fn snapshot(location: &Location) -> Result<Snapshot, String> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct DirEntries {
+    pub(super) files: Vec<String>,
+    pub(super) dirs: Vec<String>,
+}
+
+pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapshot, String> {
     let git = |args: &[&str]| worktree::run(location, args).map_err(|e| e.to_string());
     let status = git(&[
         "--no-optional-locks",
@@ -40,8 +46,9 @@ pub(super) fn snapshot(location: &Location) -> Result<Snapshot, String> {
         .filter(|p| p.ends_with('/'))
         .map(str::to_owned)
         .collect();
-    if location.host == Host::Local {
+    let (ignored_files, ignored_dirs) = if location.host == Host::Local || show_ignored {
         let ignored = git(&[
+            "--no-optional-locks",
             "ls-files",
             "--others",
             "--ignored",
@@ -49,19 +56,101 @@ pub(super) fn snapshot(location: &Location) -> Result<Snapshot, String> {
             "--directory",
             "-z",
         ])?;
-        skip.extend(
-            ignored
-                .split('\0')
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned),
-        );
-    }
+        if location.host == Host::Local {
+            skip.extend(
+                ignored
+                    .split('\0')
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        if show_ignored {
+            parse_ignored(&ignored)
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(Snapshot {
         branch,
         files,
+        ignored_files,
+        ignored_dirs,
         changes,
         skip,
     })
+}
+
+pub(super) fn parse_ignored(out: &str) -> (Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for entry in out.split('\0').filter(|p| !p.is_empty()) {
+        if let Some(dir) = entry.strip_suffix('/') {
+            dirs.push(dir.to_owned());
+        } else {
+            files.push(entry.to_owned());
+        }
+    }
+    files.sort();
+    files.dedup();
+    dirs.sort();
+    dirs.dedup();
+    (files, dirs)
+}
+
+pub(super) fn parse_ls(rel_dir: &str, out: &str) -> DirEntries {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for line in out
+        .lines()
+        .filter(|l| !l.is_empty() && !matches!(*l, "." | ".." | "./" | "../"))
+    {
+        if let Some(name) = line.strip_suffix('/') {
+            dirs.push(format!("{rel_dir}/{name}"));
+        } else {
+            files.push(format!("{rel_dir}/{line}"));
+        }
+    }
+    files.sort();
+    dirs.sort();
+    DirEntries { files, dirs }
+}
+
+pub(super) fn list_dir(location: &Location, rel_dir: &str) -> Result<DirEntries, String> {
+    match &location.host {
+        Host::Local => {
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            for entry in
+                std::fs::read_dir(location.path.join(rel_dir)).map_err(|e| e.to_string())?
+            {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let path = format!("{rel_dir}/{name}");
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    dirs.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+            files.sort();
+            dirs.sort();
+            Ok(DirEntries { files, dirs })
+        }
+        Host::Ssh(dest) => {
+            let path = worktree::remote_path(&location.path.join(rel_dir).to_string_lossy());
+            let out = worktree::ssh(dest, &format!("LC_ALL=C ls -1Ap -- {path}"))
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+            }
+            Ok(parse_ls(rel_dir, &String::from_utf8_lossy(&out.stdout)))
+        }
+    }
 }
 
 pub(super) fn parse_branch(line: &str) -> Option<String> {
@@ -117,33 +206,98 @@ pub(super) fn parse_status(out: &str) -> (Option<String>, Vec<Change>) {
 struct Dir {
     dirs: BTreeMap<String, Dir>,
     files: Vec<String>,
+    lazy: bool,
 }
 
-/// Folders first, then files; ids are repo-relative paths.
-pub(super) fn tree_items(files: &[String], expanded: &HashSet<SharedString>) -> Vec<TreeItem> {
+/// Folders first, then files; ids are repo-relative paths. Also returns the set of ignored ids.
+pub(super) fn tree_items(
+    files: &[String],
+    ignored_files: &[String],
+    ignored_dirs: &[String],
+    ignored_children: &HashMap<String, DirEntries>,
+    expanded: &HashSet<SharedString>,
+) -> (Vec<TreeItem>, HashSet<String>) {
+    fn insert_dir<'a>(root: &'a mut Dir, path: &str) -> &'a mut Dir {
+        let mut dir = root;
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            dir = dir.dirs.entry(part.to_owned()).or_default();
+        }
+        dir
+    }
+
+    fn insert_file(root: &mut Dir, path: &str) {
+        let mut dir = root;
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                break;
+            }
+            dir = dir.dirs.entry(part.to_owned()).or_default();
+        }
+        dir.files.push(path.to_owned());
+    }
+
+    fn populate_lazy(
+        dir: &mut Dir,
+        path: &str,
+        ignored_children: &HashMap<String, DirEntries>,
+        dimmed: &mut HashSet<String>,
+    ) {
+        let Some(children) = ignored_children.get(path) else {
+            return;
+        };
+        dir.lazy = false;
+        for f in &children.files {
+            dir.files.push(f.clone());
+            dimmed.insert(f.clone());
+        }
+        for d in &children.dirs {
+            let name = d.rsplit('/').next().unwrap_or(d);
+            let sub = dir.dirs.entry(name.to_owned()).or_default();
+            sub.lazy = true;
+            dimmed.insert(d.clone());
+            populate_lazy(sub, d, ignored_children, dimmed);
+        }
+    }
+
     fn items(dir: &Dir, prefix: &str, expanded: &HashSet<SharedString>) -> Vec<TreeItem> {
         let dirs = dir.dirs.iter().map(|(name, d)| {
             let id = format!("{prefix}{name}");
+            let mut children = items(d, &format!("{id}/"), expanded);
+            if d.lazy {
+                // gpui-base treats items without children as leaves, so keep a placeholder child.
+                children.push(TreeItem::new(format!("{id}/"), "Loading…").disabled(true));
+            } else if children.is_empty() {
+                children.push(TreeItem::new(format!("{id}/"), "(empty)").disabled(true));
+            }
             TreeItem::new(id.clone(), name.clone())
                 .expanded(expanded.contains(id.as_str()))
-                .children(items(d, &format!("{id}/"), expanded))
+                .children(children)
         });
-        let files = dir
-            .files
-            .iter()
-            .map(|f| TreeItem::new(f.clone(), f.rsplit('/').next().unwrap_or(f).to_owned()));
+        let mut files = dir.files.clone();
+        files.sort();
+        files.dedup();
+        let files = files.into_iter().map(|f| {
+            let label = f.rsplit('/').next().unwrap_or(&f).to_owned();
+            TreeItem::new(f, label)
+        });
         dirs.chain(files).collect()
     }
 
     let mut root = Dir::default();
+    let mut dimmed = HashSet::new();
     for file in files {
-        let mut dir = &mut root;
-        let mut parts: Vec<&str> = file.split('/').collect();
-        parts.pop();
-        for part in parts {
-            dir = dir.dirs.entry(part.to_owned()).or_default();
-        }
-        dir.files.push(file.clone());
+        insert_file(&mut root, file);
     }
-    items(&root, "", expanded)
+    for file in ignored_files {
+        insert_file(&mut root, file);
+        dimmed.insert(file.clone());
+    }
+    for dir_path in ignored_dirs {
+        let node = insert_dir(&mut root, dir_path);
+        node.lazy = true;
+        dimmed.insert(dir_path.clone());
+        populate_lazy(node, dir_path, ignored_children, &mut dimmed);
+    }
+    (items(&root, "", expanded), dimmed)
 }

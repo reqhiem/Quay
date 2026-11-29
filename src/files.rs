@@ -7,7 +7,13 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::{TreeEvent, TreeState, tree};
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -57,6 +63,8 @@ struct Change {
 struct Snapshot {
     branch: Option<String>,
     files: Vec<String>,
+    ignored_files: Vec<String>,
+    ignored_dirs: Vec<String>,
     changes: Vec<Change>,
     /// Repo-relative directories whose events the watcher drops: ignored ones and nested repos.
     skip: Vec<String>,
@@ -80,6 +88,11 @@ pub struct FilesPanel {
     state: Load,
     branch: Option<String>,
     files: Vec<String>,
+    ignored_files: Vec<String>,
+    ignored_dirs: Vec<String>,
+    ignored_children: HashMap<String, DirEntries>,
+    dimmed: Rc<HashSet<String>>,
+    show_ignored: bool,
     changes: Vec<Change>,
     letters: Rc<HashMap<String, char>>,
     /// Open folders, kept across reloads since a reload rebuilds the tree.
@@ -89,6 +102,7 @@ pub struct FilesPanel {
     revealed: Option<Location>,
     // Replacing the task cancels the previous load, so a stale result never lands.
     _load: Task<()>,
+    dir_loads: HashMap<String, Task<()>>,
     /// Shared with the watcher's event handler, see [`start_watching`].
     skip: Arc<Mutex<Vec<PathBuf>>>,
     // Replacing the task drops its watcher.
@@ -106,9 +120,15 @@ impl FilesPanel {
     /// Idle, watching nothing, until [`set_worktree`](Self::set_worktree) points it at one.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
-        let expanded = cx.subscribe(&tree, |this, _, event: &TreeEvent, _| match event {
+        let expanded = cx.subscribe(&tree, |this, _, event: &TreeEvent, cx| match event {
             TreeEvent::Expanded(id) => {
                 this.expanded.insert(id.clone());
+                if this.show_ignored
+                    && this.dimmed.contains(id.as_str())
+                    && !this.ignored_children.contains_key(id.as_str())
+                {
+                    this.load_ignored_dir(id.clone(), cx);
+                }
             }
             TreeEvent::Collapsed(id) => {
                 this.expanded.remove(id);
@@ -125,12 +145,18 @@ impl FilesPanel {
             state: Load::Loading,
             branch: None,
             files: Vec::new(),
+            ignored_files: Vec::new(),
+            ignored_dirs: Vec::new(),
+            ignored_children: HashMap::new(),
+            dimmed: Rc::default(),
+            show_ignored: false,
             changes: Vec::new(),
             letters: Rc::default(),
             expanded: HashSet::new(),
             changes_open: true,
             revealed: None,
             _load: Task::ready(()),
+            dir_loads: HashMap::new(),
             skip: Arc::default(),
             _watch: Task::ready(()),
             menu: None,
@@ -181,23 +207,25 @@ impl FilesPanel {
                         Err(_) => break,
                     }
                 }
-                let Ok(read) = this.update(cx, |_, cx| {
+                let Ok(read) = this.update(cx, |this, cx| {
                     cx.emit(Tick);
-                    local.then(|| location.clone())
+                    local.then(|| (location.clone(), this.show_ignored))
                 }) else {
                     break;
                 };
-                let Some(read) = read else { continue };
+                let Some((read, show_ignored)) = read else {
+                    continue;
+                };
                 // Awaited, so a slow git can't pile up; events meanwhile wait for the next round.
                 let result = cx
                     .background_executor()
                     .spawn({
                         let read = read.clone();
-                        async move { snapshot(&read) }
+                        async move { snapshot(&read, show_ignored) }
                     })
                     .await;
                 let applied = this.update(cx, |this, cx| {
-                    if this.worktree == read {
+                    if this.worktree == read && this.show_ignored == show_ignored {
                         this.apply(result, cx);
                     }
                 });
@@ -217,11 +245,15 @@ impl FilesPanel {
         }
         self.worktree = worktree;
         self.expanded.clear();
+        self.ignored_children.clear();
+        self.dir_loads.clear();
         self.revealed = None;
         self.apply(
             Ok(Snapshot {
                 branch: None,
                 files: Vec::new(),
+                ignored_files: Vec::new(),
+                ignored_dirs: Vec::new(),
                 changes: Vec::new(),
                 skip: Vec::new(),
             }),
@@ -279,7 +311,68 @@ impl FilesPanel {
 
     /// Rereads the tree and git changes now, e.g. after a save.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.show_ignored {
+            let reload: Vec<SharedString> = self
+                .expanded
+                .iter()
+                .filter(|id| self.ignored_children.contains_key(id.as_str()))
+                .cloned()
+                .collect();
+            self.ignored_children.clear();
+            self.dir_loads.clear();
+            for id in reload {
+                self.load_ignored_dir(id, cx);
+            }
+        }
         self.load(cx);
+    }
+
+    fn toggle_ignored(&mut self, cx: &mut Context<Self>) {
+        self.show_ignored = !self.show_ignored;
+        if !self.show_ignored {
+            self.ignored_files.clear();
+            self.ignored_dirs.clear();
+            self.ignored_children.clear();
+            self.dir_loads.clear();
+            self.expanded
+                .retain(|id| !self.dimmed.contains(id.as_str()));
+            self.rebuild_tree(cx);
+            cx.notify();
+        }
+        self.load(cx);
+    }
+
+    fn load_ignored_dir(&mut self, id: SharedString, cx: &mut Context<Self>) {
+        if self.worktree == idle() || self.dir_loads.contains_key(id.as_str()) {
+            return;
+        }
+        let worktree = self.worktree.clone();
+        let rel = id.to_string();
+        let key = rel.clone();
+        let map_key = rel.clone();
+        let task = cx.background_spawn(async move { list_dir(&worktree, &rel) });
+        let worktree = self.worktree.clone();
+        let handle = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.dir_loads.remove(&key);
+                if this.worktree != worktree || !this.show_ignored {
+                    return;
+                }
+                match result {
+                    Ok(entries) => {
+                        this.ignored_children.insert(key, entries);
+                    }
+                    Err(_) => {
+                        this.expanded.remove(&id);
+                    }
+                }
+                this.rebuild_tree(cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.dir_loads.insert(map_key, handle);
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -288,10 +381,36 @@ impl FilesPanel {
             return;
         }
         let path = self.worktree.clone();
-        let task = cx.background_spawn(async move { snapshot(&path) });
+        let show_ignored = self.show_ignored;
+        let task = cx.background_spawn(async move { snapshot(&path, show_ignored) });
         self._load = cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| this.apply(result, cx)).ok();
+            this.update(cx, |this, cx| {
+                if this.show_ignored == show_ignored {
+                    this.apply(result, cx);
+                }
+            })
+            .ok();
+        });
+    }
+
+    fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
+        let (items, dimmed) = tree_items(
+            &self.files,
+            &self.ignored_files,
+            &self.ignored_dirs,
+            &self.ignored_children,
+            &self.expanded,
+        );
+        self.dimmed = Rc::new(dimmed);
+        // Rebuilding drops the selection and folds every folder; put both back.
+        self.tree.update(cx, |tree, cx| {
+            let selected = tree.selected_item().map(|item| item.id.clone());
+            tree.set_items(items, cx);
+            if let Some(id) = selected {
+                let ix = tree.index_of(&id);
+                tree.set_selected_index(ix, cx);
+            }
         });
     }
 
@@ -303,23 +422,22 @@ impl FilesPanel {
                 let loaded = matches!(self.state, Load::Loaded);
                 if loaded
                     && s.files == self.files
+                    && s.ignored_files == self.ignored_files
+                    && s.ignored_dirs == self.ignored_dirs
                     && s.changes == self.changes
                     && s.branch == self.branch
                 {
                     return;
                 }
-                if !loaded || s.files != self.files {
-                    // Rebuilding drops the selection and folds every folder; put both back.
-                    let items = tree_items(&s.files, &self.expanded);
-                    self.tree.update(cx, |tree, cx| {
-                        let selected = tree.selected_item().map(|item| item.id.clone());
-                        tree.set_items(items, cx);
-                        if let Some(id) = selected {
-                            let ix = tree.index_of(&id);
-                            tree.set_selected_index(ix, cx);
-                        }
-                    });
+                if !loaded
+                    || s.files != self.files
+                    || s.ignored_files != self.ignored_files
+                    || s.ignored_dirs != self.ignored_dirs
+                {
                     self.files = s.files;
+                    self.ignored_files = s.ignored_files;
+                    self.ignored_dirs = s.ignored_dirs;
+                    self.rebuild_tree(cx);
                 }
                 self.letters = Rc::new(
                     s.changes
@@ -426,6 +544,7 @@ impl Render for FilesPanel {
                 .into_any_element(),
             Load::Loaded => {
                 let letters = self.letters.clone();
+                let dimmed = self.dimmed.clone();
                 let mono = mono.clone();
                 let panel = cx.weak_entity();
                 let menu_panel = panel.clone();
@@ -434,6 +553,8 @@ impl Render for FilesPanel {
                 tree(&self.tree, move |_, entry, _, _, cx| {
                     let theme = cx.theme();
                     let item = entry.item();
+                    let is_dimmed = dimmed.contains(&*item.id);
+                    let is_placeholder = entry.is_disabled();
                     let letter = letters.get(&*item.id).copied();
                     let (panel, id) = (panel.clone(), item.id.clone());
                     let dragged = Location {
@@ -446,6 +567,16 @@ impl Render for FilesPanel {
                         IconName::ChevronRight
                     };
                     let icon = icon_for(&item.label, entry.is_folder(), entry.is_expanded());
+                    let text_color = if is_dimmed || is_placeholder {
+                        theme.muted_foreground
+                    } else {
+                        theme.sidebar_foreground
+                    };
+                    let icon_fg = if is_dimmed {
+                        theme.muted_foreground
+                    } else {
+                        icon_color(icon, cx)
+                    };
                     ListItem::new(ElementId::from(item.id.clone()))
                         .h(rems(1.625))
                         .py_0()
@@ -453,12 +584,14 @@ impl Render for FilesPanel {
                         .pr_2()
                         .rounded_sm()
                         .text_size(rems(0.8125))
-                        .text_color(theme.sidebar_foreground)
-                        .on_drag(DraggedPath(dragged), {
-                            let (label, folder) = (item.label.clone(), entry.is_folder());
-                            move |_, _, _, cx| cx.new(|_| DragLabel(label.clone(), folder))
+                        .text_color(text_color)
+                        .when(!is_placeholder, |row| {
+                            row.on_drag(DraggedPath(dragged), {
+                                let (label, folder) = (item.label.clone(), entry.is_folder());
+                                move |_, _, _, cx| cx.new(|_| DragLabel(label.clone(), folder))
+                            })
                         })
-                        .when(!entry.is_folder(), |row| {
+                        .when(!entry.is_folder() && !is_placeholder, |row| {
                             row.on_click(move |_, _, cx| {
                                 panel.update(cx, |panel, cx| panel.open(&id, cx)).ok();
                             })
@@ -475,7 +608,9 @@ impl Render for FilesPanel {
                                 } else {
                                     div().size_4().flex_shrink_0().into_any_element()
                                 })
-                                .child(Icon::new(icon).size_4().text_color(icon_color(icon, cx)))
+                                .when(!is_placeholder, |row| {
+                                    row.child(Icon::new(icon).size_4().text_color(icon_fg))
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -513,7 +648,10 @@ impl Render for FilesPanel {
             .children(self.menu.as_ref().map(menu::OpenMenu::element))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
                 let tree = this.tree.read(cx);
-                if let Some(entry) = tree.selected_entry().filter(|e| !e.is_folder()) {
+                if let Some(entry) = tree
+                    .selected_entry()
+                    .filter(|e| !e.is_folder() && !e.is_disabled())
+                {
                     let id = entry.item().id.clone();
                     this.open(&id, cx);
                 }
@@ -587,7 +725,29 @@ impl Render for FilesPanel {
                             .truncate()
                             .child(format!("Files · {name}")),
                     )
-                    .child(Icon::new(IconName::Ellipsis).size_4()),
+                    .child(
+                        Button::new("files-options")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Ellipsis)
+                            .tooltip("More actions")
+                            .dropdown_menu_with_anchor(Anchor::TopRight, {
+                                let panel = cx.entity().downgrade();
+                                let show_ignored = self.show_ignored;
+                                move |menu, _, _| {
+                                    let panel = panel.clone();
+                                    menu.item(
+                                        PopupMenuItem::new("Show ignored files")
+                                            .checked(show_ignored)
+                                            .on_click(move |_, _, cx| {
+                                                panel
+                                                    .update(cx, |this, cx| this.toggle_ignored(cx))
+                                                    .ok();
+                                            }),
+                                    )
+                                }
+                            }),
+                    ),
             )
             .child(v_flex().flex_1().min_h_0().child(body))
             .child(
@@ -644,7 +804,7 @@ mod git;
 mod menu;
 pub mod ops;
 mod watch;
-use git::{snapshot, tree_items};
+use git::{DirEntries, list_dir, snapshot, tree_items};
 use watch::{Inbox, pending, poke, start_watching};
 
 #[cfg(test)]

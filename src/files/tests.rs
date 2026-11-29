@@ -1,8 +1,16 @@
-use gpui_kit::assets::IconName;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use super::git::{parse_branch, parse_status};
+use gpui_kit::SharedString;
+use gpui_kit::assets::IconName;
+
+use super::git::{
+    DirEntries, list_dir, parse_branch, parse_ignored, parse_ls, parse_status, snapshot, tree_items,
+};
 use super::watch::relevant;
+use crate::project::{Host, Location};
 
 #[test]
 fn drops_git_and_ignored_noise_only() {
@@ -83,4 +91,132 @@ fn icon_for_dot_folder_is_a_folder() {
 fn icon_for_unknown_falls_back_to_file() {
     assert_eq!(super::icon_for("Makefile", false, false), IconName::File);
     assert_eq!(super::icon_for("x.weird", false, false), IconName::File);
+}
+
+#[test]
+fn parse_ignored_splits_files_and_dirs() {
+    let out = "target/\0.env\0logs/app.log\0.claude/\0.env\0";
+    let (files, dirs) = parse_ignored(out);
+    assert_eq!(files, [".env", "logs/app.log"]);
+    assert_eq!(dirs, [".claude", "target"]);
+}
+
+#[test]
+fn parse_ls_splits_immediate_files_and_dirs() {
+    let entries = parse_ls(".claude", ".\n..\n./\ncommands/\nsettings.json\n");
+    assert_eq!(entries.files, [".claude/settings.json"]);
+    assert_eq!(entries.dirs, [".claude/commands"]);
+}
+
+#[test]
+fn tree_items_merges_ignored_and_marks_dimmed() {
+    let files = vec![
+        "Cargo.toml".into(),
+        "logs/keep.txt".into(),
+        "src/main.rs".into(),
+    ];
+    let ignored_files = vec![".env".into(), "logs/app.log".into()];
+    let ignored_dirs = vec![".claude".into(), "target".into()];
+    let mut ignored_children = HashMap::new();
+    ignored_children.insert(
+        ".claude".into(),
+        DirEntries {
+            files: vec![".claude/settings.json".into()],
+            dirs: vec![".claude/empty".into()],
+        },
+    );
+    ignored_children.insert(".claude/empty".into(), DirEntries::default());
+    let expanded = HashSet::from([
+        SharedString::from(".claude"),
+        SharedString::from(".claude/empty"),
+    ]);
+
+    let (items, dimmed) = tree_items(
+        &files,
+        &ignored_files,
+        &ignored_dirs,
+        &ignored_children,
+        &expanded,
+    );
+
+    let root_ids: Vec<&str> = items.iter().map(|i| i.id.as_ref()).collect();
+    assert_eq!(
+        root_ids,
+        [".claude", "logs", "src", "target", ".env", "Cargo.toml"]
+    );
+
+    assert!(dimmed.contains(".env"));
+    assert!(dimmed.contains("logs/app.log"));
+    assert!(dimmed.contains(".claude"));
+    assert!(dimmed.contains(".claude/settings.json"));
+    assert!(dimmed.contains(".claude/empty"));
+    assert!(dimmed.contains("target"));
+    assert!(!dimmed.contains("Cargo.toml"));
+    assert!(!dimmed.contains("logs"));
+    assert!(!dimmed.contains("logs/keep.txt"));
+    assert!(!dimmed.contains("src"));
+
+    let target = &items[3];
+    assert!(target.is_folder());
+    assert!(!target.is_expanded());
+    assert_eq!(target.children.len(), 1);
+    assert!(target.children[0].is_disabled());
+
+    let claude = &items[0];
+    assert!(claude.is_expanded());
+    assert_eq!(claude.children.len(), 2);
+    assert_eq!(claude.children[0].id.as_ref(), ".claude/empty");
+    assert!(claude.children[0].is_folder());
+    assert_eq!(claude.children[0].children[0].label.as_ref(), "(empty)");
+    assert!(claude.children[0].children[0].is_disabled());
+    assert_eq!(claude.children[1].id.as_ref(), ".claude/settings.json");
+}
+
+#[test]
+fn snapshot_and_list_dir_handle_ignored_entries() {
+    let dir = std::env::temp_dir().join(format!("quay-files-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("target/debug")).unwrap();
+    fs::create_dir_all(dir.join(".claude/sub")).unwrap();
+    fs::write(dir.join(".gitignore"), ".env\ntarget/\n.claude/\n").unwrap();
+    fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(dir.join(".env"), "KEY=1\n").unwrap();
+    fs::write(dir.join("target/debug/bin"), "bin").unwrap();
+    fs::write(dir.join(".claude/settings.json"), "{}").unwrap();
+    fs::write(dir.join(".claude/sub/a.md"), "hi").unwrap();
+
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", ".gitignore", "main.rs"]);
+
+    let loc = Location {
+        host: Host::Local,
+        path: dir.clone(),
+    };
+
+    let hidden = snapshot(&loc, false).unwrap();
+    assert_eq!(hidden.files, [".gitignore", "main.rs"]);
+    assert!(hidden.ignored_files.is_empty());
+    assert!(hidden.ignored_dirs.is_empty());
+    assert!(hidden.skip.iter().any(|s| s == "target/"));
+
+    let shown = snapshot(&loc, true).unwrap();
+    assert_eq!(shown.files, [".gitignore", "main.rs"]);
+    assert_eq!(shown.ignored_files, [".env"]);
+    assert_eq!(shown.ignored_dirs, [".claude", "target"]);
+    assert!(shown.skip.iter().any(|s| s == "target/"));
+
+    let claude = list_dir(&loc, ".claude").unwrap();
+    assert_eq!(claude.files, [".claude/settings.json"]);
+    assert_eq!(claude.dirs, [".claude/sub"]);
+
+    let _ = fs::remove_dir_all(&dir);
 }
