@@ -1,5 +1,8 @@
 use std::path::Path;
 
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::{App, Hsla};
+
 use crate::project::{Host, Location};
 use crate::terminal::shell;
 
@@ -35,10 +38,23 @@ impl Agent {
     /// The agent's icon, served by `crate::assets::Assets`.
     pub fn icon_path(self) -> &'static str {
         match self {
-            Agent::ClaudeCode | Agent::ClaudeTeams => "icons/agents/claude.svg",
+            Agent::ClaudeCode => "icons/agents/claude.svg",
+            Agent::ClaudeTeams => "icons/agents/claude-teams.svg",
             Agent::Codex => "icons/agents/codex.svg",
             Agent::Antigravity => "icons/agents/antigravity.svg",
             Agent::Shell => "icons/agents/shell.svg",
+        }
+    }
+
+    /// The icons are monochrome masks: this is the color each one is painted in.
+    // ponytail: Antigravity uses `info` (the accent blue), not the ANSI blue of the Figma glyph.
+    pub fn tint(self, cx: &App) -> Hsla {
+        let theme = cx.theme();
+        match self {
+            Agent::ClaudeCode | Agent::ClaudeTeams => theme.warning,
+            Agent::Codex => theme.foreground,
+            Agent::Antigravity => theme.info,
+            Agent::Shell => theme.muted_foreground,
         }
     }
 

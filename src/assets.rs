@@ -6,7 +6,28 @@ use gpui_kit::{AssetSource, Result, SharedString};
 pub struct Assets;
 
 /// `(path, bytes)` for every bundled asset.
-const FILES: &[(&str, &[u8])] = &[];
+const FILES: &[(&str, &[u8])] = &[
+    (
+        "icons/agents/claude.svg",
+        include_bytes!("../assets/icons/agents/claude.svg"),
+    ),
+    (
+        "icons/agents/claude-teams.svg",
+        include_bytes!("../assets/icons/agents/claude-teams.svg"),
+    ),
+    (
+        "icons/agents/codex.svg",
+        include_bytes!("../assets/icons/agents/codex.svg"),
+    ),
+    (
+        "icons/agents/antigravity.svg",
+        include_bytes!("../assets/icons/agents/antigravity.svg"),
+    ),
+    (
+        "icons/agents/shell.svg",
+        include_bytes!("../assets/icons/agents/shell.svg"),
+    ),
+];
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
