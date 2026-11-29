@@ -228,26 +228,23 @@ impl TeamsView {
         }
     }
 
-    /// Whether a running pane rang the bell and the user hasn't answered since, shown or not.
+    /// Whether a running pane rang the bell, or a hook said it asks, and the user hasn't
+    /// answered since, shown or not.
     fn rang(&self, cx: &App) -> bool {
         self.panes.iter().any(|pane| {
-            let dead = self
-                .info
-                .iter()
-                .any(|i| i.id == pane.id && i.exit.is_some());
-            !dead && pane.view.read(cx).needs_input()
+            let info = self.info.iter().find(|i| i.id == pane.id);
+            let dead = info.is_some_and(|i| i.exit.is_some());
+            let asks = info.is_some_and(|i| i.asks);
+            !dead && (asks || pane.view.read(cx).needs_input())
         })
     }
 
     /// What `pane`'s header says: the bell is kept but not shown while the user is in the pane.
     fn status(&self, pane: &TeamPane, window: &Window, cx: &App) -> Status {
-        let exit = self
-            .info
-            .iter()
-            .find(|i| i.id == pane.id)
-            .and_then(|i| i.exit);
+        let info = self.info.iter().find(|i| i.id == pane.id);
+        let (exit, asks) = info.map_or((None, false), |i| (i.exit, i.asks));
         let view = pane.view.read(cx);
-        Status::of(exit, view.needs_input(), view.has_focus(window))
+        Status::of(exit, asks || view.needs_input(), view.has_focus(window))
     }
 
     /// Whether a pane other than the one the user is in asks for them.
@@ -461,7 +458,7 @@ impl TeamsView {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Status {
     Running,
-    /// Rang the bell and the user hasn't typed since.
+    /// Rang the bell, or a hook said it asks, and the user hasn't typed since.
     NeedsInput,
     Exited,
     /// Exited with a non-zero code, or killed by a signal.

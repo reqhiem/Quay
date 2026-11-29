@@ -341,6 +341,8 @@ pub struct PaneInfo {
     pub id: PaneId,
     /// The teammate's `--agent-name`, else its title: Claude titles a pane with its task.
     pub name: String,
+    /// A Claude Code hook said the pane waits on the user, who hasn't typed in it since.
+    pub asks: bool,
     /// `Some` once the program exited, with its exit code unless a signal killed it.
     pub exit: Option<Option<i32>>,
 }
@@ -356,7 +358,7 @@ pub enum Change {
     Exit,
 }
 
-const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{history_size} #{history_limit} #{pane_title}\t#{pane_start_command}'";
+const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{history_size} #{history_limit} #{@quay_state} #{pane_title}\t#{pane_start_command}'";
 
 /// What a pane's header calls it: the `--agent-name` Claude Code started it with, else its title
 /// minus the status glyph Claude puts in front.
@@ -378,6 +380,8 @@ struct Pane {
     recovered: bool,
     /// The screen captured after a pause, waiting for the cursor position.
     capture: Vec<Vec<u8>>,
+    /// [`PaneInfo::asks`] as last listed.
+    asks: bool,
 }
 
 impl Default for Pane {
@@ -387,6 +391,7 @@ impl Default for Pane {
             paused: false,
             recovered: false,
             capture: Vec::new(),
+            asks: false,
         }
     }
 }
@@ -456,9 +461,9 @@ impl ControlClient {
         shared.send("refresh-client -f pause-after=5");
         // A pane that exits stays, dead, so its exit code can show; closing it is up to the user.
         shared.send("set-option -w remain-on-exit on");
-        // A notification whenever a pane's title changes or it dies. Per pane (`%*`): tmux 3.5
-        // evaluates a `#{P:...}` loop in a session subscription to nothing.
-        shared.send("refresh-client -B 'panes:%*:#{pane_title}#{pane_dead}'");
+        // A notification whenever a pane's title or hook state changes or it dies. Per pane
+        // (`%*`): tmux 3.5 evaluates a `#{P:...}` loop in a session subscription to nothing.
+        shared.send("refresh-client -B 'panes:%*:#{pane_title}#{pane_dead}#{@quay_state}'");
         // The first pane may never see a %layout-change, and pane ids are server-wide.
         shared.ask("display-message -p '#{window_layout}'", Ask::Layout);
         Ok(Self(shared))
@@ -474,6 +479,13 @@ impl ControlClient {
     pub fn keys(&self, pane: PaneId) -> impl Fn(&[u8]) + 'static {
         let shared = Arc::clone(&self.0);
         move |bytes| {
+            // Typing answers what a hook said the pane asks, as it answers a bell.
+            let asked = (shared.state.lock().panes.get_mut(&pane))
+                .is_some_and(|p| std::mem::take(&mut p.asks));
+            if asked {
+                shared.send(&format!("set-option -p -u -t %{pane} @quay_state"));
+                shared.ask(LIST_PANES, Ask::Panes);
+            }
             for chunk in bytes.chunks(1024) {
                 shared.send(&send_keys(pane, chunk));
             }
@@ -649,23 +661,30 @@ impl Shared {
                     .filter_map(|line| {
                         let line = text(line);
                         // The status is empty while the pane lives or after a signal.
-                        let mut fields = line.splitn(6, ' ');
+                        let mut fields = line.splitn(7, ' ');
                         let id = fields.next()?.strip_prefix('%')?.parse().ok()?;
                         let dead = fields.next()? == "1";
                         let status = fields.next()?.parse().ok();
                         let history: usize = fields.next()?.parse().ok()?;
                         let limit: usize = fields.next()?.parse().ok()?;
+                        let asks = fields.next()? == "needs-input";
                         let (title, command) =
                             fields.next().unwrap_or_default().split_once('\t')?;
                         let info = PaneInfo {
                             id,
                             name: pane_name(title, command),
+                            asks,
                             exit: dead.then_some(status),
                         };
                         Some((info, history < limit))
                     })
                     .unzip();
                 let mut state = self.state.lock();
+                for info in &panes {
+                    if let Some(pane) = state.panes.get_mut(&info.id) {
+                        pane.asks = info.asks;
+                    }
+                }
                 // A pane that dies within milliseconds of starting (`echo boom; exit 3`) can lose
                 // its output on the way to a control client, though not from tmux's screen. Only
                 // a pane tmux holds whole is redrawn: the view's own scrollback is longer.
@@ -1040,6 +1059,21 @@ mod live {
             panes.iter().any(|i| i.id == c && i.name == "researcher"),
             "{panes:?}"
         );
+
+        // As the hooks Quay gives Claude Code mark a pane waiting on the user.
+        client
+            .0
+            .send(&format!("set-option -p -t %{c} @quay_state needs-input"));
+        let asks = |asks: bool| {
+            move |_: &[(PaneId, Emulator)], p: &[PaneInfo]| {
+                p.iter().any(|i| i.id == c && i.asks == asks)
+            }
+        };
+        let (_, panes) = run(&client, &mut emulators, asks(true));
+        assert!(asks(true)(&[], &panes), "{panes:?}");
+        client.keys(c)(b"\r");
+        let (_, panes) = run(&client, &mut emulators, asks(false));
+        assert!(asks(false)(&[], &panes), "typing answers it: {panes:?}");
 
         let grid = [(20, vec![34, 34]), (19, vec![69])];
         let wanted = lead_and_grid(&order, 50, 40, &grid).expect("fits");
