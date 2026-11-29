@@ -129,6 +129,9 @@ impl ProjectsSidebar {
     }
 
     fn new_worktree(&mut self, p: usize, l: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating.as_ref().is_some_and(|c| c.2.read(cx).busy) {
+            return;
+        }
         let state = &self.projects[p].locations[l];
         // The first listed worktree is the main checkout; the location itself may be a linked one.
         let repo = match &state.worktrees {
@@ -213,7 +216,7 @@ impl ProjectsSidebar {
         })
         .detach();
         window.open_alert_dialog(cx, move |alert, window, _| {
-            let confirm = dialog.clone();
+            let (confirm, busy) = (dialog.clone(), dialog.clone());
             alert
                 .title(title.clone())
                 .confirm()
@@ -224,6 +227,8 @@ impl ProjectsSidebar {
                     confirm.update(cx, |dialog, cx| dialog.remove(window, cx));
                     false
                 })
+                // Closing mid-removal would drop the dialog before the sidebar learns of the result.
+                .on_cancel(move |_, _, cx| !busy.read(cx).busy)
                 .child(dialog.clone())
         });
     }
@@ -323,10 +328,21 @@ impl Render for RemoveDialog {
         let n = self.changes;
         v_flex()
             .gap_3()
-            .child(div().text_color(cx.theme().muted_foreground).child(format!(
-                "Deletes the checkout at {}. Commits on the branch stay in the repository.",
-                self.path.display()
-            )))
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(match self.location.host {
+                        Host::Local => format!(
+                            "Deletes the checkout at {}. Commits on the branch stay in the repository.",
+                            self.path.display()
+                        ),
+                        Host::Ssh(_) => format!(
+                            "Runs git worktree remove on {} over SSH and deletes {}. Commits on the branch stay in the repository.",
+                            self.host,
+                            self.path.display()
+                        ),
+                    }),
+            )
             .when(n > 0, |this| {
                 this.child(Alert::warning(
                     "uncommitted",
@@ -394,6 +410,13 @@ impl NewWorktreeForm {
         }
     }
 
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        // Closing mid-creation would hide a worktree that is still being added.
+        if !self.busy {
+            cx.emit(FormClosed { created: false });
+        }
+    }
+
     fn branch(&self, cx: &App) -> String {
         self.input.read(cx).value().trim().to_owned()
     }
@@ -455,9 +478,7 @@ impl Render for NewWorktreeForm {
             .border_color(theme.input)
             .bg(theme.popover)
             .text_size(rems(0.8125))
-            .on_action(cx.listener(|_, _: &Escape, _, cx| {
-                cx.emit(FormClosed { created: false });
-            }))
+            .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel(cx)))
             .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(title))
             .child(
                 v_flex()
@@ -492,11 +513,11 @@ impl Render for NewWorktreeForm {
                 h_flex()
                     .justify_end()
                     .gap_1p5()
-                    .child(Button::new("new-worktree-cancel").label("Cancel").on_click(
-                        cx.listener(|_, _, _, cx| {
-                            cx.emit(FormClosed { created: false });
-                        }),
-                    ))
+                    .child(
+                        Button::new("new-worktree-cancel")
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                    )
                     .child(
                         Button::new("new-worktree-create")
                             .primary()
