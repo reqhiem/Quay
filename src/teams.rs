@@ -350,16 +350,19 @@ impl TeamsView {
         self.sent = Some((wanted, tries));
     }
 
-    /// The workspace's pane header: "team-lead" or the teammate's pane title.
-    fn header(&self, pane: &TeamPane, cx: &App) -> Div {
+    /// The workspace's pane header: "team-lead" or the teammate's pane title. Marked focused only
+    /// while the team holds focus, as the workspace marks only one pane.
+    fn header(&self, pane: &TeamPane, team_focused: bool, cx: &App) -> Div {
         let lead = self.titles.first().is_none_or(|(id, _)| *id == pane.id);
         let name = match self.titles.iter().find(|(id, _)| *id == pane.id) {
             // Claude's own name for the lead.
-            _ if lead => "team-lead".into(),
-            Some((_, title)) => title.clone().into(),
-            None => SharedString::default(),
+            _ if lead => "team-lead".to_owned(),
+            Some((_, title)) => title.clone(),
+            None => String::new(),
         };
-        let focused = self.focused == Some(pane.id);
+        let focused = team_focused && self.focused == Some(pane.id);
+        // Teammates name themselves: a long title truncates in a narrow pane.
+        let name = div().min_w_0().truncate().child(name);
         header_bar(Agent::ClaudeCode, name, cx.theme().success, focused, cx)
     }
 }
@@ -380,6 +383,7 @@ impl Render for TeamsView {
             PADDING.width.to_pixels(rem),
             HEADER_HEIGHT.to_pixels(rem) + PADDING.height.to_pixels(rem),
         );
+        let team_focused = self.focus.contains_focused(window, cx);
         let theme = cx.theme();
         let view = cx.entity();
         // A stale pane list still shows every pane, in layout order.
@@ -403,7 +407,7 @@ impl Render for TeamsView {
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         window.focus(&handle, cx)
                     })
-                    .child(self.header(pane, cx))
+                    .child(self.header(pane, team_focused, cx))
                     .child(div().flex_1().min_h_0().child(pane.view.clone())),
             )
         });

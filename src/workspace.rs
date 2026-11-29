@@ -600,7 +600,7 @@ impl Workspace {
             Some(Some(0)) => theme.muted_foreground,
             Some(_) => theme.danger,
         };
-        header_bar(agent, agent.label().into(), status, focused, cx)
+        header_bar(agent, agent.label(), status, focused, cx)
             .when(pane.exited.is_some(), |row| {
                 row.child(div().text_color(status).child("· exited"))
             })
@@ -889,7 +889,7 @@ pub(crate) const HEADER_HEIGHT: Rems = rems(1.875);
 /// The start of every pane header, a team's panes included: agent, status dot and name.
 pub(crate) fn header_bar(
     agent: Agent,
-    name: SharedString,
+    name: impl IntoElement,
     status: Hsla,
     focused: bool,
     cx: &App,
