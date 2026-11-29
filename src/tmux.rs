@@ -1060,6 +1060,11 @@ mod live {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!alive(), "session outlived its client");
+        let keep = server.tmux().args(["has-session", "-t", "keep"]).output();
+        assert!(
+            keep.is_ok_and(|o| o.status.success()),
+            "killed another session"
+        );
     }
 
     #[test]

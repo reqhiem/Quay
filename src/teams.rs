@@ -365,9 +365,10 @@ mod tests {
     use super::TeamsView;
     use crate::tmux::{self, PaneId, Rect};
 
-    /// The panes' window-order ids and rects, once the team shows `want` panes in our layout.
+    /// A program that splits itself, as Claude does, ends up in our layout.
     #[test]
     fn team_panes_take_our_layout_after_the_program_splits() {
+        let _app = crate::terminal::tests::one_app_at_a_time();
         let socket = format!("quay-test-{}-teams", std::process::id());
         let tmux = |args: &[&str]| {
             Command::new("tmux")

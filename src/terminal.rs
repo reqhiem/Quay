@@ -1131,7 +1131,7 @@ fn control(key: &str) -> Option<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         cell::RefCell,
         io::Read,
@@ -1294,7 +1294,8 @@ mod tests {
         assert!(screen_text(&emulator).starts_with("hidden"));
     }
 
-    fn one_app_at_a_time() -> MutexGuard<'static, ()> {
+    /// Held by every test that runs a GPUI app: only one may run at a time.
+    pub(crate) fn one_app_at_a_time() -> MutexGuard<'static, ()> {
         static APP: Mutex<()> = Mutex::new(());
         APP.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
