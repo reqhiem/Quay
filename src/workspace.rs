@@ -233,14 +233,41 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Panes whose program is still running, in every tab.
+    fn live_panes(&self) -> impl Iterator<Item = &Pane> {
+        self.tabs
+            .iter()
+            .flat_map(|tab| tab.panes.values())
+            .filter(|pane| pane.exited.is_none())
+    }
+
+    /// Each running agent with how many panes run it, then a token placeholder.
+    // ponytail: "—" until token usage is read from the agents' logs.
+    fn status_usage(&self, cx: &Context<Self>) -> Div {
+        let counts = Agent::ALL.into_iter().filter_map(|agent| {
+            let n = self
+                .live_panes()
+                .filter(|p| p.launch.agent == agent)
+                .count();
+            (n > 0).then_some((agent, n))
+        });
+        h_flex()
+            .gap_3()
+            .text_xs()
+            .children(counts.map(|(agent, n)| {
+                h_flex()
+                    .gap_1p5()
+                    .child(agent_tile(agent, cx))
+                    .child(n.to_string())
+            }))
+            .child(div().text_color(cx.theme().muted_foreground).child("— tok"))
+    }
+
     /// Tells the sidebar which agents run in which worktree.
     // ponytail: paths only, so a remote worktree at the same path as a local one shares its agents.
     fn sync_agents(&self, cx: &mut Context<Self>) {
         let agents = self
-            .tabs
-            .iter()
-            .flat_map(|tab| tab.panes.values())
-            .filter(|pane| pane.exited.is_none())
+            .live_panes()
             .map(|pane| (pane.launch.path.clone(), pane.launch.agent))
             .collect();
         self.sidebar
@@ -712,7 +739,7 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(panes))
                     .when(self.files_open, |row| row.child(self.files.clone())),
             )
-            .child(StatusBar::new().left("No agents").right("0 tokens"))
+            .child(StatusBar::new().right(self.status_usage(cx)))
     }
 }
 
