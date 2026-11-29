@@ -950,7 +950,8 @@ impl Render for AddSshForm {
                     .when(!hint.is_empty(), |this| {
                         this.child(
                             div()
-                                .truncate()
+                                // The ~ note is a sentence: let it wrap.
+                                .when(!path.starts_with('~'), |this| this.truncate())
                                 .font_family(theme.mono_font_family.clone())
                                 .text_size(rems(0.6875))
                                 .text_color(theme.muted_foreground)
