@@ -2,14 +2,15 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fs::File,
-    future::poll_fn,
+    future::{Future, poll_fn},
     io::{self, Read, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
+    pin::Pin,
     rc::Rc,
     sync::Arc,
     task::{Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alacritty_terminal::{
@@ -218,7 +219,19 @@ impl Emulator {
 
     fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.parser.advance(&mut self.term, bytes);
+        // vte holds output back during a synchronized update (ESC[?2026h) until the program
+        // ends it. Ending one the program left open is the caller's job, or the screen freezes.
+        if self
+            .sync_deadline()
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            self.parser.stop_sync(&mut self.term);
+        }
         self.replies.take()
+    }
+
+    fn sync_deadline(&self) -> Option<Instant> {
+        self.parser.sync_timeout().sync_timeout()
     }
 
     fn frame(&self, fg: Hsla, bg: Hsla) -> Vec<Vec<Run>> {
@@ -449,9 +462,20 @@ fn pump(mut reader: File, cx: &mut Context<TerminalView>) -> Task<()> {
     });
     cx.spawn(async move |view, cx| {
         loop {
+            let Ok(deadline) = view.read_with(cx, |view, _| view.emulator.sync_deadline()) else {
+                break;
+            };
+            // Wake at an open synchronized update's deadline even if no more output comes.
+            let mut expiry = deadline.map(|deadline| {
+                cx.background_executor()
+                    .timer(deadline.saturating_duration_since(Instant::now()))
+            });
             let (bytes, closed) = poll_fn(|task| {
+                let expired = expiry
+                    .as_mut()
+                    .is_some_and(|timer| Pin::new(timer).poll(task).is_ready());
                 let mut inbox = inbox.lock();
-                if inbox.bytes.is_empty() && !inbox.closed {
+                if inbox.bytes.is_empty() && !inbox.closed && !expired {
                     inbox.waker = Some(task.waker().clone());
                     Poll::Pending
                 } else {
@@ -539,16 +563,16 @@ fn control(key: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Read, path::Path};
+    use std::{cell::RefCell, io::Read, path::Path, rc::Rc, thread, time::Duration};
 
     use alacritty_terminal::{
         grid::Dimensions,
         index::{Column, Line},
     };
-    use gpui_kit::{Keystroke, px, size};
+    use gpui_kit::{AppContext as _, Keystroke, WindowOptions, WindowingRequest, px, size};
 
     // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
-    use super::{Emulator, key_bytes, spawn, window_size};
+    use super::{Emulator, TerminalView, key_bytes, spawn, window_size};
 
     fn screen_text(emulator: &Emulator) -> String {
         let term = &emulator.term;
@@ -598,5 +622,56 @@ mod tests {
         assert_eq!(sent("ctrl-shift-c", false), None);
         assert_eq!(sent("up", false), Some(b"\x1b[A".to_vec()));
         assert_eq!(sent("up", true), Some(b"\x1bOA".to_vec()));
+    }
+
+    #[test]
+    fn open_synchronized_update_flushes_after_its_timeout() {
+        let mut emulator = Emulator::new(20, 3);
+        emulator.feed(b"\x1b[?2026hhidden");
+        assert!(!screen_text(&emulator).contains("hidden"));
+        thread::sleep(Duration::from_millis(200));
+        emulator.feed(b"");
+        assert!(screen_text(&emulator).starts_with("hidden"));
+    }
+
+    /// The whole view on a headless GPUI app: real PTY, reader thread and pump.
+    #[test]
+    fn pump_keeps_feeding_after_alt_screen_and_open_sync() {
+        let script = "printf '\\033[?1049h\\033[?1hALT'; sleep 0.2; printf '\\033[?1l\\033[?1049l'; \
+                      echo after; printf '\\033[?2026hsynced'; sleep 5";
+        let argv = ["/bin/sh", "-c", script].map(String::from).to_vec();
+        let shown = Rc::new(RefCell::new(String::new()));
+        let seen = Rc::clone(&shown);
+        gpui_kit::application()
+            .with_windowing(WindowingRequest::Headless)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let (_, view) =
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        cx.new(|cx| TerminalView::new("/".into(), Some(argv), window, cx))
+                    })
+                    .expect("headless window");
+                cx.spawn(async move |cx| {
+                    for _ in 0..60 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        let text = cx.update(|cx| screen_text(&view.read(cx).emulator));
+                        let done = text.contains("after") && text.contains("synced");
+                        *seen.borrow_mut() = text;
+                        if done {
+                            break;
+                        }
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        let text = shown.borrow();
+        assert!(
+            text.contains("after") && text.contains("synced"),
+            "grid: {text:?}"
+        );
+        assert!(!text.contains("ALT"), "alt screen not restored: {text:?}");
     }
 }
