@@ -24,8 +24,8 @@ use crate::worktree;
 actions!(editor, [Save]);
 
 const CONTEXT: &str = "FileView";
-/// Larger files show a notice instead of stalling the editor.
-const MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Larger files show a notice: a 2 MB file stalls the UI for about 2 s while the editor lays it out.
+const MAX_BYTES: u64 = 1024 * 1024;
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-s", Save, Some(CONTEXT))]);
@@ -98,7 +98,7 @@ fn remote_read(path: &Path) -> String {
     )
 }
 
-const TOO_LARGE: &str = "Can't preview this file: it's larger than 2 MB.";
+const TOO_LARGE: &str = "Can't preview this file: it's larger than 1 MB.";
 
 fn read_local(path: &Path) -> Result<String, String> {
     let len = fs::metadata(path)
