@@ -221,6 +221,7 @@ impl Render for QuotaSummary {
                     .h(px(20.))
                     .px_2()
                     .rounded_sm()
+                    .accessibility_label("Quota")
                     .child(chip),
             )
             .content(move |_, _, cx| card(&readings, cx))
