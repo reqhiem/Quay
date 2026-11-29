@@ -39,6 +39,8 @@ struct TeamPane {
     id: PaneId,
     view: Entity<TerminalView>,
     _focus: Subscription,
+    /// Tells the workspace, which sees only the team, when a bell flips [`TeamsView::needs_input`].
+    _bell: Subscription,
 }
 
 /// The room the view has, as last painted.
@@ -161,6 +163,8 @@ pub struct TeamsView {
     declared: Option<(u16, u16)>,
     /// The layout last sent and how many times in a row, so one tmux won't take can't loop.
     sent: Option<(String, u8)>,
+    /// [`TeamsView::needs_input`] as last notified.
+    waiting: bool,
     ended: bool,
     settle: Option<Task<()>>,
     _changes: Task<()>,
@@ -206,6 +210,7 @@ impl TeamsView {
             metrics: None,
             declared: None,
             sent: None,
+            waiting: false,
             ended: false,
             settle: None,
             _changes: changes,
@@ -221,6 +226,17 @@ impl TeamsView {
         } else {
             self.panes.len().saturating_sub(dead).max(1)
         }
+    }
+
+    /// Whether a running pane rang the bell and the user hasn't answered since.
+    pub fn needs_input(&self, cx: &App) -> bool {
+        self.panes.iter().any(|pane| {
+            let dead = self
+                .info
+                .iter()
+                .any(|i| i.id == pane.id && i.exit.is_some());
+            !dead && pane.view.read(cx).needs_input()
+        })
     }
 
     /// Applies what the client reported; `true` once the session is gone.
@@ -250,6 +266,7 @@ impl TeamsView {
                 }
             }
         }
+        self.waiting = self.needs_input(cx);
         cx.notify();
         false
     }
@@ -280,10 +297,17 @@ impl TeamsView {
                             this.focused = Some(id);
                             cx.notify();
                         });
+                    let bell = cx.observe(&view, |this, _, cx| {
+                        let waiting = this.needs_input(cx);
+                        if std::mem::replace(&mut this.waiting, waiting) != waiting {
+                            cx.notify();
+                        }
+                    });
                     TeamPane {
                         id,
                         view,
                         _focus: focus,
+                        _bell: bell,
                     }
                 }
             };
@@ -769,6 +793,9 @@ mod tests {
         type Seen = Vec<(Option<Option<i32>>, bool)>;
         let seen: Rc<RefCell<Seen>> = Rc::default();
         let shown = Rc::clone(&seen);
+        // What the workspace, which only observes the team, is told.
+        let told: Rc<Cell<bool>> = Rc::default();
+        let told_in = Rc::clone(&told);
         gpui_kit::application()
             .with_windowing(WindowingRequest::Headless)
             .run(move |cx| {
@@ -778,6 +805,10 @@ mod tests {
                         cx.new(|cx| TeamsView::new(command, window, cx))
                     })
                     .expect("headless window");
+                cx.observe(&team, move |team, cx| {
+                    told_in.set(told_in.get() || team.read(cx).needs_input(cx));
+                })
+                .detach();
                 cx.spawn(async move |cx| {
                     for _ in 0..100 {
                         cx.background_executor()
@@ -811,6 +842,7 @@ mod tests {
             *seen.borrow(),
             [(None, false), (None, true), (Some(Some(3)), false)]
         );
+        assert!(told.get(), "the team notified once a teammate needed input");
     }
 
     /// A teammate running `script` dies in a team; asserts its screen shows `boom` once.
@@ -871,6 +903,50 @@ mod tests {
     #[test]
     fn dead_teammate_keeps_what_it_printed_when_it_exits_at_once() {
         assert_dead_teammate_keeps_its_output("echo boom; exit 3");
+    }
+
+    /// A bell rung long after everything settled still reaches the team's observers, as the
+    /// workspace is one: nothing else notifies then.
+    #[test]
+    fn team_notifies_its_observers_when_a_late_bell_rings() {
+        let _app = crate::terminal::tests::one_app_at_a_time();
+        let Some(server) = Server::new("late") else {
+            eprintln!("tmux not installed; skipping");
+            return;
+        };
+        let command = server.client(
+            "sleep 1; tmux split-window 'sleep 2; printf \"\\a\"; exec sleep 30'; exec sleep 30",
+        );
+        let told: Rc<Cell<bool>> = Rc::default();
+        let told_in = Rc::clone(&told);
+        gpui_kit::application()
+            .with_windowing(WindowingRequest::Headless)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let (_, team) =
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        cx.new(|cx| TeamsView::new(command, window, cx))
+                    })
+                    .expect("headless window");
+                let seen = Rc::clone(&told_in);
+                cx.observe(&team, move |team, cx| {
+                    seen.set(seen.get() || team.read(cx).needs_input(cx));
+                })
+                .detach();
+                cx.spawn(async move |cx| {
+                    for _ in 0..160 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        if told_in.get() {
+                            break;
+                        }
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        assert!(told.get());
     }
 
     /// The dead lead stays in its pane, and the team reports the exit as a normal pane does.

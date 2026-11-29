@@ -161,6 +161,14 @@ impl Pane {
         }
     }
 
+    /// Whether a teammate waits for the user.
+    fn waiting(&self, cx: &App) -> bool {
+        match (&self.view, self.exited) {
+            (PaneView::Team(team), None) => team.read(cx).needs_input(cx),
+            _ => false,
+        }
+    }
+
     /// How many programs the pane runs: a team counts each of its panes.
     fn running(&self, cx: &App) -> usize {
         match (&self.view, self.exited) {
@@ -826,12 +834,17 @@ impl Workspace {
         let action = |id: (&'static str, PaneId), icon: IconName| {
             Button::new(id).icon(icon).ghost().xsmall()
         };
+        let waiting = pane.waiting(cx);
         let status = match pane.exited {
+            None if waiting => theme.warning,
             None => theme.success,
             Some(Some(0)) => theme.muted_foreground,
             Some(_) => theme.danger,
         };
         header_bar(agent, agent.label(), status, focused, cx)
+            .when(waiting, |row| {
+                row.child(div().text_color(status).child("· needs input"))
+            })
             .when(pane.exited.is_some(), |row| {
                 row.child(div().text_color(status).child("· exited"))
             })
@@ -956,6 +969,11 @@ impl Workspace {
     fn tab(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let active = ix == self.active;
+        // The tab in front shows its own panes' headers.
+        let waiting = !active
+            && self.tabs[ix]
+                .panes()
+                .is_some_and(|tab| tab.panes.values().any(|p| p.waiting(cx)));
         h_flex()
             .id(("tab", ix))
             .h_full()
@@ -985,7 +1003,16 @@ impl Workspace {
             .map(|row| match &self.tabs[ix] {
                 Tab::Panes(tab) => row
                     .child(agent_tile(tab.agent, cx))
-                    .child(div().min_w_0().truncate().child(tab.agent.label())),
+                    .child(div().min_w_0().truncate().child(tab.agent.label()))
+                    .when(waiting, |row| {
+                        row.child(
+                            div()
+                                .size(rems(0.4375))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(theme.warning),
+                        )
+                    }),
                 Tab::File(tab) => {
                     let view = tab.view.read(cx);
                     let file = view.file();
