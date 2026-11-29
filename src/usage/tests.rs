@@ -1,3 +1,4 @@
+use super::log::claude_window;
 use super::*;
 
 fn claude_row(request: &str, input: u64, output: u64) -> String {
