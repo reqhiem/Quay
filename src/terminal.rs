@@ -16,7 +16,7 @@ use std::{
 use alacritty_terminal::{
     Term,
     event::{Event as TermEvent, EventListener, OnResize, WindowSize},
-    grid::Dimensions,
+    grid::{Dimensions, Scroll},
     sync::FairMutex,
     term::{Config, TermMode, cell::Flags, test::TermSize},
     tty::{self, Options, Pty, Shell},
@@ -32,6 +32,9 @@ pub struct TerminalView {
     pty: Option<Pty>,
     writer: Option<mpsc::Sender<Vec<u8>>>,
     focus: FocusHandle,
+    cell: Size<Pixels>,
+    /// Wheel travel not yet worth a whole line.
+    scroll_rest: Pixels,
     _reader: Option<Task<()>>,
     _keys: Subscription,
 }
@@ -87,6 +90,8 @@ impl TerminalView {
             pty,
             writer,
             focus,
+            cell: size(px(8.), px(16.)),
+            scroll_rest: px(0.),
             _reader: reader,
             _keys: keys,
         }
@@ -103,7 +108,7 @@ impl TerminalView {
         let Some(bytes) = key_bytes(keystroke, app_cursor) else {
             return false;
         };
-        self.write(&bytes);
+        self.input(&bytes, cx);
         true
     }
 
@@ -114,7 +119,45 @@ impl TerminalView {
                 .term
                 .mode()
                 .contains(TermMode::BRACKETED_PASTE);
-            self.write(&paste_bytes(&text, bracketed));
+            self.input(&paste_bytes(&text, bracketed), cx);
+        }
+    }
+
+    /// What the user types or pastes: it brings the view back to the newest output.
+    fn input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let term = &mut self.emulator.term;
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+            cx.notify();
+        }
+        self.write(bytes);
+    }
+
+    fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let mode = *self.emulator.term.mode();
+        // ponytail: no mouse reporting, so the wheel does nothing in programs that asked for it.
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            return;
+        }
+        let line = self.cell.height;
+        self.scroll_rest += event.delta.pixel_delta(line).y;
+        let lines = (self.scroll_rest / line) as i32;
+        if lines == 0 {
+            return;
+        }
+        self.scroll_rest -= line * lines as f32;
+        // Full-screen programs have no scrollback: like xterm, scroll them with arrow keys.
+        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            let arrow: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            self.write(&arrow.repeat(lines.unsigned_abs() as usize));
+        } else {
+            self.emulator.term.scroll_display(Scroll::Delta(lines));
+            cx.notify();
         }
     }
 
@@ -164,6 +207,7 @@ impl Render for TerminalView {
             .map_or(font_size * 0.6, |advance| advance.width);
         // ponytail: fixed 1.3 leading; derive from font ascent/descent if box-drawing shows gaps.
         let cell = size(cell_width, (font_size * 1.3).round());
+        self.cell = cell;
         let view = cx.entity();
 
         div()
@@ -172,6 +216,7 @@ impl Render for TerminalView {
             .pt_3()
             .bg(bg)
             .track_focus(&self.focus)
+            .on_scroll(cx.listener(Self::wheel))
             .child(
                 canvas(
                     |_, _, _| {},
