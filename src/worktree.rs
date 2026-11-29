@@ -56,7 +56,7 @@ pub fn delete_branch(location: &Location, branch: &str) -> io::Result<()> {
 
 /// Runs `git -C <location.path> <args>` locally or over ssh; stdout on success, stderr as the error.
 /// ponytail: paths go through `to_string_lossy`, so non-UTF-8 paths are mangled; `~` is not expanded remotely.
-fn run(location: &Location, args: &[&str]) -> io::Result<String> {
+pub(crate) fn run(location: &Location, args: &[&str]) -> io::Result<String> {
     let mut cmd;
     match &location.host {
         Host::Local => {
@@ -105,7 +105,7 @@ pub fn remote_path(path: &str) -> String {
 }
 
 /// Single-quotes `s` for a POSIX shell.
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 

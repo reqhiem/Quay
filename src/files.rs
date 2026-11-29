@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -11,6 +9,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::project::{Host, Location};
+use crate::worktree;
+
 actions!(files, [OpenSelected]);
 
 pub fn init(cx: &mut App) {
@@ -19,7 +20,7 @@ pub fn init(cx: &mut App) {
 }
 
 /// Asks the workspace to open a file of the current worktree, by absolute path.
-pub struct OpenFile(pub PathBuf);
+pub struct OpenFile(pub Location);
 
 #[derive(Debug, PartialEq)]
 struct Change {
@@ -44,7 +45,7 @@ enum Load {
 const POLL: Duration = Duration::from_secs(2);
 
 pub struct FilesPanel {
-    worktree: PathBuf,
+    worktree: Location,
     tree: Entity<TreeState>,
     state: Load,
     branch: Option<String>,
@@ -63,7 +64,7 @@ pub struct FilesPanel {
 impl EventEmitter<OpenFile> for FilesPanel {}
 
 impl FilesPanel {
-    pub fn new(worktree: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(worktree: Location, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
         let expanded = cx.subscribe(&tree, |this, _, event: &TreeEvent, _| match event {
             TreeEvent::Expanded(id) => {
@@ -77,8 +78,10 @@ impl FilesPanel {
         let poll = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
+                // ponytail: remote worktrees load once per selection; ssh every 2 s is too costly.
                 let Ok(path) = this.update_in(cx, |this, window, _| {
-                    window.is_window_active().then(|| this.worktree.clone())
+                    let local = this.worktree.host == Host::Local;
+                    (local && window.is_window_active()).then(|| this.worktree.clone())
                 }) else {
                     break;
                 };
@@ -116,7 +119,7 @@ impl FilesPanel {
         this
     }
 
-    pub fn set_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub fn set_worktree(&mut self, path: Location, cx: &mut Context<Self>) {
         if path == self.worktree {
             return;
         }
@@ -134,14 +137,24 @@ impl FilesPanel {
         self.load(cx);
     }
 
-    /// The git status letter of `path`, an absolute path in this worktree.
-    pub fn status(&self, path: &Path) -> Option<char> {
-        let relative = path.strip_prefix(&self.worktree).ok()?;
+    pub fn worktree(&self) -> &Location {
+        &self.worktree
+    }
+
+    /// The git status letter of `file`, an absolute path in this worktree.
+    pub fn status(&self, file: &Location) -> Option<char> {
+        if file.host != self.worktree.host {
+            return None;
+        }
+        let relative = file.path.strip_prefix(&self.worktree.path).ok()?;
         self.letters.get(relative.to_str()?).copied()
     }
 
     fn open(&self, relative: &str, cx: &mut Context<Self>) {
-        cx.emit(OpenFile(self.worktree.join(relative)));
+        cx.emit(OpenFile(Location {
+            host: self.worktree.host.clone(),
+            path: self.worktree.path.join(relative),
+        }));
     }
 
     /// Rereads the tree and git changes now, e.g. after a save.
@@ -207,48 +220,30 @@ fn status_color(status: char, cx: &App) -> Hsla {
     }
 }
 
-fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    if out.status.success() {
-        Ok(out.stdout)
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
-    }
-}
-
-fn snapshot(path: &Path) -> Result<Snapshot, String> {
-    let status = git(
-        path,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "-b",
-            "--untracked-files=all",
-        ],
-    )?;
-    let (branch, changes) = parse_status(&String::from_utf8_lossy(&status));
-    let listed = git(
-        path,
-        &[
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-    )?;
+fn snapshot(location: &Location) -> Result<Snapshot, String> {
+    let git = |args: &[&str]| worktree::run(location, args).map_err(|e| e.to_string());
+    let status = git(&[
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-b",
+        "--untracked-files=all",
+    ])?;
+    let (branch, changes) = parse_status(&status);
+    let listed = git(&[
+        "--no-optional-locks",
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ])?;
     // Nested repos are listed as `dir/`; skip them.
     let mut files: Vec<String> = listed
-        .split(|b| *b == 0)
-        .filter(|p| !p.is_empty() && !p.ends_with(b"/"))
-        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .split('\0')
+        .filter(|p| !p.is_empty() && !p.ends_with('/'))
+        .map(str::to_owned)
         .collect();
     files.sort();
     files.dedup();
@@ -352,6 +347,7 @@ impl Render for FilesPanel {
 
         let name = self.branch.clone().unwrap_or_else(|| {
             self.worktree
+                .path
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
         });

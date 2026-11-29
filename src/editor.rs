@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
@@ -16,7 +17,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::files::FilesPanel;
+use crate::project::{Host, Location};
 use crate::workspace::HEADER_HEIGHT;
+use crate::worktree;
 
 actions!(editor, [Save]);
 
@@ -67,12 +70,42 @@ fn language_label(path: &Path) -> String {
 }
 
 /// The file's text, or why it can't be shown. Never lossy: a decoded file may be saved back.
-fn read(path: &Path) -> Result<String, String> {
+fn read(file: &Location) -> Result<String, String> {
+    let path = &file.path;
+    let Host::Ssh(dest) = &file.host else {
+        return read_local(path);
+    };
+    let out = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "--", dest, &remote_read(path)])
+        .output()
+        .map_err(|e| format!("Can't open this file: {e}."))?;
+    if !out.status.success() {
+        let error = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Can't open this file: {}", error.trim()));
+    }
+    if out.stdout.len() as u64 > MAX_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    decode(out.stdout)
+}
+
+/// The shell command that prints a remote file, cut one byte past the size limit.
+fn remote_read(path: &Path) -> String {
+    format!(
+        "head -c {} -- {}",
+        MAX_BYTES + 1,
+        worktree::quote(&path.to_string_lossy())
+    )
+}
+
+const TOO_LARGE: &str = "Can't preview this file: it's larger than 2 MB.";
+
+fn read_local(path: &Path) -> Result<String, String> {
     let len = fs::metadata(path)
         .map_err(|e| format!("Can't open this file: {e}."))?
         .len();
     if len > MAX_BYTES {
-        return Err("Can't preview this file: it's larger than 2 MB.".into());
+        return Err(TOO_LARGE.into());
     }
     decode(fs::read(path).map_err(|e| format!("Can't open this file: {e}."))?)
 }
@@ -214,7 +247,8 @@ pub enum FileEvent {
 
 /// A file tab's content: a code editor, a rendered preview, an image, or why it can't be shown.
 pub struct FileView {
-    path: PathBuf,
+    /// Files on a remote host open read-only.
+    file: Location,
     /// The worktree the file is in; the header shows the path relative to it.
     root: PathBuf,
     kind: Kind,
@@ -230,17 +264,20 @@ impl EventEmitter<FileEvent> for FileView {}
 
 impl FileView {
     pub fn new(
-        path: PathBuf,
+        file: Location,
         root: PathBuf,
         files: Entity<FilesPanel>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let kind = kind(&path);
-        let (body, load) = if kind == Kind::Image {
+        let kind = kind(&file.path);
+        let (body, load) = if kind == Kind::Image && file.host != Host::Local {
+            let notice = "Images on remote hosts can't be previewed yet.";
+            (Body::Notice(notice.into()), Task::ready(()))
+        } else if kind == Kind::Image {
             (Body::Image, Task::ready(()))
         } else {
-            let source = path.clone();
+            let source = file.clone();
             let read = cx.background_spawn(async move { read(&source) });
             let load = cx.spawn_in(window, async move |this, cx| {
                 let result = read.await;
@@ -252,7 +289,7 @@ impl FileView {
         // The header shows the file's git status.
         let status = cx.observe(&files, |_, _, cx| cx.notify());
         Self {
-            path,
+            file,
             root,
             kind,
             body,
@@ -264,8 +301,12 @@ impl FileView {
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn file(&self) -> &Location {
+        &self.file
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        self.file.host != Host::Local
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -288,8 +329,9 @@ impl FileView {
         let crlf = text.contains("\r\n");
         let preview = self.preview(&text, window, cx);
         // An extensionless file (Makefile, Dockerfile) is matched by its name.
-        let language = match extension(&self.path) {
+        let language = match extension(&self.file.path) {
             ext if ext.is_empty() => self
+                .file
                 .path
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
@@ -362,7 +404,7 @@ impl FileView {
         if !self.dirty {
             return Ok(());
         }
-        write_atomic(&self.path, editor.read(cx).value().as_bytes())?;
+        write_atomic(&self.file.path, editor.read(cx).value().as_bytes())?;
         self.dirty = false;
         cx.emit(FileEvent::Saved);
         cx.notify();
@@ -371,7 +413,7 @@ impl FileView {
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(e) = self.write(cx) {
-            let message = format!("Couldn't save {}: {e}", self.path.display());
+            let message = format!("Couldn't save {}: {e}", self.file.path.display());
             window.push_notification(Notification::error(message), cx);
         }
     }
@@ -380,7 +422,11 @@ impl FileView {
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let relative = self.path.strip_prefix(&self.root).unwrap_or(&self.path);
+        let relative = self
+            .file
+            .path
+            .strip_prefix(&self.root)
+            .unwrap_or(&self.file.path);
         let mut parts: Vec<String> = relative
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -389,7 +435,7 @@ impl FileView {
         let status = self
             .files
             .read(cx)
-            .status(&self.path)
+            .status(&self.file)
             .map(|status| match status {
                 'A' => ("Added", theme.success),
                 '?' => ("Untracked", theme.success),
@@ -401,7 +447,7 @@ impl FileView {
         let format = match &self.body {
             Body::Text { crlf, .. } => Some(format!(
                 "{} · UTF-8 · {}",
-                language_label(&self.path),
+                language_label(&self.file.path),
                 if *crlf { "CRLF" } else { "LF" }
             )),
             _ => None,
@@ -447,6 +493,10 @@ impl FileView {
             .when_some(format, |row, format| {
                 row.child(div().text_color(muted).child(format))
             })
+            .when(self.is_readonly(), |row| {
+                row.child(Icon::new(IconName::Lock).size_3p5().text_color(muted))
+                    .child(div().text_color(muted).child("Read-only"))
+            })
     }
 }
 
@@ -481,7 +531,7 @@ impl Render for FileView {
                 .size_full()
                 .p_4()
                 .child(
-                    img(self.path.clone())
+                    img(self.file.path.clone())
                         .size_full()
                         .object_fit(ObjectFit::Contain)
                         .with_fallback(move || {
@@ -497,6 +547,7 @@ impl Render for FileView {
                 preview: None,
                 ..
             } => Editor::new(editor)
+                .readonly(self.is_readonly())
                 .appearance(false)
                 .size_full()
                 .into_any_element(),
@@ -525,7 +576,7 @@ impl Render for FileView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, decode, kind, parse_csv, write_atomic};
+    use super::{Kind, decode, kind, parse_csv, remote_read, write_atomic};
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
@@ -556,6 +607,20 @@ mod tests {
                 vec!["", "last"]
             ]
         );
+    }
+
+    #[test]
+    fn remote_read_should_print_a_quoted_path_through_a_shell() {
+        let dir = std::env::temp_dir().join(format!("quay-read-{}'s", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a b.txt");
+        std::fs::write(&file, "hi").unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &remote_read(&file)])
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout, b"hi");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

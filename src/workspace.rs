@@ -251,16 +251,23 @@ impl Workspace {
             .find(|l| l.host == Host::Local)
             .map_or(launch_dir, |l| l.path.clone());
         let sidebar = cx.new(|cx| ProjectsSidebar::new(projects, window, cx));
-        let files = cx.new(|cx| FilesPanel::new(cwd.clone(), window, cx));
+        let local = Location {
+            host: Host::Local,
+            path: cwd.clone(),
+        };
+        let files = cx.new(|cx| FilesPanel::new(local, window, cx));
         // Pane headers show the sidebar's branch names.
         let refresh = cx.observe(&sidebar, |_, _, cx| cx.notify());
         let retarget = cx.subscribe(&sidebar, |this, _, event: &WorktreeSelected, cx| {
             if event.host() == &Host::Local {
                 this.cwd = event.path().to_path_buf();
-                let path = this.cwd.clone();
-                this.files
-                    .update(cx, |files, cx| files.set_worktree(path, cx));
             }
+            let worktree = Location {
+                host: event.host().clone(),
+                path: event.path().to_path_buf(),
+            };
+            this.files
+                .update(cx, |files, cx| files.set_worktree(worktree, cx));
         });
         let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.0.clone(), window, cx)
@@ -464,16 +471,17 @@ impl Workspace {
     }
 
     /// Opens `path` in a file tab, or focuses the tab that already shows it.
-    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_file(&mut self, file: Location, window: &mut Window, cx: &mut Context<Self>) {
         let open = self
             .tabs
             .iter()
-            .position(|tab| matches!(tab, Tab::File(file) if file.view.read(cx).path() == path));
+            .position(|tab| matches!(tab, Tab::File(tab) if *tab.view.read(cx).file() == file));
         if let Some(ix) = open {
             return self.select_tab(ix, window, cx);
         }
-        let (root, files) = (self.cwd.clone(), self.files.clone());
-        let view = cx.new(|cx| FileView::new(path, root, files, window, cx));
+        let files = self.files.clone();
+        let root = files.read(cx).worktree().path.clone();
+        let view = cx.new(|cx| FileView::new(file, root, files, window, cx));
         // The tab shows the file's unsaved state.
         let dirty = cx.observe(&view, |_, _, cx| cx.notify());
         let saved = cx.subscribe(&view, |this, _, FileEvent::Saved, cx| {
@@ -572,7 +580,8 @@ impl Workspace {
     ) {
         let name = view
             .read(cx)
-            .path()
+            .file()
+            .path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let title: SharedString = format!("Save changes to \"{name}\"?").into();
@@ -928,21 +937,24 @@ impl Workspace {
                     .child(div().min_w_0().truncate().child(tab.agent.label())),
                 Tab::File(tab) => {
                     let view = tab.view.read(cx);
-                    let name = view
-                        .path()
+                    let file = view.file();
+                    let name = file
+                        .path
                         .file_name()
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    // Figma: a remote file is read-only and says where it lives.
+                    let (icon, label) = match &file.host {
+                        Host::Ssh(dest) => (IconName::Lock, format!("{name} · {dest}")),
+                        Host::Local if view.is_dirty() => (IconName::File, format!("{name} ●")),
+                        Host::Local => (IconName::File, name),
+                    };
                     row.child(
-                        Icon::new(IconName::File)
+                        Icon::new(icon)
                             .size_4()
                             .flex_shrink_0()
                             .text_color(theme.muted_foreground),
                     )
-                    .child(div().min_w_0().truncate().child(if view.is_dirty() {
-                        format!("{name} ●")
-                    } else {
-                        name
-                    }))
+                    .child(div().min_w_0().truncate().child(label))
                 }
             })
             .child(
