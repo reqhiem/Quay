@@ -149,7 +149,8 @@ impl Workspace {
         }));
         set.activate(set.tabs.len() - 1);
         self.sync_sidebar(cx);
-        cx.notify();
+        // The new view takes focus itself; a hidden one would keep eating keystrokes.
+        self.focus_active(window, cx);
     }
 
     /// Splits the focused pane of the active tab; `axis` is the direction the panes line up in.
@@ -241,7 +242,12 @@ impl Workspace {
             |_, _| None,
             move |launch, window, cx| {
                 workspace
-                    .update(cx, |this, cx| this.open_tab(launch, window, cx))
+                    .update(cx, |this, cx| {
+                        // The worktree may have been switched away from, or removed, meanwhile.
+                        if this.current.as_ref() == Some(&launch.location) {
+                            this.open_tab(launch, window, cx)
+                        }
+                    })
                     .ok();
             },
         );
