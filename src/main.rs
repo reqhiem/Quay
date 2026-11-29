@@ -5,6 +5,7 @@ mod files;
 mod history;
 mod new_tab;
 mod project;
+mod quota;
 mod sidebar;
 mod teams;
 mod terminal;
