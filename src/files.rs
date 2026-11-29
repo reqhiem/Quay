@@ -11,6 +11,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::path_drop::{DragLabel, DraggedPath};
 use crate::project::{Host, Location};
 use crate::theme;
 
@@ -428,11 +429,16 @@ impl Render for FilesPanel {
                 let panel = cx.weak_entity();
                 let menu_panel = panel.clone();
                 let worktree = self.worktree.clone();
+                let row_worktree = worktree.clone();
                 tree(&self.tree, move |_, entry, _, _, cx| {
                     let theme = cx.theme();
                     let item = entry.item();
                     let letter = letters.get(&*item.id).copied();
                     let (panel, id) = (panel.clone(), item.id.clone());
+                    let dragged = Location {
+                        host: row_worktree.host.clone(),
+                        path: row_worktree.path.join(&*id),
+                    };
                     let chevron = if entry.is_expanded() {
                         IconName::ChevronDown
                     } else {
@@ -447,6 +453,10 @@ impl Render for FilesPanel {
                         .rounded_sm()
                         .text_size(rems(0.8125))
                         .text_color(theme.sidebar_foreground)
+                        .on_drag(DraggedPath(dragged), {
+                            let (label, folder) = (item.label.clone(), entry.is_folder());
+                            move |_, _, _, cx| cx.new(|_| DragLabel(label.clone(), folder))
+                        })
                         .when(!entry.is_folder(), |row| {
                             row.on_click(move |_, _, cx| {
                                 panel.update(cx, |panel, cx| panel.open(&id, cx)).ok();
