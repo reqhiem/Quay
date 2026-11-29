@@ -767,6 +767,10 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         1 => format!("\x1b[{number}~"),
         _ => format!("\x1b[{number};{code}~"),
     };
+    let function = |end: char| match code {
+        1 => format!("\x1bO{end}"),
+        _ => format!("\x1b[1;{code}{end}"),
+    };
     let key = keystroke.key.as_str();
     let modified = match key {
         "up" => Some(cursor('A')),
@@ -779,6 +783,18 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         "delete" => Some(tilde(3)),
         "pageup" => Some(tilde(5)),
         "pagedown" => Some(tilde(6)),
+        "f1" => Some(function('P')),
+        "f2" => Some(function('Q')),
+        "f3" => Some(function('R')),
+        "f4" => Some(function('S')),
+        "f5" => Some(tilde(15)),
+        "f6" => Some(tilde(17)),
+        "f7" => Some(tilde(18)),
+        "f8" => Some(tilde(19)),
+        "f9" => Some(tilde(20)),
+        "f10" => Some(tilde(21)),
+        "f11" => Some(tilde(23)),
+        "f12" => Some(tilde(24)),
         _ => None,
     };
     if let Some(sequence) = modified {
@@ -918,6 +934,10 @@ mod tests {
         assert_eq!(sent("ctrl-shift-c", false), None);
         assert_eq!(sent("up", false), Some(b"\x1b[A".to_vec()));
         assert_eq!(sent("up", true), Some(b"\x1bOA".to_vec()));
+        assert_eq!(sent("f1", true), Some(b"\x1bOP".to_vec()));
+        assert_eq!(sent("shift-f4", false), Some(b"\x1b[1;2S".to_vec()));
+        assert_eq!(sent("f5", false), Some(b"\x1b[15~".to_vec()));
+        assert_eq!(sent("ctrl-f12", false), Some(b"\x1b[24;5~".to_vec()));
         let with_text = |modifiers, text: &str| Keystroke {
             modifiers,
             key: text.into(),
