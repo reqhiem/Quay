@@ -333,18 +333,29 @@ enum Ask {
     Cursor(PaneId),
 }
 
+/// A pane as `list-panes` shows it.
+#[derive(Debug, PartialEq)]
+pub struct PaneInfo {
+    pub id: PaneId,
+    /// A teammate names itself through its title.
+    pub title: String,
+    /// `Some` once the program exited, with its exit code unless a signal killed it.
+    pub exit: Option<Option<i32>>,
+}
+
 /// What the view learns from the client.
 #[derive(Debug)]
 pub enum Change {
     /// tmux confirmed the window's layout.
     Layout(Layout),
-    /// The panes in window order, the lead first, with their titles.
-    Panes(Vec<(PaneId, String)>),
+    /// The panes in window order, the lead first.
+    Panes(Vec<PaneInfo>),
     /// The client ended: the session is gone or tmux failed.
     Exit,
 }
 
-const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_title}'";
+const LIST_PANES: &str =
+    "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_title}'";
 
 struct Pane {
     inbox: Arc<FairMutex<Inbox>>,
@@ -426,8 +437,10 @@ impl ControlClient {
         shared.send("set-option destroy-unattached on");
         // tmux pauses a pane this far behind instead of buffering its output without bound.
         shared.send("refresh-client -f pause-after=5");
-        // A notification whenever a pane title (a teammate's name) changes.
-        shared.send("refresh-client -B 'titles::#{P:#{pane_title}}'");
+        // A pane that exits stays, dead, so its exit code can show; closing it is up to the user.
+        shared.send("set-option -w remain-on-exit on");
+        // A notification whenever a pane title (a teammate's name) changes or a pane dies.
+        shared.send("refresh-client -B 'panes::#{P:#{pane_title}#{pane_dead},}'");
         // The first pane may never see a %layout-change, and pane ids are server-wide.
         shared.ask("display-message -p '#{window_layout}'", Ask::Layout);
         Ok(Self(shared))
@@ -452,6 +465,11 @@ impl ControlClient {
     /// Declares the client's size in cells; tmux fits the window to it.
     pub fn resize(&self, cols: u16, rows: u16) {
         self.0.send(&format!("refresh-client -C {cols}x{rows}"));
+    }
+
+    /// Closes `pane`, dead or alive.
+    pub fn kill_pane(&self, pane: PaneId) {
+        self.0.send(&format!("kill-pane -t %{pane}"));
     }
 
     pub fn select_layout(&self, layout: &Layout) {
@@ -611,8 +629,17 @@ impl Shared {
                     .iter()
                     .filter_map(|line| {
                         let line = text(line);
-                        let (id, title) = line.split_once(' ').unwrap_or((&line, ""));
-                        Some((id.strip_prefix('%')?.parse().ok()?, title.to_owned()))
+                        // The status is empty while the pane lives or after a signal.
+                        let mut fields = line.splitn(4, ' ');
+                        let id = fields.next()?.strip_prefix('%')?.parse().ok()?;
+                        let dead = fields.next()? == "1";
+                        let status = fields.next()?.parse().ok();
+                        let title = fields.next().unwrap_or_default().to_owned();
+                        Some(PaneInfo {
+                            id,
+                            title,
+                            exit: dead.then_some(status),
+                        })
                     })
                     .collect();
                 self.change(&mut self.state.lock(), Change::Panes(panes));
@@ -849,8 +876,8 @@ mod live {
     fn run(
         client: &ControlClient,
         emulators: &mut Vec<(PaneId, Emulator)>,
-        done: impl Fn(&[(PaneId, Emulator)], &[(PaneId, String)]) -> bool,
-    ) -> (Option<Layout>, Vec<(PaneId, String)>) {
+        done: impl Fn(&[(PaneId, Emulator)], &[PaneInfo]) -> bool,
+    ) -> (Option<Layout>, Vec<PaneInfo>) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let (mut last_layout, mut panes) = (None, Vec::new());
         while Instant::now() < deadline && !done(emulators, &panes) {
@@ -915,12 +942,15 @@ mod live {
         client.0.send(&format!("split-window -h -t %{b} sh"));
         client.0.send(&format!("select-pane -t %{c} -T researcher"));
         let (_, panes) = run(&client, &mut emulators, |e, p| {
-            e.len() == 4 && p.iter().any(|(id, t)| *id == c && t == "researcher")
+            e.len() == 4 && p.iter().any(|i| i.id == c && i.title == "researcher")
         });
         assert_eq!(emulators.len(), 4);
-        let order: Vec<PaneId> = panes.iter().map(|(id, _)| *id).collect();
+        let order: Vec<PaneId> = panes.iter().map(|i| i.id).collect();
         assert_eq!(order, [lead, a, b, c], "window order");
-        assert!(panes.contains(&(c, "researcher".into())), "{panes:?}");
+        assert!(
+            panes.iter().any(|i| i.id == c && i.title == "researcher"),
+            "{panes:?}"
+        );
 
         let grid = [(20, vec![34, 34]), (19, vec![69])];
         let wanted = lead_and_grid(&order, 50, 40, &grid).expect("fits");
@@ -1023,7 +1053,7 @@ mod live {
             let (_, panes) = run(&client, &mut emulators, |e, p| {
                 e.len() == n + 1 && p.len() == n + 1
             });
-            let order: Vec<PaneId> = panes.iter().map(|(id, _)| *id).collect();
+            let order: Vec<PaneId> = panes.iter().map(|i| i.id).collect();
             assert_eq!(order.len(), n + 1);
             let ours = lead_and_grid(&order, lead_cols, rows, &grid).expect("layout");
             let window = ours.rect();
@@ -1048,6 +1078,25 @@ mod live {
             let last = *order.last().expect("a pane");
             client.0.send(&format!("split-window -t %{last} sh"));
         }
+    }
+
+    /// A pane whose program exited stays, dead, with the code it exited with.
+    #[test]
+    fn a_pane_that_exits_stays_with_its_exit_status() {
+        let server = Server::new("dead");
+        // Splits itself the way Claude does, after the client has asked for remain-on-exit.
+        let team = "sleep 1; tmux split-window 'exit 3'; tmux split-window 'exit 0'; \
+                    tmux split-window 'kill -9 $$'; exec sleep 30";
+        let Some(client) = server.client(120, 40, &["sh", "-c", team]) else {
+            eprintln!("tmux not installed; skipping");
+            return;
+        };
+        let mut emulators = Vec::new();
+        let (_, panes) = run(&client, &mut emulators, |_, p| {
+            p.len() == 4 && p.iter().filter(|i| i.exit.is_some()).count() == 3
+        });
+        let exits: Vec<_> = panes.iter().map(|i| i.exit).collect();
+        assert_eq!(exits, [None, Some(Some(3)), Some(Some(0)), Some(None)]);
     }
 
     #[test]

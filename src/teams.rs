@@ -7,14 +7,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
 use crate::new_tab::Launch;
 use crate::terminal::{PADDING, TerminalEvent, TerminalView, cell_size};
-use crate::tmux::{self, Change, ControlClient, Layout, PaneId};
+use crate::tmux::{self, Change, ControlClient, Layout, PaneId, PaneInfo};
 use crate::workspace::{HEADER_HEIGHT, header_bar};
 
 /// Claude rearranges panes as it spawns teammates: wait for it to settle before imposing ours.
@@ -147,8 +149,8 @@ pub struct TeamsView {
     error: Option<String>,
     /// In layout order.
     panes: Vec<TeamPane>,
-    /// Window order, the lead first, with each pane's title.
-    titles: Vec<(PaneId, String)>,
+    /// Window order, the lead first, with each pane's title and exit.
+    info: Vec<PaneInfo>,
     /// The layout tmux last confirmed.
     layout: Option<Layout>,
     /// The pane keys go to.
@@ -197,7 +199,7 @@ impl TeamsView {
             client,
             error,
             panes: Vec::new(),
-            titles: Vec::new(),
+            info: Vec::new(),
             layout: None,
             focused: None,
             focus,
@@ -213,10 +215,11 @@ impl TeamsView {
 
     /// Panes running in the team, the lead included.
     pub fn live_panes(&self) -> usize {
+        let dead = self.info.iter().filter(|i| i.exit.is_some()).count();
         if self.ended {
             0
         } else {
-            self.panes.len().max(1)
+            self.panes.len().saturating_sub(dead).max(1)
         }
     }
 
@@ -225,13 +228,23 @@ impl TeamsView {
         for change in changes {
             match change {
                 Change::Layout(layout) => self.set_layout(layout, window, cx),
-                Change::Panes(titles) => {
-                    self.titles = titles;
+                Change::Panes(info) => {
+                    self.info = info;
+                    // Dead panes stay in the session: with none left running, the team has
+                    // exited as the lead did.
+                    let code = self.info.first().and_then(|lead| lead.exit).flatten();
+                    let all_dead =
+                        !self.info.is_empty() && self.info.iter().all(|i| i.exit.is_some());
+                    if all_dead && !self.ended {
+                        self.ended = true;
+                        cx.emit(TerminalEvent::Exited(code));
+                    }
                     self.settle(cx);
                 }
                 Change::Exit => {
-                    self.ended = true;
-                    cx.emit(TerminalEvent::Exited(None));
+                    if !std::mem::replace(&mut self.ended, true) {
+                        cx.emit(TerminalEvent::Exited(None));
+                    }
                     cx.notify();
                     return true;
                 }
@@ -302,7 +315,7 @@ impl TeamsView {
 
     /// Window order, the lead first, once the pane list covers the panes tmux confirmed.
     fn order(&self) -> Option<Vec<PaneId>> {
-        let order: Vec<PaneId> = self.titles.iter().map(|(id, _)| *id).collect();
+        let order: Vec<PaneId> = self.info.iter().map(|i| i.id).collect();
         let mut listed = order.clone();
         let mut confirmed: Vec<PaneId> = self.panes.iter().map(|p| p.id).collect();
         listed.sort_unstable();
@@ -352,18 +365,83 @@ impl TeamsView {
 
     /// The workspace's pane header: "team-lead" or the teammate's pane title. Marked focused only
     /// while the team holds focus, as the workspace marks only one pane.
-    fn header(&self, pane: &TeamPane, team_focused: bool, cx: &App) -> Div {
-        let lead = self.titles.first().is_none_or(|(id, _)| *id == pane.id);
-        let name = match self.titles.iter().find(|(id, _)| *id == pane.id) {
+    fn header(&self, pane: &TeamPane, team_focused: bool, cx: &Context<Self>) -> Div {
+        let info = self.info.iter().find(|i| i.id == pane.id);
+        let lead = self.info.first().is_none_or(|i| i.id == pane.id);
+        let name = match info {
             // Claude's own name for the lead.
             _ if lead => "team-lead".to_owned(),
-            Some((_, title)) => title.clone(),
+            Some(info) => info.title.clone(),
             None => String::new(),
         };
+        let exit = info.and_then(|i| i.exit);
         let focused = team_focused && self.focused == Some(pane.id);
+        let status = Status::of(exit);
+        let (dot, id) = (status.dot(cx), pane.id);
         // Teammates name themselves: a long title truncates in a narrow pane.
         let name = div().min_w_0().truncate().child(name);
-        header_bar(Agent::ClaudeCode, name, cx.theme().success, focused, cx)
+        header_bar(Agent::ClaudeCode, name, dot, focused, cx)
+            .when_some(status.word(), |row, word| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(dot)
+                        .child(format!("· {word}")),
+                )
+            })
+            // A dead pane stays until closed, as it would in tmux.
+            .when(exit.is_some(), |row| {
+                row.child(
+                    Button::new(("close-pane", id))
+                        .icon(IconName::Close)
+                        .ghost()
+                        .xsmall()
+                        .ml_auto()
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            if let Some(client) = &this.client {
+                                client.kill_pane(id);
+                            }
+                        })),
+                )
+            })
+    }
+}
+
+/// What a pane header says about its program, besides its name.
+#[derive(Debug, PartialEq)]
+enum Status {
+    Running,
+    Exited,
+    /// Exited with a non-zero code, or killed by a signal.
+    Failed,
+}
+
+impl Status {
+    fn of(exit: Option<Option<i32>>) -> Self {
+        match exit {
+            None => Status::Running,
+            Some(Some(0)) => Status::Exited,
+            Some(_) => Status::Failed,
+        }
+    }
+
+    /// The dot's color, as the workspace's pane headers paint it.
+    fn dot(&self, cx: &App) -> Hsla {
+        let theme = cx.theme();
+        match self {
+            Status::Running => theme.success,
+            Status::Exited => theme.muted_foreground,
+            Status::Failed => theme.danger,
+        }
+    }
+
+    fn word(&self) -> Option<&'static str> {
+        match self {
+            Status::Running => None,
+            Status::Exited => Some("exited"),
+            Status::Failed => Some("error"),
+        }
     }
 }
 
@@ -468,7 +546,7 @@ mod tests {
     // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
     use gpui_kit::{px, size};
 
-    use super::{Metrics, TeamsView, plan};
+    use super::{Metrics, Status, TeamsView, plan};
     use crate::tmux::{Layout, PaneId, Rect};
 
     /// Whether every container's children tile it as tmux needs: side by side (or stacked) with
@@ -494,6 +572,14 @@ mod tests {
             ok
         });
         tiled && at == end
+    }
+
+    #[test]
+    fn status_should_say_exited_only_for_a_clean_exit() {
+        assert_eq!(Status::of(None), Status::Running);
+        assert_eq!(Status::of(Some(Some(0))), Status::Exited);
+        assert_eq!(Status::of(Some(Some(3))), Status::Failed);
+        assert_eq!(Status::of(Some(None)), Status::Failed, "killed by a signal");
     }
 
     #[test]
@@ -591,8 +677,7 @@ mod tests {
                             .await;
                         let state = cx.update(|cx| {
                             let team = team.read(cx);
-                            let order: Vec<PaneId> =
-                                team.titles.iter().map(|(id, _)| *id).collect();
+                            let order: Vec<PaneId> = team.info.iter().map(|i| i.id).collect();
                             let layout = team.layout.as_ref()?;
                             let ours = plan(&order, team.metrics?).1?;
                             (order.len() == 3 && layout.panes() == ours.panes())
