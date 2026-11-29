@@ -37,7 +37,12 @@ jobs:
       - name: Package
         id: package
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then version="$GITHUB_REF_NAME"; else version="${GITHUB_SHA::7}"; fi
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version="$GITHUB_REF_NAME"; deb_version="${version#v}"
+          else
+            # A bare SHA could start with a digit and outrank every real release in dpkg.
+            version="${GITHUB_SHA::7}"; deb_version="0.0.0~$version"
+          fi
           name="quay-${version}-x86_64-linux"
           mkdir -p "dist/$name"
           cp target/release/quay assets/icons/app/quay.svg assets/icons/app/quay-512.png "dist/$name/"
@@ -45,8 +50,6 @@ jobs:
             if [ -e "$f" ]; then cp "$f" "dist/$name/"; fi
           done
           tar -C dist -czf "dist/$name.tar.gz" "$name"
-          deb_version="${version#v}"
-          [[ "$deb_version" =~ ^[0-9] ]] || deb_version="0.0.0~$version"
           cargo deb --no-build --no-strip --deb-version "$deb_version" --output "dist/$name.deb"
           (cd dist && sha256sum "$name.tar.gz" "$name.deb" > "$name.sha256")
           echo "name=$name" >> "$GITHUB_OUTPUT"
