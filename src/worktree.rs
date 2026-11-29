@@ -188,6 +188,13 @@ mod tests {
 
     #[test]
     fn local_round_trip_should_create_list_and_remove() {
+        // Under `git rebase --exec` these would point every git call below at the real repo.
+        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(
+                std::env::var_os(var).is_none(),
+                "{var} is set; refusing to run"
+            );
+        }
         let base = std::env::temp_dir().join(format!("quay-wt-{}'s dir", std::process::id()));
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
