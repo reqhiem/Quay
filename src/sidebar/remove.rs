@@ -165,3 +165,233 @@ impl Render for LocationDialog {
             })
     }
 }
+
+impl ProjectsSidebar {
+    /// Asks before taking a location out of its project; the project's last one takes the project too.
+    pub(super) fn remove_location(
+        &mut self,
+        p: usize,
+        l: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = &self.projects[p];
+        let location = &project.locations[l].location;
+        let (host, path, name) = (
+            host_name(&location.host),
+            location.path.display(),
+            &project.name,
+        );
+        let last = project.locations.len() == 1;
+        let tabs = self.location_tabs(p, l);
+        let (title, action, body): (SharedString, _, _) = if last {
+            (
+                format!("Remove project {name}?").into(),
+                "Remove project",
+                format!(
+                    "{path} on {host} is the project's last location, so the project goes too. Nothing on {host} is deleted."
+                ),
+            )
+        } else {
+            (
+                format!("Remove location {host} from {name}?").into(),
+                "Remove location",
+                format!("{path} on {host} leaves the project. Nothing on {host} is deleted."),
+            )
+        };
+        let removed = location.clone();
+        let dialog = cx.new(|cx| LocationDialog {
+            focus: cx.focus_handle(),
+            body: body.into(),
+            tabs,
+        });
+        cx.subscribe(&dialog, move |this, _, _: &Confirmed, cx| {
+            this.drop_location(&removed, cx)
+        })
+        .detach();
+        // The dialog hands focus back to whatever held it when it opened; the menu that opened
+        // it is gone by then, so hold it on the sidebar or shortcuts go dead after Cancel.
+        self.focus.focus(window, cx);
+        // Enter must never remove: it cancels, and only the button or Ctrl+Enter removes.
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |modal, window, cx| {
+            if initial_focus.replace(false) {
+                let focus = dialog.read(cx).focus.clone();
+                focus.focus(window, cx);
+            }
+            let confirm = dialog.clone();
+            modal
+                .title(title.clone())
+                .close_button(false)
+                .w(rems(30.).to_pixels(window.rem_size()))
+                .child(dialog.clone())
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("remove")
+                                .danger()
+                                .label(action)
+                                .disabled(tabs > 0)
+                                .on_click(move |_, window, cx| {
+                                    confirm.update(cx, |dialog, cx| dialog.confirm(window, cx))
+                                }),
+                        ),
+                )
+        });
+    }
+
+    pub(super) fn drop_location(&mut self, location: &Location, cx: &mut Context<Self>) {
+        let Some((p, l)) = self.find_location(location) else {
+            return;
+        };
+        // Open forms address locations by position, which this shifts.
+        self.creating = None;
+        self.adding_ssh = None;
+        let state = if self.projects[p].locations.len() == 1 {
+            self.projects.remove(p).locations.remove(l)
+        } else {
+            self.projects[p].locations.remove(l)
+        };
+        // Don't stay on a worktree that is no longer listed, or on the location itself.
+        let on_removed = |sel: &Location| {
+            sel.host == state.location.host
+                && (sel.path == state.location.path
+                    || state.known.iter().any(|w| w.path == sel.path))
+        };
+        if self.selected.as_ref().is_some_and(on_removed) {
+            let next = self
+                .projects
+                .iter()
+                .flat_map(|p| &p.locations)
+                .find_map(|s| match &s.worktrees {
+                    Load::Loaded(list) => list.first().map(|w| Location {
+                        host: s.location.host.clone(),
+                        path: w.path.clone(),
+                    }),
+                    _ => None,
+                });
+            self.select(next, cx);
+        }
+        self.save(cx);
+        cx.notify();
+    }
+
+    /// Counts the worktree's uncommitted changes in the background, then asks for confirmation.
+    pub(super) fn remove_worktree(
+        &mut self,
+        location: Location,
+        worktree: Worktree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (counted, path) = (location.clone(), worktree.path.clone());
+        let task = cx.background_spawn(async move { worktree::uncommitted(&counted, &path).ok() });
+        cx.spawn_in(window, async move |this, cx| {
+            let changes = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.confirm_remove(location, worktree, changes, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn confirm_remove(
+        &mut self,
+        location: Location,
+        worktree: Worktree,
+        changes: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The location may have been removed while its changes were being counted.
+        if self.find_location(&location).is_none() {
+            return;
+        }
+        let listed = location.clone();
+        let host = host_name(&location.host);
+        let name = worktree_label(&worktree);
+        let title: SharedString = format!("Remove worktree {name} on {host}?").into();
+        let selected = Location {
+            host: location.host.clone(),
+            path: worktree.path.clone(),
+        };
+        let tabs = self.status.get(&selected).map_or(0, |s| s.tabs);
+        let dialog = cx.new(|cx| RemoveDialog {
+            focus: cx.focus_handle(),
+            tabs,
+            force: changes.unwrap_or(0) > 0,
+            changes: changes.unwrap_or(0),
+            host,
+            location,
+            path: worktree.path,
+            branch: worktree.branch,
+            delete_branch: false,
+            error: None,
+            busy: false,
+        });
+        cx.subscribe(&dialog, move |this, _, _: &Removed, cx| {
+            // Don't leave the files panel on a deleted directory: fall back to the main checkout.
+            let state = this
+                .find_location(&listed)
+                .map(|(p, l)| &this.projects[p].locations[l]);
+            if this.selected.as_ref() == Some(&selected)
+                && let Some(Load::Loaded(list)) = state.map(|state| &state.worktrees)
+                && let Some(main) = list.first()
+            {
+                let main = Location {
+                    host: selected.host.clone(),
+                    path: main.path.clone(),
+                };
+                this.select(Some(main), cx);
+            }
+            this.load(listed.clone(), cx);
+        })
+        .detach();
+        // As in remove_location: the menu that asked is gone, so Cancel must not return there.
+        self.focus.focus(window, cx);
+        // Enter must never remove: it cancels, and only the button or Ctrl+Enter removes.
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |modal, window, cx| {
+            if initial_focus.replace(false) {
+                let focus = dialog.read(cx).focus.clone();
+                focus.focus(window, cx);
+            }
+            let (remove, cancel, busy) = (dialog.clone(), dialog.clone(), dialog.clone());
+            modal
+                .title(title.clone())
+                .close_button(false)
+                .w(rems(30.).to_pixels(window.rem_size()))
+                // Closing mid-removal would drop the dialog before the sidebar learns of the result.
+                .on_ok(move |_, _, cx| !cancel.read(cx).busy)
+                .on_cancel(move |_, _, cx| !busy.read(cx).busy)
+                .child(dialog.clone())
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("remove")
+                                .danger()
+                                .label("Remove worktree")
+                                .disabled(tabs > 0)
+                                .on_click(move |_, window, cx| {
+                                    remove.update(cx, |dialog, cx| dialog.remove(window, cx))
+                                }),
+                        ),
+                )
+        });
+    }
+}
