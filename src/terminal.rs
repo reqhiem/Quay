@@ -26,7 +26,6 @@ use alacritty_terminal::{
     vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
 };
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::theme::ANSI;
@@ -486,7 +485,8 @@ impl Render for TerminalView {
 
         div()
             .size_full()
-            .when(!tmux, |term| term.pl_4().pt_3())
+            .pl(PADDING.width)
+            .pt(PADDING.height)
             .bg(bg)
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::wheel))
@@ -543,6 +543,12 @@ fn mono(window: &Window, cx: &App) -> (Font, Pixels, Size<Pixels>) {
     let cell = size(cell_width, (font_size * 1.3).round());
     (font, font_size, cell)
 }
+
+/// Space left of and above a terminal's grid.
+pub(crate) const PADDING: Size<Rems> = Size {
+    width: rems(1.),
+    height: rems(0.75),
+};
 
 /// The size of one terminal cell, as every `TerminalView` paints it.
 pub(crate) fn cell_size(window: &Window, cx: &App) -> Size<Pixels> {

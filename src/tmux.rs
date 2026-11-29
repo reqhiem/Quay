@@ -268,107 +268,59 @@ fn checksum(body: &str) -> u16 {
         .fold(0u16, |c, b| c.rotate_right(1).wrapping_add(b.into()))
 }
 
-/// Splits `total` cells into `n` parts separated by 1-cell borders, as tmux does.
-/// Needs `total >= 2 * n - 1`, so every part gets a cell.
-fn split(total: u16, n: u16) -> Vec<u16> {
-    let usable = total - (n - 1);
-    (0..n)
-        .map(|i| usable / n + u16::from(i < usable % n))
-        .collect()
-}
-
-/// Lead pane in a full-height column on the left (`lead_cols` wide), teammates in a grid on the
-/// right, filled row by row. `panes` is in window order, lead first. `None` when the window is
-/// too small to give every pane a cell.
-pub fn lead_and_grid(panes: &[PaneId], cols: u16, rows: u16, lead_cols: u16) -> Option<Layout> {
-    let window = Rect {
-        width: cols,
-        height: rows,
-        x: 0,
-        y: 0,
+/// The lead pane `lead_cols` x `rows` in a column on the left, teammates in a grid on the right:
+/// `grid` holds each grid row's height and its panes' widths, top to bottom. tmux rejects sizes
+/// that don't add up, so the heights plus 1-cell borders must make `rows`, and every grid row's
+/// widths plus borders the same width. `panes` is in window order, lead first; `None` when their
+/// count doesn't match.
+pub fn lead_and_grid(
+    panes: &[PaneId],
+    lead_cols: u16,
+    rows: u16,
+    grid: &[(u16, Vec<u16>)],
+) -> Option<Layout> {
+    let rect = |width, height, x, y| Rect {
+        width,
+        height,
+        x,
+        y,
     };
-    let (lead, mates) = match panes {
-        [] => return None,
-        [lead] => return Some(Layout::Pane(window, *lead)),
-        [lead, mates @ ..] => (*lead, mates),
+    let (&lead, mates) = panes.split_first()?;
+    let lead_pane = Layout::Pane(rect(lead_cols, rows, 0, 0), lead);
+    let Some((_, first)) = grid.first() else {
+        return mates.is_empty().then_some(lead_pane);
     };
-    let n = u16::try_from(mates.len()).ok()?;
-    let grid_cols = (1..=n).find(|c| c * c >= n)?;
-    let grid_rows = n.div_ceil(grid_cols);
     let grid_x = lead_cols + 1;
-    let grid_w = cols.checked_sub(grid_x)?;
-    if lead_cols == 0 || grid_w < 2 * grid_cols - 1 || rows < 2 * grid_rows - 1 {
-        return None;
-    }
+    let grid_w = first.iter().sum::<u16>() + first.len() as u16 - 1;
     let mut mates = mates.iter();
     let mut y = 0;
-    let mut grid = Vec::new();
-    for height in split(rows, grid_rows) {
-        let in_row = (mates.len() as u16).min(grid_cols);
+    let mut column = Vec::new();
+    for (height, widths) in grid {
         let mut x = grid_x;
         let mut row = Vec::new();
-        for width in split(grid_w, in_row) {
-            let rect = Rect {
-                width,
-                height,
-                x,
-                y,
-            };
-            row.push(Layout::Pane(rect, *mates.next()?));
+        for &width in widths {
+            row.push(Layout::Pane(rect(width, *height, x, y), *mates.next()?));
             x += width + 1;
         }
-        let rect = Rect {
-            width: grid_w,
-            height,
-            x: grid_x,
-            y,
-        };
-        grid.push(if row.len() == 1 {
-            row.remove(0)
-        } else {
-            Layout::Row(rect, row)
-        });
+        column.push(collapse(Layout::Row, rect(grid_w, *height, grid_x, y), row));
         y += height + 1;
     }
-    let grid_rect = Rect {
-        width: grid_w,
-        height: rows,
-        x: grid_x,
-        y: 0,
-    };
-    let grid = if grid.len() == 1 {
-        grid.remove(0)
-    } else {
-        Layout::Column(grid_rect, grid)
-    };
-    let lead = Layout::Pane(
-        Rect {
-            width: lead_cols,
-            height: rows,
-            x: 0,
-            y: 0,
-        },
-        lead,
-    );
-    Some(Layout::Row(window, vec![lead, grid]))
+    let grid = collapse(Layout::Column, rect(grid_w, rows, grid_x, 0), column);
+    let window = rect(grid_x + grid_w, rows, 0, 0);
+    (mates.len() == 0).then(|| Layout::Row(window, vec![lead_pane, grid]))
 }
 
-/// The layout to impose once tmux confirmed `confirmed` for the panes in window order `order`
-/// (lead first): ours, unless it is already in place, `order` is out of date, or the window is
-/// too small for it. Only a layout that isn't ours triggers a re-apply, so applying ours settles.
-pub fn reapply(confirmed: &Layout, order: &[PaneId]) -> Option<Layout> {
-    let mut confirmed_ids: Vec<PaneId> = confirmed.panes().iter().map(|(id, _)| *id).collect();
-    let mut ordered = order.to_vec();
-    confirmed_ids.sort_unstable();
-    ordered.sort_unstable();
-    if confirmed_ids != ordered {
-        return None;
+/// A container of one child is that child.
+fn collapse(
+    container: fn(Rect, Vec<Layout>) -> Layout,
+    rect: Rect,
+    mut children: Vec<Layout>,
+) -> Layout {
+    if children.len() == 1 {
+        children.remove(0)
+    } else {
+        container(rect, children)
     }
-    let window = confirmed.rect();
-    // Two fifths for the lead keeps its own TUI usable next to a grid of teammates.
-    let lead_cols = (u32::from(window.width) * 2 / 5) as u16;
-    let ours = lead_and_grid(order, window.width, window.height, lead_cols)?;
-    (ours.panes() != confirmed.panes()).then_some(ours)
 }
 
 /// What to do with a command's reply. Replies come back in the order the commands went out.
@@ -763,46 +715,26 @@ mod tests {
 
     #[test]
     fn lead_column_and_teammate_grid_tile_the_window() {
-        let layout = lead_and_grid(&[0, 1, 2, 3], 120, 40, 50).expect("fits");
-        let panes = layout.panes();
-        let rect = |width, height, x, y| Rect {
-            width,
-            height,
-            x,
-            y,
-        };
-        assert_eq!(panes[0].1, rect(50, 40, 0, 0));
-        // Three teammates: a 2x2 grid with one cell left empty, so the bottom pane spans it.
-        assert_eq!(panes[1].1, rect(34, 20, 51, 0));
-        assert_eq!(panes[2].1, rect(34, 20, 86, 0));
-        assert_eq!(panes[3].1, rect(69, 19, 51, 21));
-        let area: u32 = panes
-            .iter()
-            .map(|(_, r)| r.width as u32 * r.height as u32)
-            .sum();
-        let borders = 40 + 69 + 20; // lead|grid column, row border, cell border
-        assert_eq!(area + borders, 120 * 40);
-    }
-
-    #[test]
-    fn lead_and_grid_should_refuse_a_window_too_small() {
-        assert!(lead_and_grid(&[0, 1, 2, 3, 4], 10, 2, 4).is_none());
-        assert!(lead_and_grid(&[0, 1], 3, 1, 3).is_none());
-        assert!(lead_and_grid(&[0, 1], 3, 1, 1).is_some());
-    }
-
-    #[test]
-    fn reapply_should_impose_ours_only_over_a_foreign_layout() {
-        // Claude's main-vertical for three panes, leader at 30%.
-        let theirs =
-            Layout::parse("0000,100x30,0,0{30x30,0,0,0,69x30,31,0[69x15,31,0,1,69x14,31,16,2]}")
-                .expect("parses");
-        let ours = reapply(&theirs, &[0, 1, 2]).expect("re-applies");
-        assert_eq!(ours.panes()[0].1.width, 40);
-        assert_eq!(reapply(&ours, &[0, 1, 2]), None, "ours is left alone");
-        assert_eq!(reapply(&theirs, &[0, 1]), None, "a stale pane list waits");
-        let alone = Layout::parse("0000,100x30,0,0,7").expect("parses");
-        assert_eq!(reapply(&alone, &[7]), None);
+        // Three teammates: a 2x2 grid with the bottom pane spanning both columns.
+        let grid = [(20, vec![34, 34]), (19, vec![69])];
+        let layout = lead_and_grid(&[0, 1, 2, 3], 50, 40, &grid).expect("fits");
+        assert_eq!(
+            layout.to_tmux(),
+            "4f6e,120x40,0,0{50x40,0,0,0,69x40,51,0[69x20,51,0{34x20,51,0,1,34x20,86,0,2},69x19,51,21,3]}"
+        );
+        assert!(
+            lead_and_grid(&[0, 1], 50, 40, &grid).is_none(),
+            "too few panes"
+        );
+        assert_eq!(
+            lead_and_grid(&[7], 50, 40, &[]).map(|l| l.rect()),
+            Some(Rect {
+                width: 50,
+                height: 40,
+                x: 0,
+                y: 0
+            })
+        );
     }
 
     #[test]
@@ -990,7 +922,8 @@ mod live {
         assert_eq!(order, [lead, a, b, c], "window order");
         assert!(panes.contains(&(c, "researcher".into())), "{panes:?}");
 
-        let wanted = lead_and_grid(&order, 120, 40, 50).expect("fits");
+        let grid = [(20, vec![34, 34]), (19, vec![69])];
+        let wanted = lead_and_grid(&order, 50, 40, &grid).expect("fits");
         client.select_layout(&wanted);
         let sized = |e: &[(PaneId, Emulator)]| {
             wanted.panes().iter().all(|(pane, r)| {
@@ -1067,6 +1000,54 @@ mod live {
             keep.is_ok_and(|o| o.status.success()),
             "killed another session"
         );
+    }
+
+    /// What the Teams view does: declare a client size, then a layout of exactly that size whose
+    /// panes are smaller than an even split would make them. tmux must take it as is.
+    #[test]
+    fn tmux_takes_uneven_layouts_of_the_declared_size() {
+        let server = Server::new("uneven");
+        let Some(client) = server.client(80, 24, &["sh"]) else {
+            eprintln!("tmux not installed; skipping");
+            return;
+        };
+        let grids = [
+            (60, 25, vec![]),
+            (33, 30, vec![(30, vec![38])]),
+            (33, 30, vec![(30, vec![20, 17])]),
+            (33, 30, vec![(14, vec![20, 17]), (15, vec![38])]),
+            (33, 30, vec![(14, vec![20, 17]), (15, vec![19, 18])]),
+        ];
+        let mut emulators = Vec::new();
+        for (n, (lead_cols, rows, grid)) in grids.into_iter().enumerate() {
+            let (_, panes) = run(&client, &mut emulators, |e, p| {
+                e.len() == n + 1 && p.len() == n + 1
+            });
+            let order: Vec<PaneId> = panes.iter().map(|(id, _)| *id).collect();
+            assert_eq!(order.len(), n + 1);
+            let ours = lead_and_grid(&order, lead_cols, rows, &grid).expect("layout");
+            let window = ours.rect();
+            // Back to back: tmux has resized the window by the time it reads the layout.
+            client.resize(window.width, window.height);
+            client.select_layout(&ours);
+            let wanted = ours.panes();
+            let confirmed = |e: &[(PaneId, Emulator)]| {
+                wanted.iter().all(|(pane, r)| {
+                    e.iter()
+                        .any(|(p, e)| p == pane && e.size() == (r.width.into(), r.height.into()))
+                })
+            };
+            let (last, _) = run(&client, &mut emulators, |e, _| confirmed(e));
+            let last = last.expect("a layout");
+            assert_eq!(
+                (last.rect(), last.panes()),
+                (window, wanted),
+                "{} panes",
+                n + 1
+            );
+            let last = *order.last().expect("a pane");
+            client.0.send(&format!("split-window -t %{last} sh"));
+        }
     }
 
     #[test]

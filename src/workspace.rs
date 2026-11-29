@@ -600,28 +600,7 @@ impl Workspace {
             Some(Some(0)) => theme.muted_foreground,
             Some(_) => theme.danger,
         };
-        h_flex()
-            .h(rems(1.875))
-            .flex_shrink_0()
-            .px_2()
-            .gap_1p5()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(if focused {
-                theme.secondary
-            } else {
-                theme.tab_bar
-            })
-            .text_xs()
-            .child(agent_tile(agent, cx))
-            .child(
-                div()
-                    .size(rems(0.4375))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(status),
-            )
-            .child(agent.label())
+        header_bar(agent, agent.label().into(), status, focused, cx)
             .when(pane.exited.is_some(), |row| {
                 row.child(div().text_color(status).child("· exited"))
             })
@@ -903,6 +882,41 @@ impl Workspace {
                     ),
             )
     }
+}
+
+pub(crate) const HEADER_HEIGHT: Rems = rems(1.875);
+
+/// The start of every pane header, a team's panes included: agent, status dot and name.
+pub(crate) fn header_bar(
+    agent: Agent,
+    name: SharedString,
+    status: Hsla,
+    focused: bool,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    h_flex()
+        .h(HEADER_HEIGHT)
+        .flex_shrink_0()
+        .px_2()
+        .gap_1p5()
+        .border_b_1()
+        .border_color(theme.border)
+        .bg(if focused {
+            theme.secondary
+        } else {
+            theme.tab_bar
+        })
+        .text_xs()
+        .child(agent_tile(agent, cx))
+        .child(
+            div()
+                .size(rems(0.4375))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(status),
+        )
+        .child(name)
 }
 
 /// The agent's 12px glyph on a 16px tile.

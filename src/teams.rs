@@ -1,20 +1,21 @@
-//! Claude Code Teams: one tmux session in control mode, each of its panes a `TerminalView` at
-//! the rectangle tmux confirmed. The lead runs in a full-height column on the left, teammates
-//! in a grid on the right; each pane's header sits in the border row above it.
+//! Claude Code Teams: one tmux session in control mode, each of its panes a `TerminalView` under
+//! a pane header. Quay lays the panes out in pixels, the lead in a full-height column on the left
+//! and teammates in a grid on the right, then has tmux give each pane the cells that fit in it.
 
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
 use crate::new_tab::Launch;
-use crate::terminal::{TerminalEvent, TerminalView, cell_size};
-use crate::tmux::{self, Change, ControlClient, Layout, PaneId, Rect};
+use crate::terminal::{PADDING, TerminalEvent, TerminalView, cell_size};
+use crate::tmux::{self, Change, ControlClient, Layout, PaneId};
+use crate::workspace::{HEADER_HEIGHT, header_bar};
 
 /// Claude rearranges panes as it spawns teammates: wait for it to settle before imposing ours.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -34,9 +35,111 @@ pub fn command(launch: &Launch) -> Command {
 
 struct TeamPane {
     id: PaneId,
-    rect: Rect,
     view: Entity<TerminalView>,
     _focus: Subscription,
+}
+
+/// The room the view has, as last painted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Metrics {
+    size: Size<Pixels>,
+    cell: Size<Pixels>,
+    /// Each pane's header and padding: the space above and left of its terminal grid.
+    chrome: Size<Pixels>,
+}
+
+/// `total` split into `n` spans with 1px dividers between them, in whole pixels but for the last
+/// span, which takes what is left.
+fn spans(total: Pixels, n: usize) -> impl Iterator<Item = (Pixels, Pixels)> {
+    let each = ((total - px((n - 1) as f32)) * (1. / n as f32))
+        .floor()
+        .max(px(0.));
+    (0..n).map(move |i| {
+        let start = (each + px(1.)) * i as f32;
+        (start, if i + 1 == n { total - start } else { each })
+    })
+}
+
+/// `caps` cut down, the largest first, until they add up to `total`; `None` if one reaches 0.
+fn fit(mut caps: Vec<u16>, total: u16) -> Option<Vec<u16>> {
+    while caps.iter().sum::<u16>() > total {
+        *caps.iter_mut().max()? -= 1;
+    }
+    caps.iter().all(|&c| c > 0).then_some(caps)
+}
+
+/// Our layout for the panes in window order `order` (lead first): each pane's rectangle in the
+/// view, the lead in a column two fifths wide and teammates in a grid filled row by row, and the
+/// tmux layout giving each pane the cells that fit in its rectangle. `None` for the layout when a
+/// pane has no room for a cell.
+fn plan(order: &[PaneId], metrics: Metrics) -> (Vec<Bounds<Pixels>>, Option<Layout>) {
+    let Some(mates) = order.len().checked_sub(1) else {
+        return (Vec::new(), None);
+    };
+    let grid_cols = (1..=mates).find(|c| c * c >= mates).unwrap_or(1);
+    let mut rects = vec![Bounds::new(Point::default(), metrics.size)];
+    if mates > 0 {
+        let lead_w = (metrics.size.width * 0.4).floor();
+        rects[0].size.width = lead_w;
+        let grid_x = lead_w + px(1.);
+        for (row, (y, height)) in spans(metrics.size.height, mates.div_ceil(grid_cols)).enumerate()
+        {
+            let in_row = (mates - row * grid_cols).min(grid_cols);
+            for (x, width) in spans(metrics.size.width - grid_x, in_row) {
+                rects.push(Bounds::new(point(grid_x + x, y), size(width, height)));
+            }
+        }
+    }
+    let layout = cells(order, &rects, metrics, grid_cols);
+    (rects, layout)
+}
+
+/// The tmux layout for `rects`: no pane gets more cells than fit in its rectangle, and the sizes
+/// add up as tmux needs. Where a pane has room for more than its row or column allows, the rest
+/// stays blank.
+fn cells(
+    order: &[PaneId],
+    rects: &[Bounds<Pixels>],
+    metrics: Metrics,
+    grid_cols: usize,
+) -> Option<Layout> {
+    let Metrics { cell, chrome, .. } = metrics;
+    let fits: Vec<(u16, u16)> = rects
+        .iter()
+        .map(|r| {
+            let cols = (r.size.width - chrome.width) / cell.width;
+            let rows = (r.size.height - chrome.height) / cell.height;
+            (cols as u16, rows as u16)
+        })
+        .collect();
+    if fits.iter().any(|&(cols, rows)| cols == 0 || rows == 0) {
+        return None;
+    }
+    let (&(lead_cols, lead_rows), mates) = fits.split_first()?;
+    if mates.is_empty() {
+        return tmux::lead_and_grid(order, lead_cols, lead_rows, &[]);
+    }
+    let grid: Vec<&[(u16, u16)]> = mates.chunks(grid_cols).collect();
+    let borders = |n: usize| n as u16 - 1;
+    let heights: Vec<u16> = grid
+        .iter()
+        .map(|row| row.iter().map(|&(_, rows)| rows).min().unwrap_or(0))
+        .collect();
+    let rows = lead_rows.min(heights.iter().sum::<u16>() + borders(grid.len()));
+    let heights = fit(heights, rows.checked_sub(borders(grid.len()))?)?;
+    let width = grid
+        .iter()
+        .map(|row| row.iter().map(|&(cols, _)| cols).sum::<u16>() + borders(row.len()))
+        .min()?;
+    let grid = heights
+        .into_iter()
+        .zip(&grid)
+        .map(|(height, row)| {
+            let widths = row.iter().map(|&(cols, _)| cols).collect();
+            Some((height, fit(widths, width.checked_sub(borders(row.len()))?)?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    tmux::lead_and_grid(order, lead_cols, rows, &grid)
 }
 
 pub struct TeamsView {
@@ -51,6 +154,7 @@ pub struct TeamsView {
     /// The pane keys go to.
     focused: Option<PaneId>,
     focus: FocusHandle,
+    metrics: Option<Metrics>,
     /// The client size last declared to tmux, in cells.
     declared: Option<(u16, u16)>,
     /// The layout last sent and how many times in a row, so one tmux won't take can't loop.
@@ -97,6 +201,7 @@ impl TeamsView {
             layout: None,
             focused: None,
             focus,
+            metrics: None,
             declared: None,
             sent: None,
             ended: false,
@@ -148,8 +253,7 @@ impl TeamsView {
             let (cols, rows) = (rect.width.into(), rect.height.into());
             let pane = match old.iter().position(|p| p.id == id) {
                 Some(ix) => {
-                    let mut pane = old.swap_remove(ix);
-                    pane.rect = rect;
+                    let pane = old.swap_remove(ix);
                     pane.view
                         .update(cx, |view, cx| view.set_size(cols, rows, cx));
                     pane
@@ -165,7 +269,6 @@ impl TeamsView {
                         });
                     TeamPane {
                         id,
-                        rect,
                         view,
                         _focus: focus,
                     }
@@ -197,16 +300,44 @@ impl TeamsView {
         }));
     }
 
-    /// Puts the lead on the left and teammates in a grid, unless that is already the layout.
+    /// Window order, the lead first, once the pane list covers the panes tmux confirmed.
+    fn order(&self) -> Option<Vec<PaneId>> {
+        let order: Vec<PaneId> = self.titles.iter().map(|(id, _)| *id).collect();
+        let mut listed = order.clone();
+        let mut confirmed: Vec<PaneId> = self.panes.iter().map(|p| p.id).collect();
+        listed.sort_unstable();
+        confirmed.sort_unstable();
+        (listed == confirmed).then_some(order)
+    }
+
+    /// Declares the window size our layout needs, then puts the panes in it, unless they
+    /// already are.
     fn impose(&mut self) {
-        let (Some(client), Some(layout)) = (&self.client, &self.layout) else {
+        let Some(order) = self.order() else {
             return;
         };
-        let order: Vec<PaneId> = self.titles.iter().map(|(id, _)| *id).collect();
-        let Some(ours) = tmux::reapply(layout, &order) else {
+        let (Some(client), Some(layout), Some(metrics)) =
+            (&self.client, &self.layout, self.metrics)
+        else {
+            return;
+        };
+        let Some(ours) = plan(&order, metrics).1 else {
+            return;
+        };
+        let window = ours.rect();
+        let size = (window.width, window.height);
+        if self.declared != Some(size) {
+            client.resize(size.0, size.1);
+            self.declared = Some(size);
+        }
+        // tmux confirms the declared size first; until then ours doesn't fit its window.
+        if layout.rect() != window {
+            return;
+        }
+        if layout.panes() == ours.panes() {
             self.sent = None;
             return;
-        };
+        }
         let wanted = ours.to_tmux();
         let tries = match &self.sent {
             Some((sent, n)) if *sent == wanted => n + 1,
@@ -219,53 +350,17 @@ impl TeamsView {
         self.sent = Some((wanted, tries));
     }
 
-    /// Tells tmux how many cells fit; it resizes the window and confirms a new layout.
-    fn declare(&mut self, cols: u16, rows: u16) {
-        if self.declared == Some((cols, rows)) || cols < 2 || rows < 1 {
-            return;
-        }
-        if let Some(client) = &self.client {
-            client.resize(cols, rows);
-            self.declared = Some((cols, rows));
-        }
-    }
-
-    /// One cell row in the border above the pane: "team-lead" or the teammate's pane title.
-    fn header(&self, pane: &TeamPane, cell: Size<Pixels>, cx: &App) -> Div {
-        let theme = cx.theme();
+    /// The workspace's pane header: "team-lead" or the teammate's pane title.
+    fn header(&self, pane: &TeamPane, cx: &App) -> Div {
         let lead = self.titles.first().is_none_or(|(id, _)| *id == pane.id);
         let name = match self.titles.iter().find(|(id, _)| *id == pane.id) {
             // Claude's own name for the lead.
-            _ if lead => "team-lead".to_owned(),
-            Some((_, title)) => title.clone(),
-            None => String::new(),
+            _ if lead => "team-lead".into(),
+            Some((_, title)) => title.clone().into(),
+            None => SharedString::default(),
         };
         let focused = self.focused == Some(pane.id);
-        h_flex()
-            .h(cell.height)
-            .flex_shrink_0()
-            .px_1()
-            .gap_1()
-            .overflow_hidden()
-            .bg(if focused {
-                theme.secondary
-            } else {
-                theme.tab_bar
-            })
-            .text_xs()
-            .text_color(if focused {
-                theme.foreground
-            } else {
-                theme.muted_foreground
-            })
-            .child(
-                Icon::empty()
-                    .path(Agent::ClaudeCode.icon_path())
-                    .size_3()
-                    .flex_shrink_0()
-                    .text_color(Agent::ClaudeCode.tint(cx)),
-            )
-            .child(div().min_w_0().truncate().child(name))
+        header_bar(Agent::ClaudeCode, name, cx.theme().success, focused, cx)
     }
 }
 
@@ -279,62 +374,66 @@ impl Focusable for TeamsView {
 
 impl Render for TeamsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rem = window.rem_size();
         let cell = cell_size(window, cx);
+        let chrome = size(
+            PADDING.width.to_pixels(rem),
+            HEADER_HEIGHT.to_pixels(rem) + PADDING.height.to_pixels(rem),
+        );
         let theme = cx.theme();
-        let window_cols = self.layout.as_ref().map_or(0, |l| l.rect().width);
         let view = cx.entity();
-        let panes = self.panes.iter().map(|pane| {
-            let Rect {
-                width,
-                height,
-                x,
-                y,
-            } = pane.rect;
-            // Cell rows are offset by one: row 0 holds the top panes' headers.
-            let (left, top) = (cell.width * f32::from(x), cell.height * f32::from(y));
-            let size = size(
-                cell.width * f32::from(width),
-                cell.height * f32::from(height + 1),
-            );
+        // A stale pane list still shows every pane, in layout order.
+        let order = self
+            .order()
+            .unwrap_or_else(|| self.panes.iter().map(|p| p.id).collect());
+        let rects = self.metrics.map(|m| plan(&order, m).0).unwrap_or_default();
+        let panes = self.panes.iter().filter_map(|pane| {
+            let rect = rects.get(order.iter().position(|id| *id == pane.id)?)?;
             let handle = pane.view.focus_handle(cx);
-            v_flex()
-                .absolute()
-                .left(left)
-                .top(top)
-                .w(size.width)
-                .h(size.height)
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    window.focus(&handle, cx)
-                })
-                .child(self.header(pane, cell, cx))
-                .child(div().flex_1().min_h_0().child(pane.view.clone()))
-                .when(x + width < window_cols, |pane| {
-                    // tmux's one-column border, drawn as a line down its middle.
-                    pane.child(
-                        div()
-                            .absolute()
-                            .left(size.width + cell.width / 2.)
-                            .top_0()
-                            .w(px(1.))
-                            .h_full()
-                            .bg(theme.border),
-                    )
-                })
+            Some(
+                v_flex()
+                    .absolute()
+                    .left(rect.origin.x)
+                    .top(rect.origin.y)
+                    .w(rect.size.width)
+                    .h(rect.size.height)
+                    // Until tmux confirms a resize, a grid may be bigger than its rectangle.
+                    .overflow_hidden()
+                    .bg(theme.background)
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        window.focus(&handle, cx)
+                    })
+                    .child(self.header(pane, cx))
+                    .child(div().flex_1().min_h_0().child(pane.view.clone())),
+            )
         });
         div()
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(theme.background)
+            // Shows through the 1px gaps between panes as dividers.
+            .bg(if rects.len() > 1 {
+                theme.border
+            } else {
+                theme.background
+            })
             .track_focus(&self.focus)
             .child(
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), _, cx| {
-                        let cols = (bounds.size.width / cell.width) as u16;
-                        let rows = (bounds.size.height / cell.height) as u16;
-                        // One row less: the top row holds headers.
-                        view.update(cx, |this, _| this.declare(cols, rows.saturating_sub(1)));
+                        let metrics = Metrics {
+                            size: bounds.size,
+                            cell,
+                            chrome,
+                        };
+                        view.update(cx, |this, cx| {
+                            if this.metrics != Some(metrics) {
+                                this.metrics = Some(metrics);
+                                this.settle(cx);
+                                cx.notify();
+                            }
+                        });
                     },
                 )
                 .absolute()
@@ -363,8 +462,70 @@ mod tests {
     use gpui_kit::{AppContext as _, WindowOptions, WindowingRequest};
 
     // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
-    use super::TeamsView;
-    use crate::tmux::{self, PaneId, Rect};
+    use gpui_kit::{px, size};
+
+    use super::{Metrics, TeamsView, plan};
+    use crate::tmux::{Layout, PaneId, Rect};
+
+    /// Whether every container's children tile it as tmux needs: side by side (or stacked) with
+    /// 1-cell borders, each as tall (or wide) as the container.
+    fn adds_up(layout: &Layout) -> bool {
+        let (rect, children, row) = match layout {
+            Layout::Pane(..) => return true,
+            Layout::Row(rect, children) => (rect, children, true),
+            Layout::Column(rect, children) => (rect, children, false),
+        };
+        let (mut at, end) = match row {
+            true => (rect.x, rect.x + rect.width + 1),
+            false => (rect.y, rect.y + rect.height + 1),
+        };
+        let tiled = children.iter().all(|child| {
+            let c = child.rect();
+            let (start, len, across) = match row {
+                true => (c.x, c.width, (c.y, c.height) == (rect.y, rect.height)),
+                false => (c.y, c.height, (c.x, c.width) == (rect.x, rect.width)),
+            };
+            let ok = start == at && across && adds_up(child);
+            at += len + 1;
+            ok
+        });
+        tiled && at == end
+    }
+
+    #[test]
+    fn plan_should_fit_every_pane_in_its_rectangle_with_a_layout_tmux_takes() {
+        let metrics = Metrics {
+            size: size(px(1400.), px(900.)),
+            cell: size(px(7.3), px(17.)),
+            chrome: size(px(16.), px(42.)),
+        };
+        for n in 1..=7 {
+            let order: Vec<PaneId> = (10..10 + n).collect();
+            let (rects, layout) = plan(&order, metrics);
+            let layout = layout.expect("fits");
+            assert_eq!(Layout::parse(&layout.to_tmux()).as_ref(), Some(&layout));
+            assert!(adds_up(&layout), "{n} panes: {}", layout.to_tmux());
+            let panes = layout.panes();
+            assert_eq!(panes.iter().map(|(id, _)| *id).collect::<Vec<_>>(), order);
+            for ((_, cells), rect) in panes.iter().zip(&rects) {
+                let room = rect.size - metrics.chrome;
+                assert!(
+                    metrics.cell.width * f32::from(cells.width) <= room.width
+                        && metrics.cell.height * f32::from(cells.height) <= room.height,
+                    "{n} panes: {cells:?} in {rect:?}"
+                );
+                assert!(rect.right() <= px(1400.) && rect.bottom() <= px(900.));
+            }
+        }
+        let (rects, layout) = plan(&[1, 2, 3, 4], metrics);
+        // The lead keeps every column that fits; the grid loses only what the shared rows cost.
+        let lead = layout.expect("fits").panes()[0].1;
+        assert_eq!(
+            lead.width,
+            ((rects[0].size.width - px(16.)) / px(7.3)) as u16
+        );
+        assert_eq!(rects[0].size.width, px(560.));
+    }
 
     /// A program that splits itself, as Claude does, ends up in our layout.
     #[test]
@@ -429,10 +590,9 @@ mod tests {
                             let order: Vec<PaneId> =
                                 team.titles.iter().map(|(id, _)| *id).collect();
                             let layout = team.layout.as_ref()?;
-                            let ours = tmux::reapply(layout, &order).is_none() && order.len() == 3;
-                            ours.then(|| {
-                                (order, team.panes.iter().map(|p| (p.id, p.rect)).collect())
-                            })
+                            let ours = plan(&order, team.metrics?).1?;
+                            (order.len() == 3 && layout.panes() == ours.panes())
+                                .then(|| (order, layout.panes()))
                         });
                         if let Some(state) = state {
                             *shown.borrow_mut() = Some(state);
