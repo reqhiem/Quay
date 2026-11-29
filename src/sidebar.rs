@@ -618,6 +618,9 @@ fn row(id: String, pl: Rems, cx: &App) -> Stateful<Div> {
         .gap_1p5()
         .flex_shrink_0()
         .rounded_sm()
+        // Room for the focus ring, so focusing a row doesn't shift it.
+        .border_1()
+        .border_color(transparent_black())
         .text_size(rems(0.8125))
         .text_color(cx.theme().sidebar_foreground)
 }
@@ -630,8 +633,6 @@ fn actionable(row: Stateful<Div>, selected: bool, cx: &App) -> Stateful<Div> {
     let (hover, active, ring) = (theme.list_hover, theme.list_active, theme.ring);
     row.focusable()
         .tab_stop(true)
-        .border_1()
-        .border_color(transparent_black())
         .when(selected, |s| s.bg(active))
         .hover(move |s| if selected { s } else { s.bg(hover) })
         .focus_visible(move |s| s.border_color(ring))
@@ -655,7 +656,7 @@ fn agent_counts(agents: &[(PathBuf, Agent)], path: &Path) -> Vec<(Agent, usize)>
 fn agent_badge(id: String, agent: Agent, count: usize, cx: &App) -> Stateful<Div> {
     h_flex()
         .id(ElementId::from(id))
-        .gap_1()
+        .gap_1p5()
         .flex_shrink_0()
         .child(
             h_flex()
@@ -865,7 +866,14 @@ impl Render for ProjectsSidebar {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
                     .child(div().flex_1().child("Projects"))
-                    .child(Icon::new(IconName::Plus).size_4()),
+                    // ponytail: no add-project flow yet, so this has no handler.
+                    .child(
+                        Button::new("add-project")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip("Add project…"),
+                    ),
             )
             .children(rows)
     }

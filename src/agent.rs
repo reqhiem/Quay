@@ -1,10 +1,11 @@
 use std::path::Path;
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::{App, Hsla};
+use gpui_kit::{App, Hsla, rgb};
 
 use crate::project::{Host, Location};
 use crate::terminal::shell;
+use crate::theme::ANSI;
 
 /// In the order of the new-tab picker (keys 1-5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,13 +48,12 @@ impl Agent {
     }
 
     /// The icons are monochrome masks: this is the color each one is painted in.
-    // ponytail: Antigravity uses `info` (the accent blue), not the ANSI blue of the Figma glyph.
     pub fn tint(self, cx: &App) -> Hsla {
         let theme = cx.theme();
         match self {
             Agent::ClaudeCode | Agent::ClaudeTeams => theme.warning,
             Agent::Codex => theme.foreground,
-            Agent::Antigravity => theme.info,
+            Agent::Antigravity => rgb(ANSI[4]).into(),
             Agent::Shell => theme.muted_foreground,
         }
     }
