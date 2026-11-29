@@ -183,7 +183,7 @@ pub struct FilesPanel {
     /// Open folders, kept across reloads since a reload rebuilds the tree.
     expanded: HashSet<SharedString>,
     changes_open: bool,
-    /// The file last revealed, selected again once a reload rebuilds the tree.
+    /// A file revealed before the tree loaded, selected once it has.
     revealed: Option<Location>,
     // Replacing the task cancels the previous load, so a stale result never lands.
     _load: Task<()>,
@@ -344,7 +344,10 @@ impl FilesPanel {
 
     /// Selects `file` in the tree, opening its folders, when it is in this worktree.
     pub fn reveal(&mut self, file: &Location, cx: &mut Context<Self>) {
-        self.revealed = Some(file.clone());
+        if !matches!(self.state, Load::Loaded) {
+            self.revealed = Some(file.clone());
+            return;
+        }
         let Some(id) = self.relative(file).map(SharedString::from) else {
             return;
         };
@@ -408,10 +411,6 @@ impl FilesPanel {
                         }
                     });
                     self.files = s.files;
-                    // The file may have been revealed before its worktree's tree loaded.
-                    if let Some(file) = self.revealed.clone() {
-                        self.reveal(&file, cx);
-                    }
                 }
                 self.letters = Rc::new(
                     s.changes
@@ -422,6 +421,9 @@ impl FilesPanel {
                 self.branch = s.branch;
                 self.changes = s.changes;
                 self.state = Load::Loaded;
+                if let Some(file) = self.revealed.take() {
+                    self.reveal(&file, cx);
+                }
             }
             Err(e) => self.state = Load::Failed(e),
         }
