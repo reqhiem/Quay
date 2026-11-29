@@ -42,11 +42,6 @@ impl Agent {
         }
     }
 
-    /// Needs tmux on the host.
-    pub fn needs_tmux(self) -> bool {
-        self == Agent::ClaudeTeams
-    }
-
     /// The command line the agent runs, `None` for a plain shell.
     fn line(self) -> Option<&'static str> {
         match self {
@@ -135,6 +130,13 @@ mod tests {
         assert_eq!(
             argv[4],
             r#"cd '/srv/it'\''s here' && exec "$SHELL" -lic 'claude; exec "$SHELL"'"#
+        );
+        let teams = Agent::ClaudeTeams
+            .command(&at(host.clone()), Path::new("/srv"))
+            .unwrap();
+        assert_eq!(
+            teams[4],
+            r#"cd '/srv' && exec "$SHELL" -lic 'tmux -L quay new-session '\''env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux'\''; exec "$SHELL"'"#
         );
         let shell = Agent::Shell.command(&at(host), Path::new("/srv")).unwrap();
         assert_eq!(shell[4], r#"cd '/srv' && exec "$SHELL" -l"#);
