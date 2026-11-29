@@ -114,7 +114,8 @@ struct Pane {
 }
 
 struct Tab {
-    title: SharedString,
+    /// The agent the tab was opened with; names the tab.
+    agent: Agent,
     layout: Layout,
     panes: HashMap<PaneId, Pane>,
     /// Divider sizes per split id. Kept here because gpui's keyed state is dropped
@@ -223,10 +224,10 @@ impl Workspace {
 
     /// Opens a tab running `launch` and activates it.
     pub fn open_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
-        let title = launch.agent.label().into();
+        let agent = launch.agent;
         let (id, pane) = self.new_pane(launch, window, cx);
         self.tabs.push(Tab {
-            title,
+            agent,
             layout: Layout::Pane(id),
             panes: HashMap::from([(id, pane)]),
             splits: HashMap::new(),
@@ -394,6 +395,7 @@ impl Workspace {
             .pr_2()
             .border_r_1()
             .border_color(theme.border)
+            .group("tab")
             .text_size(rems(0.8125))
             .map(|tab| {
                 if active {
@@ -410,10 +412,16 @@ impl Workspace {
                 cx.stop_propagation();
                 this.select_tab(ix, window, cx);
             }))
-            .child(self.tabs[ix].title.clone())
+            .child(agent_tile(self.tabs[ix].agent, cx))
+            .child(self.tabs[ix].agent.label())
             .child(
                 div()
                     .id(("close-tab", ix))
+                    .when(!active, |close| {
+                        close
+                            .invisible()
+                            .group_hover("tab", |close| close.visible())
+                    })
                     .child(
                         Icon::new(IconName::Close)
                             .size_3p5()
@@ -503,6 +511,22 @@ impl Workspace {
                     ),
             )
     }
+}
+
+/// The agent's 12px glyph on a 16px tile.
+fn agent_tile(agent: Agent, cx: &App) -> Div {
+    h_flex()
+        .size_4()
+        .flex_shrink_0()
+        .justify_center()
+        .rounded_sm()
+        .bg(cx.theme().list_hover)
+        .child(
+            Icon::empty()
+                .path(agent.icon_path())
+                .size_3()
+                .text_color(agent.tint(cx)),
+        )
 }
 
 impl Render for Workspace {
