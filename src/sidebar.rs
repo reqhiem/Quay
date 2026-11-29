@@ -74,34 +74,84 @@ impl EventEmitter<WorktreeSelected> for ProjectsSidebar {}
 
 impl ProjectsSidebar {
     pub fn new(projects: Vec<Project>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let projects: Vec<_> = projects
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| ProjectState {
-                name: p.name,
-                expanded: i == 0,
-                locations: p
-                    .locations
-                    .into_iter()
-                    .map(|location| LocationState {
-                        location,
-                        worktrees: Load::Loading,
-                    })
-                    .collect(),
-            })
-            .collect();
-        let this = Self {
-            projects,
+        let mut this = Self {
+            projects: Vec::new(),
             selected: None,
             creating: None,
             agents: Vec::new(),
         };
-        for (p, project) in this.projects.iter().enumerate() {
-            for l in 0..project.locations.len() {
-                this.load(p, l, cx);
-            }
+        for project in projects {
+            this.push_project(project, cx);
         }
         this
+    }
+
+    fn push_project(&mut self, project: Project, cx: &mut Context<Self>) {
+        let p = self.projects.len();
+        self.projects.push(ProjectState {
+            name: project.name,
+            expanded: p == 0,
+            locations: project
+                .locations
+                .into_iter()
+                .map(|location| LocationState {
+                    location,
+                    worktrees: Load::Loading,
+                })
+                .collect(),
+        });
+        for l in 0..self.projects[p].locations.len() {
+            self.load(p, l, cx);
+        }
+    }
+
+    /// Asks for a folder and adds it as a project with one local location.
+    fn add_project(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add project".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let known = this.projects.iter().any(|p| {
+                    p.locations
+                        .iter()
+                        .any(|l| l.location.host == Host::Local && l.location.path == path)
+                });
+                if !known {
+                    this.push_project(Project::local(path), cx);
+                    this.save(cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save(&self, cx: &mut Context<Self>) {
+        let projects: Vec<Project> = self
+            .projects
+            .iter()
+            .map(|p| Project {
+                name: p.name.clone(),
+                locations: p.locations.iter().map(|l| l.location.clone()).collect(),
+            })
+            .collect();
+        cx.background_spawn(async move {
+            if let Err(err) = crate::project::save(&projects) {
+                eprintln!("quay: can't save projects: {err}");
+            }
+        })
+        .detach();
     }
 
     /// The agents running in each worktree, one entry per pane.
@@ -866,13 +916,13 @@ impl Render for ProjectsSidebar {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
                     .child(div().flex_1().child("Projects"))
-                    // ponytail: no add-project flow yet, so this has no handler.
                     .child(
                         Button::new("add-project")
                             .ghost()
                             .xsmall()
                             .icon(IconName::Plus)
-                            .tooltip("Add project…"),
+                            .tooltip("Add project…")
+                            .on_click(cx.listener(|this, _, _, cx| this.add_project(cx))),
                     ),
             )
             .children(rows)
