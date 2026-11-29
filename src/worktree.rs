@@ -89,12 +89,19 @@ fn run(location: &Location, args: &[&str]) -> io::Result<String> {
 
 /// The shell command the remote side runs.
 fn remote_command(location: &Location, args: &[&str]) -> String {
-    ["git", "-C", &location.path.to_string_lossy()]
-        .iter()
-        .chain(args)
-        .map(|a| quote(a))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let path = remote_path(&location.path.to_string_lossy());
+    let mut words = vec![quote("git"), quote("-C"), path];
+    words.extend(args.iter().map(|a| quote(a)));
+    words.join(" ")
+}
+
+/// `path` as a remote shell word: a leading `~` becomes `"$HOME"`, the rest is single-quoted.
+pub fn remote_path(path: &str) -> String {
+    match path.strip_prefix('~') {
+        Some("") => r#""$HOME""#.to_owned(),
+        Some(rest) if rest.starts_with('/') => format!(r#""$HOME"{}"#, quote(rest)),
+        _ => quote(path),
+    }
 }
 
 /// Single-quotes `s` for a POSIX shell.
@@ -152,6 +159,9 @@ mod tests {
     #[test]
     fn quote_should_escape_single_quotes_and_keep_spaces() {
         assert_eq!(quote("/a b/it's"), r"'/a b/it'\''s'");
+        assert_eq!(remote_path("~/my app"), r#""$HOME"'/my app'"#);
+        assert_eq!(remote_path("~"), r#""$HOME""#);
+        assert_eq!(remote_path("~bob/x"), "'~bob/x'");
     }
 
     #[test]

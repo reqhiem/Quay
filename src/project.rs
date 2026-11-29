@@ -70,8 +70,9 @@ pub fn ssh_location(host: &str, path: &str, existing: &[Location]) -> Result<Loc
     if host.is_empty() || host.contains(char::is_whitespace) || host.starts_with('-') {
         return Err("Enter a host as user@host or an alias from your SSH config.".into());
     }
-    if !(path.starts_with('/') || path.starts_with('~')) {
-        return Err("Enter the absolute path of the folder on the host.".into());
+    // `~` and `~/…` are expanded on the host; `~user` is not.
+    if !(path.starts_with('/') || path == "~" || path.starts_with("~/")) {
+        return Err("Enter the folder's path on the host, starting with / or ~/.".into());
     }
     let location = Location {
         host: Host::Ssh(host.to_owned()),
@@ -188,6 +189,7 @@ mod tests {
         assert!(ssh_location("box", "", &[]).is_err());
         assert!(ssh_location("box", "srv/app", &[]).is_err());
         assert!(ssh_location("box", "~/app", &[]).is_ok());
+        assert!(ssh_location("box", "~bob/app", &[]).is_err());
         let existing = [at("box", "/srv/app")];
         assert!(ssh_location("box", "/srv/app/", &existing).is_err());
         assert!(ssh_location("other", "/srv/app", &existing).is_ok());

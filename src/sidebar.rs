@@ -894,9 +894,7 @@ impl Render for AddSshForm {
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
-        let hint = if path.starts_with('~') {
-            "Quay doesn't expand ~ on the host yet. Type the full path.".to_owned()
-        } else if host.is_empty() || path.is_empty() {
+        let hint = if host.is_empty() || path.is_empty() {
             String::new()
         } else {
             format!("{host}:{path}")
@@ -950,8 +948,7 @@ impl Render for AddSshForm {
                     .when(!hint.is_empty(), |this| {
                         this.child(
                             div()
-                                // The ~ note is a sentence: let it wrap.
-                                .when(!path.starts_with('~'), |this| this.truncate())
+                                .truncate()
                                 .font_family(theme.mono_font_family.clone())
                                 .text_size(rems(0.6875))
                                 .text_color(theme.muted_foreground)

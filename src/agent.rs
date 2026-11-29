@@ -6,6 +6,7 @@ use gpui_kit::{App, Hsla, rgb};
 use crate::project::{Host, Location};
 use crate::terminal::shell;
 use crate::theme::ANSI;
+use crate::worktree::remote_path;
 
 /// In the order of the new-tab picker (keys 1-5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +92,11 @@ impl Agent {
         match &location.host {
             Host::Local => Some(vec![shell(), "-lic".into(), self.inner()?]),
             Host::Ssh(dest) => {
-                let remote = format!("cd {} && {}", quote(&path.to_string_lossy()), self.run());
+                let remote = format!(
+                    "cd {} && {}",
+                    remote_path(&path.to_string_lossy()),
+                    self.run()
+                );
                 Some(["ssh", "-t", "--", dest, &remote].map(String::from).into())
             }
         }
@@ -119,7 +124,7 @@ impl Agent {
                 let tmux: Vec<String> = tmux.collect();
                 let remote = format!(
                     "cd {} && exec {} {}",
-                    quote(&dir),
+                    remote_path(&dir),
                     tmux.join(" "),
                     quote(&self.run())
                 );
