@@ -17,6 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::agent::Agent;
 use crate::project::{Host, Location, Project, Worktree};
 
 actions!(sidebar, [RemoveWorktree]);
@@ -65,6 +66,7 @@ pub struct ProjectsSidebar {
     selected: Option<(Host, PathBuf)>,
     /// The open "new worktree" form with the (project, location) it belongs to.
     creating: Option<(usize, usize, Entity<NewWorktreeForm>)>,
+    agents: Vec<(PathBuf, Agent)>,
 }
 
 impl EventEmitter<WorktreeSelected> for ProjectsSidebar {}
@@ -91,6 +93,7 @@ impl ProjectsSidebar {
             projects,
             selected: None,
             creating: None,
+            agents: Vec::new(),
         };
         for (p, project) in this.projects.iter().enumerate() {
             for l in 0..project.locations.len() {
@@ -98,6 +101,12 @@ impl ProjectsSidebar {
             }
         }
         this
+    }
+
+    /// The agents running in each worktree, one entry per pane.
+    pub fn set_agents(&mut self, agents: Vec<(PathBuf, Agent)>, cx: &mut Context<Self>) {
+        self.agents = agents;
+        cx.notify();
     }
 
     /// The first project's name and its locations with their loaded worktrees.

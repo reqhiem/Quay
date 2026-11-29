@@ -32,6 +32,16 @@ impl Agent {
         }
     }
 
+    /// The agent's icon, served by `crate::assets::Assets`.
+    pub fn icon_path(self) -> &'static str {
+        match self {
+            Agent::ClaudeCode | Agent::ClaudeTeams => "icons/agents/claude.svg",
+            Agent::Codex => "icons/agents/codex.svg",
+            Agent::Antigravity => "icons/agents/antigravity.svg",
+            Agent::Shell => "icons/agents/shell.svg",
+        }
+    }
+
     /// The executable shown next to the label.
     pub fn program(self) -> &'static str {
         match self {
