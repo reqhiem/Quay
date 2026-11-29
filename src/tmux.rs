@@ -456,8 +456,9 @@ impl ControlClient {
         shared.send("refresh-client -f pause-after=5");
         // A pane that exits stays, dead, so its exit code can show; closing it is up to the user.
         shared.send("set-option -w remain-on-exit on");
-        // A notification whenever a pane title changes or a pane dies.
-        shared.send("refresh-client -B 'panes::#{P:#{pane_title}#{pane_dead},}'");
+        // A notification whenever a pane's title changes or it dies. Per pane (`%*`): tmux 3.5
+        // evaluates a `#{P:...}` loop in a session subscription to nothing.
+        shared.send("refresh-client -B 'panes:%*:#{pane_title}#{pane_dead}'");
         // The first pane may never see a %layout-change, and pane ids are server-wide.
         shared.ask("display-message -p '#{window_layout}'", Ask::Layout);
         Ok(Self(shared))
