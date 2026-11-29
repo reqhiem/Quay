@@ -1115,6 +1115,10 @@ mod live {
         });
         let exits: Vec<_> = panes.iter().map(|i| i.exit).collect();
         assert_eq!(exits, [None, Some(Some(3)), Some(Some(0)), Some(None)]);
+
+        client.kill_pane(panes[1].id);
+        let (_, panes) = run(&client, &mut emulators, |e, p| e.len() == 3 && p.len() == 3);
+        assert_eq!(panes.len(), 3, "a dead pane closes on request");
     }
 
     #[test]
