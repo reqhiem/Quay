@@ -85,7 +85,7 @@ impl Agent {
 
     /// The argv for a terminal pane, `None` to run the local `$SHELL` in the pane's cwd.
     /// `path` is a path on `location`'s host. Agents run through the login shell so PATH and
-    /// version managers apply, and fall back to a shell when the agent exits.
+    /// version managers apply; the agent exiting ends the pane, which offers Restart.
     /// ponytail: a remote `~` is not expanded, and the remote login shell must accept `&&`.
     pub fn command(self, location: &Location, path: &Path) -> Option<Vec<String>> {
         match &location.host {
@@ -128,9 +128,9 @@ impl Agent {
         }
     }
 
-    /// The agent's line falling back to a shell when it exits.
+    /// The agent's line, replacing the login shell once PATH is set up.
     fn inner(self) -> Option<String> {
-        self.line().map(|line| format!(r#"{line}; exec "$SHELL""#))
+        self.line().map(|line| format!("exec {line}"))
     }
 
     /// The agent, or a shell, through the remote login shell.
@@ -163,7 +163,7 @@ mod tests {
         let argv = Agent::Codex
             .command(&at(Host::Local), Path::new("/w"))
             .unwrap();
-        assert_eq!(argv[1..], ["-lic", r#"codex; exec "$SHELL""#]);
+        assert_eq!(argv[1..], ["-lic", "exec codex"]);
         assert_eq!(
             Agent::Shell.command(&at(Host::Local), Path::new("/w")),
             None
@@ -198,7 +198,7 @@ mod tests {
             argv[17..],
             [
                 "-lic",
-                r#"env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux; exec "$SHELL""#
+                "exec env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux"
             ]
         );
         let remote = Agent::ClaudeTeams.tmux_control(
@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(remote[..4], ["ssh", "-T", "--", "me@box"]);
         assert_eq!(
             remote[4],
-            r#"cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 'exec "$SHELL" -lic '\''env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux; exec "$SHELL"'\'''"#
+            r#"cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 'exec "$SHELL" -lic '\''exec env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux'\'''"#
         );
     }
 
@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(argv[..4], ["ssh", "-t", "--", "me@box"]);
         assert_eq!(
             argv[4],
-            r#"cd '/srv/it'\''s here' && exec "$SHELL" -lic 'claude; exec "$SHELL"'"#
+            r#"cd '/srv/it'\''s here' && exec "$SHELL" -lic 'exec claude'"#
         );
         let shell = Agent::Shell.command(&at(host), Path::new("/srv")).unwrap();
         assert_eq!(shell[4], r#"cd '/srv' && exec "$SHELL" -l"#);
