@@ -17,6 +17,8 @@ use alacritty_terminal::{
     Term,
     event::{Event as TermEvent, EventListener, OnResize, WindowSize},
     grid::{Dimensions, Scroll},
+    index::{Column, Line, Point as GridPoint, Side},
+    selection::{Selection, SelectionType},
     sync::FairMutex,
     term::{Config, TermMode, cell::Flags, test::TermSize},
     tty::{self, Options, Pty, Shell},
@@ -33,8 +35,11 @@ pub struct TerminalView {
     writer: Option<mpsc::Sender<Vec<u8>>>,
     focus: FocusHandle,
     cell: Size<Pixels>,
+    /// Window position of the grid's top-left cell, as last painted.
+    origin: Point<Pixels>,
     /// Wheel travel not yet worth a whole line.
     scroll_rest: Pixels,
+    selecting: bool,
     _reader: Option<Task<()>>,
     _keys: Subscription,
 }
@@ -91,7 +96,9 @@ impl TerminalView {
             writer,
             focus,
             cell: size(px(8.), px(16.)),
+            origin: Point::default(),
             scroll_rest: px(0.),
+            selecting: false,
             _reader: reader,
             _keys: keys,
         }
@@ -102,6 +109,12 @@ impl TerminalView {
         let shortcut = held == Modifiers::control_shift() || held == Modifiers::command();
         if shortcut && keystroke.key == "v" {
             self.paste(cx);
+            return true;
+        }
+        if shortcut && keystroke.key == "c" {
+            if let Some(text) = self.emulator.term.selection_to_string() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
             return true;
         }
         let app_cursor = self.emulator.term.mode().contains(TermMode::APP_CURSOR);
@@ -126,11 +139,55 @@ impl TerminalView {
     /// What the user types or pastes: it brings the view back to the newest output.
     fn input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let term = &mut self.emulator.term;
-        if term.grid().display_offset() != 0 {
+        if term.grid().display_offset() != 0 || term.selection.is_some() {
             term.scroll_display(Scroll::Bottom);
+            term.selection = None;
             cx.notify();
         }
         self.write(bytes);
+    }
+
+    /// The grid cell under a window position, and which half of it.
+    fn cell_at(&self, position: Point<Pixels>) -> (GridPoint, Side) {
+        let term = &self.emulator.term;
+        let x = ((position.x - self.origin.x) / self.cell.width).max(0.);
+        let y = ((position.y - self.origin.y) / self.cell.height).max(0.);
+        let (col, row) = (x as usize, y as usize);
+        let side = if x.fract() < 0.5 && col < term.columns() {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        let line = row.min(term.screen_lines() - 1) as i32 - term.grid().display_offset() as i32;
+        let col = col.min(term.columns() - 1);
+        (GridPoint::new(Line(line), Column(col)), side)
+    }
+
+    fn press(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let (point, side) = self.cell_at(event.position);
+        let kind = match event.click_count {
+            2 => SelectionType::Semantic,
+            3.. => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        self.emulator.term.selection = Some(Selection::new(kind, point, side));
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.selecting = false;
+            return;
+        }
+        if !self.selecting {
+            return;
+        }
+        let (point, side) = self.cell_at(event.position);
+        if let Some(selection) = &mut self.emulator.term.selection {
+            selection.update(point, side);
+            cx.notify();
+        }
     }
 
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -196,7 +253,8 @@ impl Focusable for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (fg, bg, font_size) = (theme.foreground, theme.background, theme.mono_font_size);
+        let (fg, bg, selected) = (theme.foreground, theme.background, theme.selection);
+        let font_size = theme.mono_font_size;
         let font = Font {
             features: FontFeatures::disable_ligatures(),
             ..font(theme.mono_font_family.clone())
@@ -217,6 +275,8 @@ impl Render for TerminalView {
             .bg(bg)
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::wheel))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+            .on_mouse_move(cx.listener(Self::drag))
             .child(
                 canvas(
                     |_, _, _| {},
@@ -224,8 +284,9 @@ impl Render for TerminalView {
                         let cols = ((bounds.size.width / cell.width) as usize).max(2);
                         let rows = ((bounds.size.height / cell.height) as usize).max(1);
                         let frame = view.update(cx, |view, _| {
+                            view.origin = bounds.origin;
                             view.resize(cols, rows, cell);
-                            view.emulator.frame(fg, bg)
+                            view.emulator.frame(fg, bg, selected)
                         });
                         paint(frame, bounds.origin, cell, &font, font_size, window, cx);
                     },
@@ -300,8 +361,9 @@ impl Emulator {
         self.parser.sync_timeout().sync_timeout()
     }
 
-    fn frame(&self, fg: Hsla, bg: Hsla) -> Vec<Vec<Run>> {
+    fn frame(&self, fg: Hsla, bg: Hsla, selected: Hsla) -> Vec<Vec<Run>> {
         let content = self.term.renderable_content();
+        let selection = content.selection;
         let cursor = (content.cursor.shape != CursorShape::Hidden).then_some(content.cursor.point);
         let offset = content.display_offset as i32;
         let mut rows: Vec<Vec<Run>> = std::iter::repeat_with(Vec::new)
@@ -315,6 +377,9 @@ impl Emulator {
             let (mut ink, mut ground) = (color(cell.fg, fg, bg), color(cell.bg, fg, bg));
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut ink, &mut ground);
+            }
+            if selection.is_some_and(|range| range.contains(cell.point)) {
+                ground = selected;
             }
             if Some(cell.point) == cursor {
                 (ink, ground) = (bg, fg);
@@ -669,7 +734,8 @@ mod tests {
 
     use alacritty_terminal::{
         grid::Dimensions,
-        index::{Column, Line},
+        index::{Column, Line, Point, Side},
+        selection::{Selection, SelectionType},
     };
     use gpui_kit::{AppContext as _, Keystroke, WindowOptions, WindowingRequest, px, size};
 
@@ -748,6 +814,29 @@ mod tests {
         assert_eq!(sent("ctrl-shift-c", false), None);
         assert_eq!(sent("up", false), Some(b"\x1b[A".to_vec()));
         assert_eq!(sent("up", true), Some(b"\x1bOA".to_vec()));
+    }
+
+    #[test]
+    fn selection_copies_and_highlights_its_cells() {
+        let mut emulator = Emulator::new(20, 3);
+        emulator.feed(b"hello world");
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        );
+        selection.update(Point::new(Line(0), Column(4)), Side::Right);
+        emulator.term.selection = Some(selection);
+        assert_eq!(
+            emulator.term.selection_to_string().as_deref(),
+            Some("hello")
+        );
+        let (fg, bg, selected) = (gpui_kit::black(), gpui_kit::white(), gpui_kit::red());
+        let first = &emulator.frame(fg, bg, selected)[0][0];
+        assert_eq!(
+            (first.text.as_str(), first.style.bg),
+            ("hello", Some(selected))
+        );
     }
 
     #[test]
