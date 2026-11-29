@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
-use crate::editor::{self, FileEvent, FileView};
+use crate::editor::{self, Choice, FileEvent, FileView, confirm};
 use crate::files::{self, FilesPanel, OpenFile};
 use crate::new_tab::{self, Launch};
 use crate::project::{self, Host, Location, Project};
@@ -271,6 +271,13 @@ impl Workspace {
         });
         let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.0.clone(), window, cx)
+        });
+        // Alt+F4 and the window manager's close; the title bar's own button asks the same.
+        let workspace = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            workspace
+                .update(cx, |this, cx| this.request_close(window, cx))
+                .unwrap_or(true)
         });
         let mut this = Self {
             sidebar,
@@ -651,6 +658,46 @@ impl Workspace {
         });
     }
 
+    /// Whether the window may close now. With unsaved file tabs it asks first, and its
+    /// Save all and Discard buttons close the window themselves.
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let dirty: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match tab {
+                Tab::File(tab) if tab.view.read(cx).is_dirty() => Some(tab.view.clone()),
+                _ => None,
+            })
+            .collect();
+        if dirty.is_empty() {
+            return true;
+        }
+        let mut lines: Vec<SharedString> = dirty
+            .iter()
+            .map(|view| view.read(cx).relative_path().into())
+            .collect();
+        let title = match dirty.as_slice() {
+            [view] => format!("Save changes to \"{}\"?", view.read(cx).name()),
+            views => format!("Save changes to {} files?", views.len()),
+        };
+        lines.push("Your changes will be lost if you don't save them.".into());
+        let discard = Rc::new(|window: &mut Window, _: &mut App| window.remove_window());
+        let save_all = Rc::new(move |window: &mut Window, cx: &mut App| {
+            for view in &dirty {
+                if let Err(e) = view.update(cx, |view, cx| view.write(false, cx)) {
+                    // Keep the window, and the files' changes, when one couldn't be written.
+                    let name = view.read(cx).relative_path();
+                    let message = format!("Couldn't save {name}: {e}");
+                    return window.push_notification(Notification::error(message), cx);
+                }
+            }
+            window.remove_window()
+        });
+        let choices: Vec<Choice> = vec![("Discard", true, discard), ("Save all", false, save_all)];
+        confirm(window, cx, title.into(), lines, choices);
+        false
+    }
+
     fn close_tab_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
@@ -993,6 +1040,11 @@ impl Workspace {
         let icon_button =
             |id: &'static str, icon: IconName| Button::new(id).icon(icon).ghost().small().size_7();
         TitleBar::new()
+            .on_close_window(cx.listener(|this, _, window, cx| {
+                if this.request_close(window, cx) {
+                    window.remove_window();
+                }
+            }))
             // gpui-kit's bar is 34px with a gradient and 12px inset; Figma's is a flat 32px with 8px.
             .h_8()
             .pl_2()

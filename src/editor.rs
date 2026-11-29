@@ -702,6 +702,12 @@ impl FileView {
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
     }
 
+    /// The path relative to the worktree.
+    pub fn relative_path(&self) -> String {
+        let path = self.file.path.strip_prefix(&self.root);
+        path.unwrap_or(&self.file.path).display().to_string()
+    }
+
     /// Saves the editor's text if it changed since it was loaded or last saved. Refuses with
     /// [`SaveError::Changed`] to overwrite a file that changed on disk, unless `overwrite`.
     pub fn write(&mut self, overwrite: bool, cx: &mut Context<Self>) -> Result<(), SaveError> {
