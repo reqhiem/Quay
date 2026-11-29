@@ -8,6 +8,9 @@ description = "Rust-native ADE for running CLI coding agents side by side"
 [package.metadata.deb]
 maintainer = "Joel Perca <joelperca.vc@gmail.com>"
 section = "devel"
+# wgpu loads Vulkan (or EGL as fallback) and Wayland at runtime, so the linker never sees them.
+depends = "$auto, libvulkan1 | libegl1"
+recommends = "tmux, libwayland-client0, libwayland-egl1"
 assets = [
     ["target/release/quay", "usr/bin/", "755"],
     ["assets/quay.desktop", "usr/share/applications/", "644"],
