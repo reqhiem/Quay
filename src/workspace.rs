@@ -118,7 +118,8 @@ pub struct Workspace {
     tabs: Vec<Tab>,
     active: usize,
     next_pane: PaneId,
-    // ponytail: the launch directory stands in for the current project until projects are persisted.
+    /// The worktree selected in the sidebar; new tabs and splits open here.
+    // ponytail: local worktrees only; a remote selection keeps the last local one.
     cwd: PathBuf,
     _subscriptions: Vec<Subscription>,
 }
@@ -139,7 +140,8 @@ impl Workspace {
         let files = cx.new(|cx| FilesPanel::new(cwd.clone(), window, cx));
         let retarget = cx.subscribe(&sidebar, |this, _, event: &WorktreeSelected, cx| {
             if event.host() == &Host::Local {
-                let path = event.path().to_path_buf();
+                this.cwd = event.path().to_path_buf();
+                let path = this.cwd.clone();
                 this.files
                     .update(cx, |files, cx| files.set_worktree(path, cx));
             }
