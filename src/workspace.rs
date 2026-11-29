@@ -26,6 +26,7 @@ use crate::files::{self, FilesPanel, OpenFile};
 use crate::history::History;
 use crate::new_tab::{self, Launch};
 use crate::project::{self, Host, Location, Project};
+use crate::quota::QuotaSummary;
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
 use crate::teams::{self, Status, TeamsView};
 use crate::terminal::{TerminalEvent, TerminalView};
@@ -258,6 +259,7 @@ pub struct Workspace {
     cwd: PathBuf,
     sidebar_open: bool,
     files_open: bool,
+    quota: Entity<QuotaSummary>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -313,6 +315,7 @@ impl Workspace {
             cwd,
             sidebar_open: true,
             files_open: true,
+            quota: cx.new(QuotaSummary::new),
             _subscriptions: vec![refresh, retarget, open],
         };
         this.new_shell_tab(window, cx);
@@ -1354,7 +1357,11 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(content))
                     .when(self.files_open, |row| row.child(self.files.clone())),
             )
-            .child(StatusBar::new().right(self.status_usage(cx)))
+            .child(
+                StatusBar::new()
+                    .left(self.quota.clone())
+                    .right(self.status_usage(cx)),
+            )
     }
 }
 
