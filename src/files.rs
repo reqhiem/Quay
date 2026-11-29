@@ -183,6 +183,8 @@ pub struct FilesPanel {
     /// Open folders, kept across reloads since a reload rebuilds the tree.
     expanded: HashSet<SharedString>,
     changes_open: bool,
+    /// The file last revealed, selected again once a reload rebuilds the tree.
+    revealed: Option<Location>,
     // Replacing the task cancels the previous load, so a stale result never lands.
     _load: Task<()>,
     /// Shared with the watcher's event handler, see [`start_watching`].
@@ -197,7 +199,8 @@ impl EventEmitter<OpenFile> for FilesPanel {}
 impl EventEmitter<Tick> for FilesPanel {}
 
 impl FilesPanel {
-    pub fn new(worktree: Location, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Idle, watching nothing, until [`set_worktree`](Self::set_worktree) points it at one.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
         let expanded = cx.subscribe(&tree, |this, _, event: &TreeEvent, _| match event {
             TreeEvent::Expanded(id) => {
@@ -212,8 +215,8 @@ impl FilesPanel {
                 cx.emit(Tick);
             }
         });
-        let mut this = Self {
-            worktree,
+        Self {
+            worktree: idle(),
             tree,
             state: Load::Loading,
             branch: None,
@@ -222,15 +225,13 @@ impl FilesPanel {
             letters: Rc::default(),
             expanded: HashSet::new(),
             changes_open: true,
+            revealed: None,
             _load: Task::ready(()),
             skip: Arc::default(),
             _watch: Task::ready(()),
             window: window.window_handle(),
             _subscriptions: vec![expanded, activated],
-        };
-        this.watch(cx);
-        this.load(cx);
-        this
+        }
     }
 
     /// Rereads git when the local worktree changes on disk. Without a watcher (remote, or the
@@ -303,12 +304,15 @@ impl FilesPanel {
         });
     }
 
-    pub fn set_worktree(&mut self, path: Location, cx: &mut Context<Self>) {
-        if path == self.worktree {
+    /// Shows `worktree`, or goes idle with `None`.
+    pub fn set_worktree(&mut self, worktree: Option<Location>, cx: &mut Context<Self>) {
+        let worktree = worktree.unwrap_or_else(idle);
+        if worktree == self.worktree {
             return;
         }
-        self.worktree = path;
+        self.worktree = worktree;
         self.expanded.clear();
+        self.revealed = None;
         self.apply(
             Ok(Snapshot {
                 branch: None,
@@ -319,6 +323,12 @@ impl FilesPanel {
             cx,
         );
         self.state = Load::Loading;
+        if self.worktree == idle() {
+            // Dropping the tasks stops the watcher and any load in flight.
+            self._watch = Task::ready(());
+            self._load = Task::ready(());
+            return;
+        }
         self.watch(cx);
         self.load(cx);
     }
@@ -334,6 +344,7 @@ impl FilesPanel {
 
     /// Selects `file` in the tree, opening its folders, when it is in this worktree.
     pub fn reveal(&mut self, file: &Location, cx: &mut Context<Self>) {
+        self.revealed = Some(file.clone());
         let Some(id) = self.relative(file).map(SharedString::from) else {
             return;
         };
@@ -397,6 +408,10 @@ impl FilesPanel {
                         }
                     });
                     self.files = s.files;
+                    // The file may have been revealed before its worktree's tree loaded.
+                    if let Some(file) = self.revealed.clone() {
+                        self.reveal(&file, cx);
+                    }
                 }
                 self.letters = Rc::new(
                     s.changes
@@ -411,6 +426,14 @@ impl FilesPanel {
             Err(e) => self.state = Load::Failed(e),
         }
         cx.notify();
+    }
+}
+
+/// No worktree: what the panel holds while nothing is selected.
+fn idle() -> Location {
+    Location {
+        host: Host::Local,
+        path: PathBuf::new(),
     }
 }
 

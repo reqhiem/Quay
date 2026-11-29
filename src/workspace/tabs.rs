@@ -286,11 +286,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(worktree) = &worktree {
-            let worktree = worktree.clone();
-            self.files
-                .update(cx, |files, cx| files.set_worktree(worktree, cx));
-        }
+        self.files
+            .update(cx, |files, cx| files.set_worktree(worktree.clone(), cx));
         self.current = worktree;
         self.focus_active(window, cx);
         self.sync_sidebar(cx);

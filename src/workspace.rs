@@ -105,11 +105,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sidebar = cx.new(|cx| ProjectsSidebar::new(project::load(), window, cx));
-        let local = Location {
-            host: Host::Local,
-            path: std::env::current_dir().unwrap_or_else(|_| "/".into()),
-        };
-        let files = cx.new(|cx| FilesPanel::new(local, window, cx));
+        let files = cx.new(|cx| FilesPanel::new(window, cx));
         // Pane headers show the sidebar's branch names.
         let refresh = cx.observe(&sidebar, |_, _, cx| cx.notify());
         let select = cx.subscribe_in(
