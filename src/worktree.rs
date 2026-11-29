@@ -68,6 +68,9 @@ fn run(location: &Location, args: &[&str]) -> io::Result<String> {
             cmd.args([
                 "-o",
                 "BatchMode=yes",
+                // An unreachable host would otherwise hold "Loading…" for the full TCP timeout.
+                "-o",
+                "ConnectTimeout=10",
                 "--",
                 dest,
                 &remote_command(location, args),
