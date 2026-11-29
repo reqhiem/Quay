@@ -78,7 +78,7 @@ mod title_bar;
 
 use layout::Layout;
 use pane::Pane;
-use pane_view::agent_tile;
+pub(crate) use pane_view::agent_tile;
 pub(crate) use pane_view::{HEADER_HEIGHT, header_bar};
 use tabs::{PaneTab, Tab, TabSet};
 

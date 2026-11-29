@@ -214,7 +214,7 @@ pub(crate) fn header_bar(
 }
 
 /// The agent's 12px glyph on a 16px tile.
-pub(super) fn agent_tile(agent: Agent, cx: &App) -> Div {
+pub(crate) fn agent_tile(agent: Agent, cx: &App) -> Div {
     h_flex()
         .size_4()
         .flex_shrink_0()

@@ -142,19 +142,7 @@ impl QuotaSummary {
 }
 
 fn tile(agent: Agent, dim: bool, cx: &App) -> Div {
-    h_flex()
-        .size_4()
-        .flex_shrink_0()
-        .justify_center()
-        .rounded_sm()
-        .bg(cx.theme().list_hover)
-        .when(dim, |t| t.opacity(0.5))
-        .child(
-            Icon::empty()
-                .path(agent.icon_path())
-                .size_3()
-                .text_color(agent.tint(cx)),
-        )
+    crate::workspace::agent_tile(agent, cx).when(dim, |t| t.opacity(0.5))
 }
 
 fn meter(id: impl Into<ElementId>, pct: f64, color: Hsla) -> Progress {
