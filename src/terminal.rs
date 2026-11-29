@@ -10,11 +10,13 @@ use alacritty_terminal::{
     tty::{ChildEvent, EventedPty, Pty},
 };
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 pub(crate) use emulator::Emulator;
 use emulator::paint;
 use keys::{button_code, key_bytes, modifier_bits, mouse_report, paste_bytes};
+use links::{HoveredLink, link_at};
 pub use pty::shell;
 pub(crate) use pty::{INBOX_LIMIT, INHERITED, Inbox};
 use pty::{pump, read, spawn, window_size, writer};
@@ -33,6 +35,10 @@ pub struct TerminalView {
     /// Wheel travel not yet worth a whole line.
     scroll_rest: Pixels,
     selecting: bool,
+    pending_link: Option<String>,
+    hovered_link: Option<HoveredLink>,
+    #[cfg(test)]
+    opened_links: Vec<String>,
     /// The last cell a motion report went out for, so moving within a cell sends nothing.
     mouse_cell: Option<(usize, usize)>,
     /// A tmux pane: tmux sizes it from the layout and answers terminal queries itself.
@@ -130,6 +136,10 @@ impl TerminalView {
             scroll_rest: px(0.),
             mouse_cell: None,
             selecting: false,
+            pending_link: None,
+            hovered_link: None,
+            #[cfg(test)]
+            opened_links: Vec::new(),
             tmux,
             waiting: false,
             _reader: reader,
@@ -211,6 +221,57 @@ impl TerminalView {
         (x.min(term.columns() - 1), y.min(term.screen_lines() - 1))
     }
 
+    /// The grid cell under a window position, or `None` when outside the grid.
+    fn grid_cell_at(&self, position: Point<Pixels>) -> Option<GridPoint> {
+        if self.cell.width <= px(0.) || self.cell.height <= px(0.) {
+            return None;
+        }
+        let rel_x = position.x - self.origin.x;
+        let rel_y = position.y - self.origin.y;
+        if rel_x < px(0.) || rel_y < px(0.) {
+            return None;
+        }
+        let term = &self.emulator.term;
+        let col = (rel_x / self.cell.width) as usize;
+        let row = (rel_y / self.cell.height) as usize;
+        if col >= term.columns() || row >= term.screen_lines() {
+            return None;
+        }
+        let line = row as i32 - term.grid().display_offset() as i32;
+        Some(GridPoint::new(Line(line), Column(col)))
+    }
+
+    fn hovered_link(&self, position: Point<Pixels>, modifiers: &Modifiers) -> Option<HoveredLink> {
+        if !link_modifier(modifiers) {
+            return None;
+        }
+        let point = self.grid_cell_at(position)?;
+        link_at(&self.emulator.term, point)
+    }
+
+    fn update_hover(
+        &mut self,
+        position: Point<Pixels>,
+        modifiers: &Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let next = self.hovered_link(position, modifiers);
+        if next != self.hovered_link {
+            self.hovered_link = next;
+            cx.notify();
+        }
+    }
+
+    fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        #[cfg(not(test))]
+        cx.open_url(url);
+        #[cfg(test)]
+        {
+            let _ = cx;
+            self.opened_links.push(url.to_owned());
+        }
+    }
+
     /// Whether mouse events go to the program; Shift keeps them for local selection.
     fn reports_mouse(&self, modifiers: &Modifiers) -> bool {
         self.emulator.term.mode().intersects(TermMode::MOUSE_MODE) && !modifiers.shift
@@ -232,6 +293,13 @@ impl TerminalView {
     }
 
     fn press_any(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_link = None;
+        if event.button == MouseButton::Left
+            && let Some(link) = self.hovered_link(event.position, &event.modifiers)
+        {
+            self.pending_link = Some(link.url);
+            return;
+        }
         if self.reports_mouse(&event.modifiers) {
             if let Some(button) = button_code(event.button) {
                 self.mouse_cell = Some(self.viewport_cell(event.position));
@@ -243,6 +311,19 @@ impl TerminalView {
     }
 
     fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left
+            && let Some(url) = self.pending_link.take()
+        {
+            if !cx.has_active_drag()
+                && self
+                    .grid_cell_at(event.position)
+                    .and_then(|point| link_at(&self.emulator.term, point))
+                    .is_some_and(|link| link.url == url)
+            {
+                self.open_link(&url, cx);
+            }
+            return;
+        }
         if !cx.has_active_drag()
             && self.reports_mouse(&event.modifiers)
             && let Some(button) = button_code(event.button)
@@ -265,6 +346,10 @@ impl TerminalView {
 
     fn drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if cx.has_active_drag() {
+            return;
+        }
+        self.update_hover(event.position, &event.modifiers, cx);
+        if self.pending_link.is_some() {
             return;
         }
         if self.reports_mouse(&event.modifiers) {
@@ -496,16 +581,33 @@ impl Render for TerminalView {
         let theme = cx.theme();
         let (fg, bg, selected) = (theme.foreground, theme.background, theme.selection);
         self.cell = cell;
+        let hovered = self.hovered_link(window.mouse_position(), &window.modifiers());
+        self.hovered_link = hovered.clone();
         let view = cx.entity();
         let focus = self.focus.clone();
         let tmux = self.tmux;
 
         div()
+            .id(("terminal", cx.entity_id()))
             .size_full()
             .pl(PADDING.width)
             .pt(PADDING.height)
             .bg(bg)
+            .when(hovered.is_some(), |el| el.cursor(CursorStyle::PointingHand))
             .track_focus(&self.focus)
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(|this, is_hovered: &bool, window, cx| {
+                if *is_hovered {
+                    this.update_hover(window.mouse_position(), &window.modifiers(), cx);
+                } else if this.hovered_link.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_modifiers_changed(
+                cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    this.update_hover(window.mouse_position(), &event.modifiers, cx);
+                }),
+            )
             .on_scroll(cx.listener(Self::wheel))
             .on_any_mouse_down(cx.listener(Self::press_any))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
@@ -529,7 +631,8 @@ impl Render for TerminalView {
                             if !tmux {
                                 view.resize(cols, rows, cell);
                             }
-                            view.emulator.frame(fg, bg, selected, focused)
+                            view.emulator
+                                .frame(fg, bg, selected, focused, hovered.as_ref())
                         });
                         paint(frame, bounds.origin, cell, &font, font_size, window, cx);
                         if let Some((row, col)) = hollow {
@@ -572,8 +675,13 @@ pub(crate) fn cell_size(window: &Window, cx: &App) -> Size<Pixels> {
     mono(window, cx).2
 }
 
+fn link_modifier(modifiers: &Modifiers) -> bool {
+    (modifiers.control || modifiers.platform) && !modifiers.shift && !modifiers.alt
+}
+
 mod emulator;
 mod keys;
+mod links;
 mod pty;
 
 #[cfg(test)]
