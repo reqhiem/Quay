@@ -25,6 +25,10 @@ pub fn init(cx: &mut App) {
 /// Asks the workspace to open a file of the current worktree, by absolute path.
 pub struct OpenFile(pub Location);
 
+/// Sent every poll while the window is active, whichever worktree is selected: open files
+/// check themselves against the disk.
+pub struct Tick;
+
 #[derive(Debug, PartialEq)]
 struct Change {
     /// M modified, A added, D deleted, R renamed, ? untracked, U unmerged.
@@ -65,6 +69,7 @@ pub struct FilesPanel {
 }
 
 impl EventEmitter<OpenFile> for FilesPanel {}
+impl EventEmitter<Tick> for FilesPanel {}
 
 impl FilesPanel {
     pub fn new(worktree: Location, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -82,9 +87,13 @@ impl FilesPanel {
             loop {
                 cx.background_executor().timer(POLL).await;
                 // ponytail: remote worktrees load once per selection; ssh every 2 s is too costly.
-                let Ok(path) = this.update_in(cx, |this, window, _| {
+                let Ok(path) = this.update_in(cx, |this, window, cx| {
+                    let active = window.is_window_active();
+                    if active {
+                        cx.emit(Tick);
+                    }
                     let local = this.worktree.host == Host::Local;
-                    (local && window.is_window_active()).then(|| this.worktree.clone())
+                    (local && active).then(|| this.worktree.clone())
                 }) else {
                     break;
                 };

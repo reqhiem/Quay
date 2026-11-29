@@ -3,6 +3,7 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
@@ -17,7 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::files::FilesPanel;
+use crate::files::{FilesPanel, Tick};
 use crate::project::{Host, Location};
 use crate::workspace::HEADER_HEIGHT;
 use crate::worktree;
@@ -261,6 +262,24 @@ impl Fingerprint {
     }
 }
 
+/// What a file looked like on disk: enough to notice that someone else wrote it.
+// ponytail: mtime and size; an edit that keeps the size within the filesystem's timestamp
+// granularity goes unseen. A content hash would catch it, at a reread of every file per poll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Identity {
+    mtime: SystemTime,
+    len: u64,
+}
+
+/// `None` when the file is missing or can't be inspected.
+fn identity(path: &Path) -> Option<Identity> {
+    let meta = fs::metadata(path).ok()?;
+    Some(Identity {
+        mtime: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
+
 pub enum FileEvent {
     Saved,
 }
@@ -276,6 +295,11 @@ pub struct FileView {
     dirty: bool,
     /// The text as loaded or last saved.
     saved: Fingerprint,
+    /// The file on disk as loaded or last saved; `None` while not loaded.
+    disk: Option<Identity>,
+    /// The disk now, when it differs from `disk` and the buffer has unsaved edits or the file
+    /// is gone: shown as a banner. `Some(None)` is a deleted file.
+    stale: Option<Option<Identity>>,
     files: Entity<FilesPanel>,
     focus: FocusHandle,
     _load: Task<()>,
@@ -293,35 +317,36 @@ impl FileView {
         cx: &mut Context<Self>,
     ) -> Self {
         let kind = kind(&file.path);
-        let (body, load) = if kind == Kind::Image && file.host != Host::Local {
-            let notice = "Images on remote hosts can't be previewed yet.";
-            (Body::Notice(notice.into()), Task::ready(()))
+        let body = if kind == Kind::Image && file.host != Host::Local {
+            Body::Notice("Images on remote hosts can't be previewed yet.".into())
         } else if kind == Kind::Image {
-            (Body::Image, Task::ready(()))
+            Body::Image
         } else {
-            let source = file.clone();
-            let read = cx.background_spawn(async move { read(&source) });
-            let load = cx.spawn_in(window, async move |this, cx| {
-                let result = read.await;
-                this.update_in(cx, |this, window, cx| this.loaded(result, window, cx))
-                    .ok();
-            });
-            (Body::Loading, load)
+            Body::Loading
         };
-        // The header shows the file's git status.
+        // The header shows the file's git status; the poll's tick checks the file on disk.
         let status = cx.observe(&files, |_, _, cx| cx.notify());
-        Self {
+        let tick = cx.subscribe_in(&files, window, |this, _, _: &Tick, window, cx| {
+            this.check_disk(window, cx)
+        });
+        let mut this = Self {
             file,
             root,
             kind,
             body,
             dirty: false,
             saved: Fingerprint::default(),
+            disk: None,
+            stale: None,
             files,
             focus: cx.focus_handle(),
-            _load: load,
-            _subscriptions: vec![status],
+            _load: Task::ready(()),
+            _subscriptions: vec![status, tick],
+        };
+        if matches!(this.body, Body::Loading) {
+            this.load(false, window, cx);
         }
+        this
     }
 
     pub fn file(&self) -> &Location {
@@ -336,12 +361,39 @@ impl FileView {
         self.dirty
     }
 
+    /// Reads the file in the background. Unsaved edits are kept, and flagged, unless `discard`.
+    fn load(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.file.clone();
+        // Stat before reading: a change in between only costs one more reload.
+        let read = cx.background_spawn(async move {
+            let disk = (source.host == Host::Local)
+                .then(|| identity(&source.path))
+                .flatten();
+            (disk, read(&source))
+        });
+        self._load = cx.spawn_in(window, async move |this, cx| {
+            let (disk, result) = read.await;
+            this.update_in(cx, |this, window, cx| {
+                this.loaded(result, disk, discard, window, cx)
+            })
+            .ok();
+        });
+    }
+
     fn loaded(
         &mut self,
         result: Result<String, String>,
+        disk: Option<Identity>,
+        discard: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dirty && !discard {
+            self.stale = Some(disk);
+            return cx.notify();
+        }
+        self.dirty = false;
+        self.stale = None;
         let text = match result {
             Ok(text) => text,
             Err(notice) => {
@@ -349,8 +401,49 @@ impl FileView {
                 return cx.notify();
             }
         };
+        self.disk = disk;
         let crlf = text.contains("\r\n");
-        let preview = self.preview(&text, window, cx);
+        // A reload keeps showing the source, or the rendered view, the user was on.
+        let preview = match &self.body {
+            Body::Text { preview: None, .. } => None,
+            _ => self.preview(&text, window, cx),
+        };
+        let current = match &self.body {
+            Body::Text { editor, .. } => Some(editor.clone()),
+            _ => None,
+        };
+        let editor = match current {
+            Some(editor) => {
+                let focused = editor.focus_handle(cx).is_focused(window);
+                editor.update(cx, |editor, cx| {
+                    let cursor = editor.cursor_position();
+                    editor.set_value(text, window, cx);
+                    // Setting the cursor takes focus, so only when the editor already has it.
+                    // ponytail: the scroll offset isn't public, so a reload scrolls to the top.
+                    if focused {
+                        editor.set_cursor_position(cursor, window, cx);
+                    }
+                });
+                editor
+            }
+            None => self.new_editor(text, preview.is_none(), window, cx),
+        };
+        self.saved = Fingerprint::of(&editor.read(cx).value());
+        self.body = Body::Text {
+            editor,
+            preview,
+            crlf,
+        };
+        cx.notify();
+    }
+
+    fn new_editor(
+        &mut self,
+        text: String,
+        focusable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<EditorState> {
         // An extensionless file (Makefile, Dockerfile) is matched by its name.
         let language = match extension(&self.file.path) {
             ext if ext.is_empty() => self
@@ -365,7 +458,6 @@ impl FileView {
                 .language(language)
                 .default_value(text)
         });
-        self.saved = Fingerprint::of(&editor.read(cx).value());
         self._subscriptions.push(
             cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
                 if !matches!(event, InputEvent::Change) {
@@ -383,15 +475,87 @@ impl FileView {
             }),
         );
         // Keep the keyboard where the user left it: on this tab if it had focus.
-        if preview.is_none() && self.focus.is_focused(window) {
+        if focusable && self.focus.is_focused(window) {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
         }
-        self.body = Body::Text {
-            editor,
-            preview,
-            crlf,
-        };
-        cx.notify();
+        editor
+    }
+
+    /// Compares the file with the disk on every poll: a clean buffer reloads silently, one with
+    /// unsaved edits, or whose file is gone, gets the banner.
+    fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_readonly() || !matches!(self.body, Body::Text { .. }) {
+            return;
+        }
+        let now = identity(&self.file.path);
+        if now == self.disk {
+            if self.stale.take().is_some() {
+                cx.notify();
+            }
+        } else if now.is_some() && !self.dirty {
+            // Also when an undo made a flagged buffer clean again.
+            self.load(false, window, cx);
+        } else if self.stale != Some(now) {
+            self.stale = Some(now);
+            cx.notify();
+        }
+    }
+
+    /// The banner for a file that differs from the disk.
+    fn banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let found = self.stale?;
+        let theme = cx.theme();
+        let warning = theme.warning;
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .px_4()
+                .py_1p5()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(warning.opacity(0.12))
+                .text_xs()
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .size_3p5()
+                        .text_color(warning),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(if found.is_some() {
+                            "Changed on disk"
+                        } else {
+                            "Deleted on disk"
+                        }),
+                )
+                .when(found.is_some(), |row| {
+                    row.child(
+                        Button::new("reload")
+                            .label("Reload")
+                            .outline()
+                            .xsmall()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.load(true, window, cx)),
+                            ),
+                    )
+                })
+                .child(
+                    Button::new("keep-mine")
+                        .label("Keep mine")
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // Acknowledged: the disk's state is now the baseline.
+                            this.disk = found;
+                            this.stale = None;
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     fn preview(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Preview> {
@@ -434,12 +598,15 @@ impl FileView {
         let Body::Text { editor, .. } = &self.body else {
             return Ok(());
         };
-        if !self.dirty {
+        // A clean buffer is written only to recreate a file deleted on disk.
+        if !self.dirty && self.stale != Some(None) {
             return Ok(());
         }
         let text = editor.read(cx).value();
         write_atomic(&self.file.path, text.as_bytes())?;
         self.saved = Fingerprint::of(&text);
+        self.disk = identity(&self.file.path);
+        self.stale = None;
         self.dirty = false;
         cx.emit(FileEvent::Saved);
         cx.notify();
@@ -605,13 +772,14 @@ impl Render for FileView {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::save))
             .child(self.header(cx))
+            .children(self.banner(cx))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Fingerprint, Kind, decode, kind, parse_csv, remote_read, write_atomic};
+    use super::{Fingerprint, Kind, decode, identity, kind, parse_csv, remote_read, write_atomic};
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
@@ -638,6 +806,22 @@ mod tests {
         assert_ne!(saved, Fingerprint::of("fn main() {}"));
         assert_ne!(saved, Fingerprint::of("fn main() {}\r\n"));
         assert_ne!(Fingerprint::of("ab"), Fingerprint::of("ba"));
+    }
+
+    #[test]
+    fn identity_should_change_with_the_file_and_vanish_with_it() {
+        let dir = std::env::temp_dir().join(format!("quay-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let loaded = identity(&file);
+        assert!(loaded.is_some());
+        assert_eq!(identity(&file), loaded);
+        std::fs::write(&file, "bb").unwrap();
+        assert_ne!(identity(&file), loaded);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(identity(&file), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
