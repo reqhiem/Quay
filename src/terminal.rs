@@ -138,21 +138,27 @@ impl Render for TerminalView {
         let cell = size(cell_width, (font_size * 1.3).round());
         let view = cx.entity();
 
-        div().size_full().bg(bg).track_focus(&self.focus).child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, (), window, cx| {
-                    let cols = ((bounds.size.width / cell.width) as usize).max(2);
-                    let rows = ((bounds.size.height / cell.height) as usize).max(1);
-                    let frame = view.update(cx, |view, _| {
-                        view.resize(cols, rows, cell);
-                        view.emulator.frame(fg, bg)
-                    });
-                    paint(frame, bounds.origin, cell, &font, font_size, window, cx);
-                },
+        div()
+            .size_full()
+            .pl_4()
+            .pt_3()
+            .bg(bg)
+            .track_focus(&self.focus)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, cx| {
+                        let cols = ((bounds.size.width / cell.width) as usize).max(2);
+                        let rows = ((bounds.size.height / cell.height) as usize).max(1);
+                        let frame = view.update(cx, |view, _| {
+                            view.resize(cols, rows, cell);
+                            view.emulator.frame(fg, bg)
+                        });
+                        paint(frame, bounds.origin, cell, &font, font_size, window, cx);
+                    },
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
     }
 }
 
