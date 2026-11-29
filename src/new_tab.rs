@@ -327,8 +327,12 @@ impl NewTab {
                         cx.notify();
                     }))
             })
-            // ponytail: neutral placeholder until the designer settles the agent icons.
-            .child(div().size_4().rounded_md().bg(theme.muted))
+            .child(
+                Icon::empty()
+                    .path(agent.icon_path())
+                    .size_4()
+                    .text_color(agent.tint(cx)),
+            )
             .child(
                 div()
                     .text_size(rems(0.8125))
