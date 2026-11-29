@@ -400,6 +400,7 @@ impl TeamsView {
                         .ghost()
                         .xsmall()
                         .ml_auto()
+                        .tooltip("Close pane")
                         .on_click(cx.listener(move |this, _, _, _| {
                             if let Some(client) = &this.client {
                                 client.kill_pane(id);
@@ -544,7 +545,7 @@ impl Render for TeamsView {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::process::Command;
     use std::rc::Rc;
     use std::time::Duration;
@@ -555,6 +556,7 @@ mod tests {
     use gpui_kit::{px, size};
 
     use super::{Metrics, Status, TeamsView, plan};
+    use crate::terminal::TerminalEvent;
     use crate::tmux::{Layout, PaneId, Rect};
 
     /// Whether every container's children tile it as tmux needs: side by side (or stacked) with
@@ -796,5 +798,40 @@ mod tests {
             *seen.borrow(),
             [(None, false), (None, true), (Some(Some(3)), false)]
         );
+    }
+
+    /// The dead lead stays in its pane, and the team reports the exit as a normal pane does.
+    #[test]
+    fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
+        let _app = crate::terminal::tests::one_app_at_a_time();
+        let Some(server) = Server::new("exit") else {
+            eprintln!("tmux not installed; skipping");
+            return;
+        };
+        let command = server.client("sleep 1; exit 3");
+        type Exit = (Option<i32>, usize);
+        let seen: Rc<Cell<Option<Exit>>> = Rc::default();
+        let log = Rc::clone(&seen);
+        gpui_kit::application()
+            .with_windowing(WindowingRequest::Headless)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let (_, team) =
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        cx.new(|cx| TeamsView::new(command, window, cx))
+                    })
+                    .expect("headless window");
+                cx.subscribe(&team, move |team, TerminalEvent::Exited(code), cx| {
+                    log.set(Some((*code, team.read(cx).live_panes())));
+                    cx.quit();
+                })
+                .detach();
+                cx.spawn(async |cx| {
+                    cx.background_executor().timer(Duration::from_secs(6)).await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        assert_eq!(seen.get(), Some((Some(3), 0)));
     }
 }
