@@ -336,11 +336,11 @@ impl Workspace {
         let view = match launch.agent {
             // ponytail: a remote team needs tmux 3.2+ on the host and isn't checked for it.
             Agent::ClaudeTeams => {
-                let command = teams::command(&launch);
+                let command = teams::command(&launch, None);
                 PaneView::Team(cx.new(|cx| TeamsView::new(command, window, cx)))
             }
             _ => PaneView::Terminal(
-                cx.new(|cx| TerminalView::new(launch.cwd(), launch.command(), window, cx)),
+                cx.new(|cx| TerminalView::new(launch.cwd(), launch.command(None), window, cx)),
             ),
         };
         let handle = view.focus_handle(cx);

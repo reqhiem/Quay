@@ -23,13 +23,14 @@ use crate::workspace::{HEADER_HEIGHT, header_bar};
 const SETTLE: Duration = Duration::from_millis(150);
 
 /// The control client for `launch`: a new session, unique to this tab, on Quay's tmux server.
-pub fn command(launch: &Launch) -> Command {
+/// `session_id` starts the lead under that Claude Code session id.
+pub fn command(launch: &Launch, session_id: Option<&str>) -> Command {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let session = format!("quay-{}-{n}", std::process::id());
     let argv = launch
         .agent
-        .tmux_control(&launch.location, &launch.path, &session);
+        .tmux_control(&launch.location, &launch.path, &session, session_id);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     command
