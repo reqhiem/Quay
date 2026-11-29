@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -45,7 +45,8 @@ type OnLaunch = Rc<dyn Fn(Launch, &mut Window, &mut App)>;
 pub type Missing = dyn Fn(&Location, Agent) -> Option<SharedString>;
 
 /// Opens the new-tab dialog for `project`. `choices` are its locations with their worktrees
-/// (a location without worktrees launches in its own path). `missing` is asked per agent
+/// (a location without worktrees launches in its own path); the worktree at `selected`
+/// starts selected. `missing` is asked per agent
 /// when the location changes and when the user presses R; pass `|_, _| None` to allow all.
 /// Enter or "Open tab" closes the dialog, then calls `on_launch`. `missing` runs on the UI
 /// thread, so it must not block (no ssh probe); when Teams is unavailable the dialog shows a
@@ -55,6 +56,7 @@ pub fn open(
     cx: &mut App,
     project: &str,
     choices: Choices,
+    selected: &Path,
     missing: impl Fn(&Location, Agent) -> Option<SharedString> + 'static,
     on_launch: impl Fn(Launch, &mut Window, &mut App) + 'static,
 ) {
@@ -62,7 +64,16 @@ pub fn open(
         return;
     }
     let title: SharedString = format!("New tab in {project}").into();
-    let view = cx.new(|cx| NewTab::new(choices, Rc::new(missing), Rc::new(on_launch), window, cx));
+    let view = cx.new(|cx| {
+        NewTab::new(
+            choices,
+            selected,
+            Rc::new(missing),
+            Rc::new(on_launch),
+            window,
+            cx,
+        )
+    });
     let initial_focus = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
@@ -164,16 +175,29 @@ struct NewTab {
 impl NewTab {
     fn new(
         choices: Choices,
+        selected: &Path,
         missing: Rc<Missing>,
         on_launch: OnLaunch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let first = Some(IndexPath::default());
+        let (l, w) = choices
+            .iter()
+            .enumerate()
+            .find_map(|(l, (_, worktrees))| {
+                worktrees
+                    .iter()
+                    .position(|wt| wt.path == selected)
+                    .map(|w| (l, w))
+            })
+            .unwrap_or_default();
         let locations = choices.iter().map(|(l, _)| location_label(l)).collect();
-        let location = cx.new(|cx| SelectState::new(locations, first, window, cx));
-        let worktree =
-            cx.new(|cx| SelectState::new(worktree_labels(&choices[0]), first, window, cx));
+        let location =
+            cx.new(|cx| SelectState::new(locations, Some(IndexPath::default().row(l)), window, cx));
+        let worktree = cx.new(|cx| {
+            let labels = worktree_labels(&choices[l]);
+            SelectState::new(labels, Some(IndexPath::default().row(w)), window, cx)
+        });
         let on_location = cx.subscribe_in(
             &location,
             window,

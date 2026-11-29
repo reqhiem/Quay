@@ -229,6 +229,7 @@ impl Workspace {
             cx,
             &project,
             choices,
+            &self.cwd,
             |_, _| None,
             move |launch, window, cx| {
                 workspace
