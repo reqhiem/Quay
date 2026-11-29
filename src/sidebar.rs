@@ -247,13 +247,19 @@ impl ProjectsSidebar {
         };
         let (host, location) = (host_name(&state.location.host), state.location.clone());
         let form = cx.new(|cx| NewWorktreeForm::new(host, location, repo, window, cx));
-        cx.subscribe(&form, move |this, _, event: &FormClosed, cx| {
-            this.creating = None;
-            if event.created {
-                this.load(p, l, cx);
-            }
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &form,
+            window,
+            move |this, _, event: &FormClosed, window, cx| {
+                this.creating = None;
+                // Same as the SSH form: refocus or shortcuts go dead once the form's input is gone.
+                this.focus.focus(window, cx);
+                if event.created {
+                    this.load(p, l, cx);
+                }
+                cx.notify();
+            },
+        )
         .detach();
         self.creating = Some((p, l, form));
         cx.notify();
