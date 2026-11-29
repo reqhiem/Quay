@@ -56,6 +56,15 @@ impl Pane {
         }
     }
 
+    /// Whether the live program, or a teammate, rang or asks, whether the user is in it or not.
+    pub(super) fn rang(&self, cx: &App) -> bool {
+        self.exited.is_none()
+            && match &self.view {
+                PaneView::Terminal(view) => view.read(cx).needs_input(),
+                PaneView::Team(team) => team.read(cx).rang(cx),
+            }
+    }
+
     /// How many programs the pane runs: a team counts each of its panes.
     pub(super) fn running(&self, cx: &App) -> usize {
         match (&self.view, self.exited) {
@@ -111,10 +120,12 @@ impl Workspace {
                     cx.subscribe(view, move |this, _, event, cx| {
                         this.pane_exited(id, event, cx)
                     }),
-                    // A background tab isn't painted, so its bell must wake the title bar.
-                    cx.observe(view, move |_, view, cx| {
+                    // A background tab isn't painted, so its bell must wake the title bar, and
+                    // the sidebar for a hidden worktree.
+                    cx.observe(view, move |this, view, cx| {
                         let now = view.read(cx).needs_input();
                         if std::mem::replace(&mut rang, now) != now {
+                            this.sync_sidebar(cx);
                             cx.notify();
                         }
                     }),
@@ -126,7 +137,7 @@ impl Workspace {
                 }),
                 // Teammates come and go.
                 cx.observe(view, |this, _, cx| {
-                    this.sync_agents(cx);
+                    this.sync_sidebar(cx);
                     cx.notify();
                 }),
             ]),
@@ -208,7 +219,7 @@ impl Workspace {
             return;
         };
         pane.exited = Some(*code);
-        self.sync_agents(cx);
+        self.sync_sidebar(cx);
         cx.notify();
     }
 
@@ -225,7 +236,7 @@ impl Workspace {
         if let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) {
             tab.panes.insert(id, pane);
         }
-        self.sync_agents(cx);
+        self.sync_sidebar(cx);
         cx.notify();
     }
 
@@ -298,16 +309,32 @@ impl Workspace {
         format!("{here}{context} · Σ {}", usage::short(total))
     }
 
-    /// Tells the sidebar which agents run in which worktree.
-    // ponytail: paths only, so a remote worktree at the same path as a local one shares its agents.
-    pub(super) fn sync_agents(&self, cx: &mut Context<Self>) {
-        let agents = self
-            .live_panes(cx)
-            .flat_map(|(pane, n)| {
-                std::iter::repeat_n((pane.launch.path.clone(), pane.launch.agent), n)
+    /// Tells the sidebar what runs in each worktree, how many tabs it has, and whether a
+    /// hidden one waits for the user; the shown worktree's tabs say that themselves.
+    pub(super) fn sync_sidebar(&self, cx: &mut Context<Self>) {
+        let status = self
+            .sets
+            .iter()
+            .map(|(key, set)| {
+                let panes = || {
+                    set.tabs
+                        .iter()
+                        .filter_map(Tab::panes)
+                        .flat_map(|tab| tab.panes.values())
+                };
+                let agents = panes()
+                    .flat_map(|pane| std::iter::repeat_n(pane.launch.agent, pane.running(cx)))
+                    .collect();
+                let waiting = self.current.as_ref() != Some(key) && panes().any(|p| p.rang(cx));
+                let status = WorktreeStatus {
+                    agents,
+                    tabs: set.tabs.len(),
+                    waiting,
+                };
+                (key.clone(), status)
             })
             .collect();
         self.sidebar
-            .update(cx, |sidebar, cx| sidebar.set_agents(agents, cx));
+            .update(cx, |sidebar, cx| sidebar.set_status(status, cx));
     }
 }

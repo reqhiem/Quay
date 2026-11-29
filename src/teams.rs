@@ -231,7 +231,7 @@ impl TeamsView {
 
     /// Whether a running pane rang the bell, or a hook said it asks, and the user hasn't
     /// answered since, shown or not.
-    fn rang(&self, cx: &App) -> bool {
+    pub(crate) fn rang(&self, cx: &App) -> bool {
         self.panes.iter().any(|pane| {
             let info = self.info.iter().find(|i| i.id == pane.id);
             let dead = info.is_some_and(|i| i.exit.is_some());

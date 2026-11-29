@@ -148,7 +148,7 @@ impl Workspace {
             focused: id,
         }));
         set.activate(set.tabs.len() - 1);
-        self.sync_agents(cx);
+        self.sync_sidebar(cx);
         cx.notify();
     }
 
@@ -173,7 +173,7 @@ impl Workspace {
         tab.panes.insert(id, pane);
         tab.splits.insert(id, cx.new(|_| ResizableState::default()));
         tab.focused = id;
-        self.sync_agents(cx);
+        self.sync_sidebar(cx);
         cx.notify();
     }
 
@@ -218,6 +218,8 @@ impl Workspace {
         }));
         set.activate(set.tabs.len() - 1);
         self.focus_active(window, cx);
+        // File tabs count too: they block removing the worktree under an unsaved editor.
+        self.sync_sidebar(cx);
     }
 
     pub(super) fn new_tab_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -287,6 +289,7 @@ impl Workspace {
         }
         self.current = worktree;
         self.focus_active(window, cx);
+        self.sync_sidebar(cx);
     }
 
     pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -351,7 +354,7 @@ impl Workspace {
         if let Some(set) = self.sets.get_mut(&key) {
             set.remove(ix);
         }
-        self.sync_agents(cx);
+        self.sync_sidebar(cx);
         if self.current.as_ref() == Some(&key) {
             self.focus_active(window, cx);
         }
@@ -415,7 +418,7 @@ impl Workspace {
         }
         tab.layout = layout;
         tab.panes.remove(&closing);
-        self.sync_agents(cx);
+        self.sync_sidebar(cx);
         if self.current.as_ref() == Some(&key) {
             self.focus_active(window, cx);
         }

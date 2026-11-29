@@ -1,10 +1,11 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
@@ -41,6 +42,41 @@ use remove::{Confirmed, LocationDialog, RemoveDialog, Removed};
 /// A location whose worktrees can't be listed is selectable as its own worktree.
 pub struct WorktreeSelected(pub Option<Location>);
 
+/// What runs in one worktree, as the workspace last reported it.
+#[derive(Clone, Default, PartialEq)]
+pub struct WorktreeStatus {
+    /// One entry per running program.
+    pub agents: Vec<Agent>,
+    pub tabs: usize,
+    /// A program in a worktree that isn't shown waits for the user.
+    pub waiting: bool,
+}
+
+/// The status of `location`'s listed worktrees and of the location itself.
+fn location_status<'a>(
+    status: &'a HashMap<Location, WorktreeStatus>,
+    location: &'a Location,
+    worktrees: &'a [Worktree],
+) -> impl Iterator<Item = &'a WorktreeStatus> {
+    // Iterating the reports counts the location once when it is also its main worktree.
+    status
+        .iter()
+        .filter(move |(key, _)| {
+            key.host == location.host
+                && (key.path == location.path || worktrees.iter().any(|w| w.path == key.path))
+        })
+        .map(|(_, status)| status)
+}
+
+/// "1 tab", "3 tabs".
+fn tabs_phrase(n: usize) -> String {
+    if n == 1 {
+        "1 tab".into()
+    } else {
+        format!("{n} tabs")
+    }
+}
+
 enum Load {
     Loading,
     Loaded(Vec<Worktree>),
@@ -65,7 +101,7 @@ pub struct ProjectsSidebar {
     creating: Option<(usize, usize, Entity<NewWorktreeForm>)>,
     /// The open "add SSH location" form with the project it belongs to; `None` makes a new one.
     adding_ssh: Option<(Option<usize>, Entity<AddSshForm>)>,
-    agents: Vec<(PathBuf, Agent)>,
+    status: HashMap<Location, WorktreeStatus>,
     /// Takes focus when a form closes, so app shortcuts keep working.
     focus: FocusHandle,
 }
@@ -80,7 +116,7 @@ impl ProjectsSidebar {
             selected: None,
             creating: None,
             adding_ssh: None,
-            agents: Vec::new(),
+            status: HashMap::new(),
         };
         for project in projects {
             this.push_project(project, cx);
@@ -160,10 +196,27 @@ impl ProjectsSidebar {
         .detach();
     }
 
-    /// The agents running in each worktree, one entry per pane.
-    pub fn set_agents(&mut self, agents: Vec<(PathBuf, Agent)>, cx: &mut Context<Self>) {
-        self.agents = agents;
-        cx.notify();
+    pub fn set_status(
+        &mut self,
+        status: HashMap<Location, WorktreeStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.status != status {
+            self.status = status;
+            cx.notify();
+        }
+    }
+
+    /// Open tabs in location `l` of project `p`, its worktrees' included.
+    fn location_tabs(&self, p: usize, l: usize) -> usize {
+        let state = &self.projects[p].locations[l];
+        let worktrees = match &state.worktrees {
+            Load::Loaded(list) => list.as_slice(),
+            _ => &[],
+        };
+        location_status(&self.status, &state.location, worktrees)
+            .map(|s| s.tabs)
+            .sum()
     }
 
     /// The loaded worktree `key` names, in any project.
@@ -345,6 +398,7 @@ impl ProjectsSidebar {
             &project.name,
         );
         let last = project.locations.len() == 1;
+        let tabs = self.location_tabs(p, l);
         let (title, action, body): (SharedString, _, _) = if last {
             (
                 format!("Remove project {name}?").into(),
@@ -363,6 +417,7 @@ impl ProjectsSidebar {
         let dialog = cx.new(|cx| LocationDialog {
             focus: cx.focus_handle(),
             body: body.into(),
+            tabs,
         });
         cx.subscribe(&dialog, move |this, _, _: &Confirmed, cx| {
             this.drop_location(p, l, cx)
@@ -393,11 +448,15 @@ impl ProjectsSidebar {
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(Button::new("remove").danger().label(action).on_click(
-                            move |_, window, cx| {
-                                confirm.update(cx, |dialog, cx| dialog.confirm(window, cx))
-                            },
-                        )),
+                        .child(
+                            Button::new("remove")
+                                .danger()
+                                .label(action)
+                                .disabled(tabs > 0)
+                                .on_click(move |_, window, cx| {
+                                    confirm.update(cx, |dialog, cx| dialog.confirm(window, cx))
+                                }),
+                        ),
                 )
         });
     }
@@ -482,8 +541,10 @@ impl ProjectsSidebar {
             host: location.host.clone(),
             path: worktree.path.clone(),
         };
+        let tabs = self.status.get(&selected).map_or(0, |s| s.tabs);
         let dialog = cx.new(|cx| RemoveDialog {
             focus: cx.focus_handle(),
+            tabs,
             force: changes.unwrap_or(0) > 0,
             changes: changes.unwrap_or(0),
             host,
@@ -538,6 +599,7 @@ impl ProjectsSidebar {
                             Button::new("remove")
                                 .danger()
                                 .label("Remove worktree")
+                                .disabled(tabs > 0)
                                 .on_click(move |_, window, cx| {
                                     remove.update(cx, |dialog, cx| dialog.remove(window, cx))
                                 }),
@@ -551,4 +613,37 @@ fn worktree_label(w: &Worktree) -> String {
     w.branch
         .clone()
         .unwrap_or_else(|| w.head.chars().take(7).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Host, Location, Worktree, WorktreeStatus, location_status};
+    use std::collections::HashMap;
+
+    #[test]
+    fn location_status_should_count_a_location_that_is_its_own_main_worktree_once() {
+        let at = |path: &str| Location {
+            host: Host::Local,
+            path: path.into(),
+        };
+        let tabs = |tabs| WorktreeStatus {
+            tabs,
+            ..WorktreeStatus::default()
+        };
+        let worktree = |path: &str| Worktree {
+            path: path.into(),
+            branch: None,
+            head: String::new(),
+        };
+        let status = HashMap::from([
+            (at("/repo"), tabs(2)),
+            (at("/repo-wt"), tabs(1)),
+            (at("/other"), tabs(5)),
+        ]);
+        let listed = [worktree("/repo"), worktree("/repo-wt")];
+        let total: usize = location_status(&status, &at("/repo"), &listed)
+            .map(|s| s.tabs)
+            .sum();
+        assert_eq!(total, 3);
+    }
 }

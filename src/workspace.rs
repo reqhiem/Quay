@@ -28,7 +28,7 @@ use crate::history::History;
 use crate::new_tab::{self, Launch};
 use crate::project::{self, Host, Location};
 use crate::quota::QuotaSummary;
-use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
+use crate::sidebar::{ProjectsSidebar, WorktreeSelected, WorktreeStatus};
 use crate::teams::{self, Status, TeamsView};
 use crate::terminal::{TerminalEvent, TerminalView};
 use crate::usage::{self, Tracker, Usage};

@@ -62,18 +62,32 @@ fn actionable(row: Stateful<Div>, selected: bool, cx: &App) -> Stateful<Div> {
         .focus_visible(move |s| s.border_color(ring))
 }
 
-/// What is running in a worktree: each agent type once, in picker order, with its pane count.
-fn agent_counts(agents: &[(PathBuf, Agent)], path: &Path) -> Vec<(Agent, usize)> {
+/// What is running in a worktree: each agent type once, in picker order, with its count.
+fn agent_counts(agents: &[Agent]) -> Vec<(Agent, usize)> {
     Agent::ALL
         .into_iter()
         .filter_map(|agent| {
-            let n = agents
-                .iter()
-                .filter(|(p, a)| p == path && *a == agent)
-                .count();
+            let n = agents.iter().filter(|a| **a == agent).count();
             (n > 0).then_some((agent, n))
         })
         .collect()
+}
+
+/// A collapsed project's summary, e.g. "1 needs input · 2 running"; `None` when idle.
+fn project_meta<'a>(statuses: impl Iterator<Item = &'a WorktreeStatus>) -> Option<(String, bool)> {
+    let (mut waiting, mut running) = (0, 0);
+    for status in statuses {
+        waiting += usize::from(status.waiting);
+        running += status.agents.len();
+    }
+    let parts: Vec<String> = [
+        (waiting > 0).then(|| format!("{waiting} needs input")),
+        (running > 0).then(|| format!("{running} running")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| (parts.join(" · "), waiting > 0))
 }
 
 /// The agent's 16px tile with its 12px glyph, and how many are running.
@@ -97,6 +111,40 @@ fn agent_badge(id: String, agent: Agent, count: usize, cx: &App) -> Stateful<Div
         )
         .child(div().text_xs().child(count.to_string()))
         .tooltip(move |window, cx| Tooltip::new(agent.label()).build(window, cx))
+}
+
+impl ProjectsSidebar {
+    /// The agent badges of worktree `key`, then "needs input" while a hidden program waits.
+    fn status_badges(&self, key: &Location, cx: &App) -> Vec<AnyElement> {
+        let Some(status) = self.status.get(key) else {
+            return Vec::new();
+        };
+        let mut badges: Vec<AnyElement> = agent_counts(&status.agents)
+            .into_iter()
+            .map(|(agent, n)| {
+                let id = format!(
+                    "agent:{}:{}:{agent:?}",
+                    host_key(&key.host),
+                    key.path.display()
+                );
+                agent_badge(id, agent, n, cx).into_any_element()
+            })
+            .collect();
+        if status.waiting {
+            let warning = cx.theme().warning;
+            badges.push(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(warning)
+                    .child(div().size_1p5().rounded_full().bg(warning))
+                    .child("needs input")
+                    .into_any_element(),
+            );
+        }
+        badges
+    }
 }
 
 fn note(text: String, color: Hsla) -> Div {
@@ -146,6 +194,28 @@ impl Render for ProjectsSidebar {
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .child(project.name.clone()),
+                )
+                .when_some(
+                    (!project.expanded)
+                        .then(|| {
+                            project_meta(project.locations.iter().flat_map(|state| {
+                                let worktrees = match &state.worktrees {
+                                    Load::Loaded(list) => list.as_slice(),
+                                    _ => &[],
+                                };
+                                location_status(&self.status, &state.location, worktrees)
+                            }))
+                        })
+                        .flatten(),
+                    |row, (meta, waiting)| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(if waiting { theme.warning } else { muted })
+                                .child(meta),
+                        )
+                    },
                 )
                 .child(
                     Button::new(ElementId::from(format!("add-ssh:{}", project.name)))
@@ -208,6 +278,7 @@ impl Render for ProjectsSidebar {
                                 .text_color(muted)
                                 .child(display_path(loc)),
                         )
+                        .when(own, |row| row.children(self.status_badges(loc, cx)))
                         .child(
                             Button::new(ElementId::from(format!("new-worktree:{loc_id}")))
                                 .ghost()
@@ -269,23 +340,12 @@ impl Render for ProjectsSidebar {
                                 )
                                 .role(Role::Button)
                                 .aria_label(worktree_label(w))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select(Some(key.clone()), cx)
-                                }))
                                 .child(Icon::new(IconName::GitBranch).size_4().text_color(muted))
                                 .child(div().flex_1().min_w_0().truncate().child(worktree_label(w)))
-                                .children(
-                                    agent_counts(&self.agents, &w.path).into_iter().map(
-                                        |(agent, n)| {
-                                            let id = format!(
-                                                "agent:{}:{}:{agent:?}",
-                                                host_key(&loc.host),
-                                                w.path.display()
-                                            );
-                                            agent_badge(id, agent, n, cx)
-                                        },
-                                    ),
-                                );
+                                .children(self.status_badges(&key, cx))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.select(Some(key.clone()), cx),
+                                ));
                             rows.push(if removable {
                                 let (sidebar, w) = (cx.entity().downgrade(), w.clone());
                                 item.context_menu(move |menu, _, _| {
@@ -371,23 +431,36 @@ impl Render for ProjectsSidebar {
 
 #[cfg(test)]
 mod tests {
-    use super::{Agent, agent_counts};
-    use std::path::{Path, PathBuf};
+    use super::{Agent, WorktreeStatus, agent_counts, project_meta};
 
     #[test]
-    fn agent_counts_should_group_one_path_in_picker_order() {
-        let at = |p: &str, a| (PathBuf::from(p), a);
-        let agents = [
-            at("/a", Agent::Codex),
-            at("/a", Agent::ClaudeCode),
-            at("/b", Agent::Shell),
-            at("/a", Agent::Codex),
-            at("/a/sub", Agent::Shell),
-        ];
+    fn agent_counts_should_group_in_picker_order() {
+        let agents = [Agent::Codex, Agent::ClaudeCode, Agent::Codex];
         assert_eq!(
-            agent_counts(&agents, Path::new("/a")),
+            agent_counts(&agents),
             [(Agent::ClaudeCode, 1), (Agent::Codex, 2)]
         );
-        assert!(agent_counts(&agents, Path::new("/c")).is_empty());
+    }
+
+    #[test]
+    fn project_meta_should_count_waiting_worktrees_and_running_programs() {
+        let status = |agents: Vec<Agent>, waiting| WorktreeStatus {
+            agents,
+            tabs: 1,
+            waiting,
+        };
+        let statuses = [
+            status(vec![Agent::Codex], true),
+            status(vec![Agent::Shell, Agent::ClaudeCode], false),
+        ];
+        assert_eq!(
+            project_meta(statuses.iter()),
+            Some(("1 needs input · 3 running".into(), true))
+        );
+    }
+
+    #[test]
+    fn project_meta_should_be_none_when_idle() {
+        assert_eq!(project_meta(std::iter::empty()), None);
     }
 }

@@ -5,6 +5,8 @@ pub(super) struct Removed;
 /// Body of the remove confirmation: what is deleted, what is lost, and the branch option.
 pub(super) struct RemoveDialog {
     pub(super) focus: FocusHandle,
+    /// Open tabs in the worktree; any blocks the removal.
+    pub(super) tabs: usize,
     pub(super) host: String,
     pub(super) location: Location,
     pub(super) path: PathBuf,
@@ -21,7 +23,8 @@ impl EventEmitter<Removed> for RemoveDialog {}
 
 impl RemoveDialog {
     pub(super) fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        // Ctrl+Enter reaches here past the disabled button.
+        if self.busy || self.tabs > 0 {
             return;
         }
         self.busy = true;
@@ -85,7 +88,13 @@ impl Render for RemoveDialog {
                         ),
                     }),
             )
-            .when(n > 0, |this| {
+            .when(self.tabs > 0, |this| {
+                this.child(Alert::info(
+                    "close-tabs",
+                    format!("Close the {} in this worktree first.", tabs_phrase(self.tabs)),
+                ))
+            })
+            .when(self.tabs == 0 && n > 0, |this| {
                 this.child(Alert::warning(
                     "uncommitted",
                     format!(
@@ -96,7 +105,7 @@ impl Render for RemoveDialog {
                 ))
             })
             .children(self.error.clone().map(|e| Alert::error("remove-error", e)))
-            .children(self.branch.clone().map(|branch| {
+            .children(self.branch.clone().filter(|_| self.tabs == 0).map(|branch| {
                 Checkbox::new("delete-branch")
                     .checked(self.delete_branch)
                     .label(format!("Also delete branch {branch} on {}", self.host))
@@ -114,12 +123,18 @@ pub(super) struct Confirmed;
 pub(super) struct LocationDialog {
     pub(super) focus: FocusHandle,
     pub(super) body: SharedString,
+    /// Open tabs in the location's worktrees; any blocks the removal.
+    pub(super) tabs: usize,
 }
 
 impl EventEmitter<Confirmed> for LocationDialog {}
 
 impl LocationDialog {
     pub(super) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Ctrl+Enter reaches here past the disabled button.
+        if self.tabs > 0 {
+            return;
+        }
         cx.emit(Confirmed);
         window.close_dialog(cx);
     }
@@ -127,10 +142,23 @@ impl LocationDialog {
 
 impl Render for LocationDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        v_flex()
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ConfirmRemove, window, cx| this.confirm(window, cx)))
-            .text_color(cx.theme().muted_foreground)
-            .child(self.body.clone())
+            .gap_3()
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.body.clone()),
+            )
+            .when(self.tabs > 0, |this| {
+                this.child(Alert::info(
+                    "close-tabs",
+                    format!(
+                        "Close the {} in this location first.",
+                        tabs_phrase(self.tabs)
+                    ),
+                ))
+            })
     }
 }
