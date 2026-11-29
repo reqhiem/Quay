@@ -267,7 +267,7 @@ impl Fingerprint {
 
 /// What a file looked like on disk: enough to notice that someone else wrote it.
 // ponytail: mtime and size; an edit that keeps the size within the filesystem's timestamp
-// granularity goes unseen. A content hash would catch it, at a reread of every file per poll.
+// granularity goes unseen. A content hash would catch it, at a reread of every file per tick.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Identity {
     mtime: SystemTime,
@@ -425,7 +425,7 @@ impl FileView {
         } else {
             Body::Loading
         };
-        // The header shows the file's git status; the poll's tick checks the file on disk.
+        // The header shows the file's git status; the files panel's tick checks the file on disk.
         let status = cx.observe(&files, |_, _, cx| cx.notify());
         let tick = cx.subscribe_in(&files, window, |this, _, _: &Tick, window, cx| {
             this.check_disk(window, cx)
@@ -590,7 +590,7 @@ impl FileView {
         editor
     }
 
-    /// Compares the file with the disk on every poll: a clean buffer reloads silently, one with
+    /// Compares the file with the disk on every tick: a clean buffer reloads silently, one with
     /// unsaved edits, or whose file is gone, gets the banner.
     fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_readonly() || !matches!(self.body, Body::Text { .. }) {
