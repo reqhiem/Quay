@@ -581,6 +581,8 @@ impl ProjectsSidebar {
             this.load(listed.clone(), cx);
         })
         .detach();
+        // As in remove_location: the menu that asked is gone, so Cancel must not return there.
+        self.focus.focus(window, cx);
         // Enter must never remove: it cancels, and only the button or Ctrl+Enter removes.
         let initial_focus = Cell::new(true);
         window.open_dialog(cx, move |modal, window, cx| {

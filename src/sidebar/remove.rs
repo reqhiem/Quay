@@ -43,8 +43,10 @@ impl RemoveDialog {
                 this.busy = false;
                 match result {
                     Ok(branch_error) => {
-                        cx.emit(Removed);
+                        // Close first: closing restores the focus saved at open, which would
+                        // undo the focus a switch to another worktree gives its tab.
                         window.close_dialog(cx);
+                        cx.emit(Removed);
                         if let Some(e) = branch_error {
                             let message = format!(
                                 "Removed the worktree, but couldn't delete its branch: {e}"
@@ -135,8 +137,9 @@ impl LocationDialog {
         if self.tabs > 0 {
             return;
         }
-        cx.emit(Confirmed);
+        // Close first, as in RemoveDialog::remove.
         window.close_dialog(cx);
+        cx.emit(Confirmed);
     }
 }
 
