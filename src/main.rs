@@ -6,6 +6,8 @@ mod project;
 mod sidebar;
 mod terminal;
 mod theme;
+#[cfg(test)]
+mod tmux;
 mod workspace;
 mod worktree;
 
