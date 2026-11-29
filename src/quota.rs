@@ -137,11 +137,11 @@ fn until(secs: u64) -> String {
 /// Blocking; every source is local or bounded by a timeout.
 fn fetch() -> Readings {
     let nonempty = |l: Option<Vec<Limit>>| l.filter(|l| !l.is_empty());
-    [
-        nonempty(claude()),
-        nonempty(codex()),
-        nonempty(antigravity()),
-    ]
+    // In parallel, so a slow agy delays the first paint by its own time, not the sum.
+    thread::scope(|s| {
+        let [claude, codex, agy] = [claude, codex, antigravity].map(|f| s.spawn(f));
+        [claude, codex, agy].map(|h| nonempty(h.join().ok().flatten()))
+    })
 }
 
 fn home() -> Option<PathBuf> {
