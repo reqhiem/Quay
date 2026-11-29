@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::DropdownMenu as _,
@@ -23,6 +23,7 @@ use gpui_kit::*;
 use crate::agent::Agent;
 use crate::editor::{self, Choice, FileEvent, FileView, confirm};
 use crate::files::{self, FilesPanel, OpenFile};
+use crate::history::History;
 use crate::new_tab::{self, Launch};
 use crate::project::{self, Host, Location, Project};
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
@@ -184,6 +185,8 @@ impl Pane {
 }
 
 struct PaneTab {
+    /// Stable across reordering and closes, unlike an index; keys the history.
+    id: usize,
     /// The agent the tab was opened with; names the tab.
     agent: Agent,
     layout: Layout,
@@ -202,6 +205,7 @@ impl PaneTab {
 }
 
 struct FileTab {
+    id: usize,
     view: Entity<FileView>,
     _subscriptions: Vec<Subscription>,
 }
@@ -213,6 +217,13 @@ enum Tab {
 }
 
 impl Tab {
+    fn id(&self) -> usize {
+        match self {
+            Tab::Panes(tab) => tab.id,
+            Tab::File(tab) => tab.id,
+        }
+    }
+
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match self {
             Tab::Panes(tab) => tab.focus_handle(cx),
@@ -240,6 +251,7 @@ pub struct Workspace {
     files: Entity<FilesPanel>,
     tabs: Vec<Tab>,
     active: usize,
+    history: History<usize>,
     next_pane: PaneId,
     /// The worktree selected in the sidebar; new tabs and splits open here.
     // ponytail: local worktrees only; a remote selection keeps the last local one.
@@ -296,6 +308,7 @@ impl Workspace {
             files,
             tabs: Vec::new(),
             active: 0,
+            history: History::default(),
             next_pane: 0,
             cwd,
             sidebar_open: true,
@@ -464,14 +477,16 @@ impl Workspace {
         let agent = launch.agent;
         let id = self.next_pane_id();
         let pane = self.new_pane(id, launch, window, cx);
+        let tab_id = self.next_pane_id();
         self.tabs.push(Tab::Panes(PaneTab {
+            id: tab_id,
             agent,
             layout: Layout::Pane(id),
             panes: HashMap::from([(id, pane)]),
             splits: HashMap::new(),
             focused: id,
         }));
-        self.active = self.tabs.len() - 1;
+        self.activate(self.tabs.len() - 1, cx);
         self.sync_agents(cx);
         cx.notify();
     }
@@ -518,11 +533,13 @@ impl Workspace {
         let saved = cx.subscribe(&view, |this, _, FileEvent::Saved, cx| {
             this.files.update(cx, |files, cx| files.refresh(cx))
         });
+        let id = self.next_pane_id();
         self.tabs.push(Tab::File(FileTab {
+            id,
             view,
             _subscriptions: vec![dirty, saved],
         }));
-        self.active = self.tabs.len() - 1;
+        self.activate(self.tabs.len() - 1, cx);
         self.focus_active(window, cx);
     }
 
@@ -586,7 +603,36 @@ impl Workspace {
 
     fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
-            self.active = ix;
+            self.activate(ix, cx);
+            self.focus_active(window, cx);
+        }
+    }
+
+    /// Makes tab `ix` the active one: records it in the history and points the files panel
+    /// at its worktree, remote or not.
+    fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.active = ix;
+        self.history.visit(self.tabs[ix].id());
+        if let Some(tab) = self.tabs[ix].panes() {
+            let launch = &tab.panes[&tab.focused].launch;
+            let worktree = Location {
+                host: launch.location.host.clone(),
+                path: launch.path.clone(),
+            };
+            self.files
+                .update(cx, |files, cx| files.set_worktree(worktree, cx));
+        }
+    }
+
+    /// Back or forward to the previous or next active tab.
+    fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let id = if back {
+            self.history.back()
+        } else {
+            self.history.forward()
+        };
+        if let Some(ix) = id.and_then(|id| self.tabs.iter().position(|t| t.id() == id)) {
+            self.activate(ix, cx);
             self.focus_active(window, cx);
         }
     }
@@ -726,7 +772,8 @@ impl Workspace {
         if ix >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(ix);
+        let closed = self.tabs.remove(ix).id();
+        self.history.remove(closed);
         // ponytail: closing the last tab opens a fresh shell instead of an empty state.
         if self.tabs.is_empty() {
             self.new_shell_tab(window, cx);
@@ -734,7 +781,7 @@ impl Workspace {
         if ix < self.active {
             self.active -= 1;
         }
-        self.active = self.active.min(self.tabs.len() - 1);
+        self.activate(self.active.min(self.tabs.len() - 1), cx);
         self.sync_agents(cx);
         self.focus_active(window, cx);
     }
@@ -1092,6 +1139,7 @@ impl Workspace {
         let tabs: Vec<_> = (0..self.tabs.len())
             .map(|ix| self.tab(ix, window, cx))
             .collect();
+        let (can_back, can_forward) = (self.history.can_go_back(), self.history.can_go_forward());
         let theme = cx.theme();
         // Figma's toggled fill is the selection colour, not gpui-kit's pressed grey.
         let toggled = theme.list_active;
@@ -1157,6 +1205,23 @@ impl Workspace {
                             .when(self.sidebar_open, |button| button.bg(toggled))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
+                            ),
+                    )
+                    .child(
+                        icon_button("go-back", IconName::ArrowLeft)
+                            .ml_2()
+                            .tooltip("Back")
+                            .disabled(!can_back)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.navigate(true, window, cx)),
+                            ),
+                    )
+                    .child(
+                        icon_button("go-forward", IconName::ArrowRight)
+                            .tooltip("Forward")
+                            .disabled(!can_forward)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.navigate(false, window, cx)),
                             ),
                     )
                     .child(
