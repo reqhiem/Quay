@@ -37,6 +37,52 @@ impl Project {
     }
 }
 
+/// Concrete `Host` aliases from `~/.ssh/config`; empty when there is none.
+pub fn ssh_aliases() -> Vec<String> {
+    std::env::var_os("HOME")
+        .and_then(|home| std::fs::read_to_string(Path::new(&home).join(".ssh/config")).ok())
+        .map_or_else(Vec::new, |text| parse_ssh_aliases(&text))
+}
+
+/// The `Host` names in an ssh config, in file order. Wildcard and negated patterns are skipped.
+// ponytail: `Include`d files are not followed.
+fn parse_ssh_aliases(config: &str) -> Vec<String> {
+    let mut aliases: Vec<String> = Vec::new();
+    for line in config.lines() {
+        let line = line.trim().replace('=', " ");
+        let mut words = line.split_whitespace();
+        if !words.next().is_some_and(|k| k.eq_ignore_ascii_case("host")) {
+            continue;
+        }
+        for alias in words.take_while(|w| !w.starts_with('#')) {
+            let pattern = alias.contains(['*', '?']) || alias.starts_with('!');
+            if !pattern && !aliases.iter().any(|a| a == alias) {
+                aliases.push(alias.to_owned());
+            }
+        }
+    }
+    aliases
+}
+
+/// The SSH location the form describes, or what to fix. `existing` are the project's locations.
+pub fn ssh_location(host: &str, path: &str, existing: &[Location]) -> Result<Location, String> {
+    let (host, path) = (host.trim(), path.trim());
+    if host.is_empty() || host.contains(char::is_whitespace) || host.starts_with('-') {
+        return Err("Enter a host as user@host or an alias from your SSH config.".into());
+    }
+    if !(path.starts_with('/') || path.starts_with('~')) {
+        return Err("Enter the absolute path of the folder on the host.".into());
+    }
+    let location = Location {
+        host: Host::Ssh(host.to_owned()),
+        path: path.into(),
+    };
+    if existing.contains(&location) {
+        return Err(format!("This project already has {host}:{path}."));
+    }
+    Ok(location)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
     pub path: PathBuf,
@@ -118,5 +164,32 @@ mod tests {
         assert!(load_from(&file).is_empty());
         assert!(file.with_extension("json.bak").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ssh_aliases_should_skip_patterns_and_hostname_lines() {
+        let config = "Host *\n  User me\nhost box  dev # note\n\tHostName 1.2.3.4\nHost=eq !not ?x web*\nHost box\n";
+        assert_eq!(parse_ssh_aliases(config), ["box", "dev", "eq"]);
+    }
+
+    #[test]
+    fn ssh_location_should_validate_host_path_and_duplicates() {
+        let at = |host: &str, path: &str| Location {
+            host: Host::Ssh(host.into()),
+            path: path.into(),
+        };
+        assert_eq!(
+            ssh_location(" me@box ", "/srv/app/", &[]),
+            Ok(at("me@box", "/srv/app"))
+        );
+        assert!(ssh_location("", "/srv", &[]).is_err());
+        assert!(ssh_location("a b", "/srv", &[]).is_err());
+        assert!(ssh_location("-oProxyCommand=x", "/srv", &[]).is_err());
+        assert!(ssh_location("box", "", &[]).is_err());
+        assert!(ssh_location("box", "srv/app", &[]).is_err());
+        assert!(ssh_location("box", "~/app", &[]).is_ok());
+        let existing = [at("box", "/srv/app")];
+        assert!(ssh_location("box", "/srv/app/", &existing).is_err());
+        assert!(ssh_location("other", "/srv/app", &existing).is_ok());
     }
 }

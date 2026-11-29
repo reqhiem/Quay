@@ -67,6 +67,8 @@ pub struct ProjectsSidebar {
     selected: Option<(Host, PathBuf)>,
     /// The open "new worktree" form with the (project, location) it belongs to.
     creating: Option<(usize, usize, Entity<NewWorktreeForm>)>,
+    /// The open "add SSH location" form with the project it belongs to.
+    adding_ssh: Option<(usize, Entity<AddSshForm>)>,
     agents: Vec<(PathBuf, Agent)>,
 }
 
@@ -78,6 +80,7 @@ impl ProjectsSidebar {
             projects: Vec::new(),
             selected: None,
             creating: None,
+            adding_ssh: None,
             agents: Vec::new(),
         };
         for project in projects {
@@ -248,6 +251,33 @@ impl ProjectsSidebar {
         })
         .detach();
         self.creating = Some((p, l, form));
+        cx.notify();
+    }
+
+    fn add_ssh_location(&mut self, p: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let project = &mut self.projects[p];
+        project.expanded = true;
+        let existing = project
+            .locations
+            .iter()
+            .map(|l| l.location.clone())
+            .collect();
+        let form = cx.new(|cx| AddSshForm::new(project.name.clone(), existing, window, cx));
+        cx.subscribe(&form, move |this, _, event: &SshFormClosed, cx| {
+            this.adding_ssh = None;
+            if let Some(location) = event.added.clone() {
+                let project = &mut this.projects[p];
+                project.locations.push(LocationState {
+                    location,
+                    worktrees: Load::Loading,
+                });
+                this.load(p, this.projects[p].locations.len() - 1, cx);
+                this.save(cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        self.adding_ssh = Some((p, form));
         cx.notify();
     }
 
@@ -630,6 +660,190 @@ impl Render for NewWorktreeForm {
     }
 }
 
+struct SshFormClosed {
+    /// `None` when the form was cancelled.
+    added: Option<Location>,
+}
+
+/// Inline "add SSH location" form, shown at the end of its project.
+struct AddSshForm {
+    project: String,
+    existing: Vec<Location>,
+    aliases: Vec<String>,
+    host: Entity<InputState>,
+    path: Entity<InputState>,
+    error: Option<String>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl EventEmitter<SshFormClosed> for AddSshForm {}
+
+impl AddSshForm {
+    fn new(
+        project: String,
+        existing: Vec<Location>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let host = cx.new(|cx| InputState::new(window, cx).placeholder("user@host or alias"));
+        let path = cx.new(|cx| InputState::new(window, cx).placeholder("/home/user/project"));
+        host.update(cx, |input, cx| input.focus(window, cx));
+        let path_input = path.clone();
+        let on_host = cx.subscribe_in(
+            &host,
+            window,
+            move |_, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    path_input.update(cx, |input, cx| input.focus(window, cx))
+                }
+                _ => {}
+            },
+        );
+        let on_path = cx.subscribe(&path, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => this.submit(cx),
+            _ => {}
+        });
+        Self {
+            project,
+            existing,
+            aliases: crate::project::ssh_aliases(),
+            host,
+            path,
+            error: None,
+            _subscriptions: [on_host, on_path],
+        }
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        cx.emit(SshFormClosed { added: None });
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let (host, path) = (self.host.read(cx).value(), self.path.read(cx).value());
+        match crate::project::ssh_location(&host, &path, &self.existing) {
+            Ok(location) => cx.emit(SshFormClosed {
+                added: Some(location),
+            }),
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Render for AddSshForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (host, path) = (
+            self.host.read(cx).value().trim().to_owned(),
+            self.path.read(cx).value().trim().to_owned(),
+        );
+        let needle = host.to_lowercase();
+        let suggestions: Vec<String> = self
+            .aliases
+            .iter()
+            .filter(|a| *a != &host && a.to_lowercase().contains(&needle))
+            .take(6)
+            .cloned()
+            .collect();
+        let label = |text: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        let hint = if path.starts_with('~') {
+            "Quay doesn't expand ~ on the host yet. Type the full path.".to_owned()
+        } else if host.is_empty() || path.is_empty() {
+            String::new()
+        } else {
+            format!("{host}:{path}")
+        };
+        v_flex()
+            .gap_2p5()
+            .m_1()
+            .p_2p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.input)
+            .bg(theme.popover)
+            .text_size(rems(0.8125))
+            .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel(cx)))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .child(format!("Add SSH location to {}", self.project)),
+            )
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(label("Host"))
+                    .child(Input::new(&self.host).prefix(Icon::new(IconName::Server).size_3p5()))
+                    .when(!suggestions.is_empty(), |this| {
+                        this.child(h_flex().flex_wrap().gap_1().children(
+                            suggestions.into_iter().map(|alias| {
+                                let value = alias.clone();
+                                Button::new(ElementId::from(format!("ssh-alias:{alias}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(alias)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.host.update(cx, |input, cx| {
+                                            input.set_value(value.clone(), window, cx)
+                                        });
+                                        this.path.update(cx, |input, cx| input.focus(window, cx));
+                                        cx.notify();
+                                    }))
+                            }),
+                        ))
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(label("Path"))
+                    .child(Input::new(&self.path).prefix(Icon::new(IconName::Folder).size_3p5()))
+                    .when(!hint.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .truncate()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(rems(0.6875))
+                                .text_color(theme.muted_foreground)
+                                .child(hint),
+                        )
+                    }),
+            )
+            .children(
+                self.error
+                    .clone()
+                    .map(|e| div().text_xs().text_color(theme.danger).child(e)),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_1p5()
+                    .child(
+                        Button::new("add-ssh-cancel")
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                    )
+                    .child(
+                        Button::new("add-ssh-submit")
+                            .primary()
+                            .label("Add location")
+                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                    ),
+            )
+    }
+}
+
 /// Where a new worktree for `branch` goes: `<repo's parent>/<repo>-wt/<branch>`, slashes flattened.
 fn default_path(repo: &Path, branch: &str) -> PathBuf {
     let name = repo
@@ -739,15 +953,14 @@ fn agent_badge(id: String, agent: Agent, count: usize, cx: &App) -> Stateful<Div
 }
 
 fn note(text: String, color: Hsla) -> Div {
+    // Wraps instead of truncating: an ssh error is the only hint of what to fix.
     div()
-        .h(rems(1.625))
+        .min_h(rems(1.625))
         .pl_8()
         .pr_2()
-        .flex()
-        .items_center()
+        .py_1()
         .text_xs()
         .text_color(color)
-        .truncate()
         .child(text)
 }
 
@@ -784,6 +997,18 @@ impl Render for ProjectsSidebar {
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .child(project.name.clone()),
+                )
+                .child(
+                    Button::new(ElementId::from(format!("add-ssh:{}", project.name)))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Server)
+                        .tooltip("Add SSH location…")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            // Don't also toggle the project row underneath.
+                            cx.stop_propagation();
+                            this.add_ssh_location(p, window, cx)
+                        })),
                 )
                 .into_any_element(),
             );
@@ -905,6 +1130,9 @@ impl Render for ProjectsSidebar {
                 {
                     rows.push(form.clone().into_any_element());
                 }
+            }
+            if let Some((_, form)) = self.adding_ssh.as_ref().filter(|c| c.0 == p) {
+                rows.push(form.clone().into_any_element());
             }
         }
 
