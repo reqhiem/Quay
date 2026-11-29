@@ -331,7 +331,7 @@ impl Workspace {
             ),
         };
         let handle = view.focus_handle(cx);
-        let focus = cx.on_focus_in(&handle, window, move |this, _, cx| {
+        let focus = cx.on_focus_in(&handle, window, move |this, window, cx| {
             if let Some(tab) = this
                 .tabs
                 .iter_mut()
@@ -339,7 +339,9 @@ impl Workspace {
                 .find(|t| t.panes.contains_key(&id))
             {
                 tab.focused = id;
-                cx.notify();
+                // Focus listeners run during the frame that already rendered the old marker;
+                // notify on the next frame, or the border and split buttons wait for input.
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
             }
         });
         let mut subscriptions = vec![focus];
