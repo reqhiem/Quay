@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -5,7 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
     alert::Alert,
-    button::{Button, ButtonVariant, ButtonVariants as _},
+    button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Escape, Input, InputEvent, InputState},
@@ -17,6 +18,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::project::{Host, Location, Project, Worktree};
+
+actions!(sidebar, [RemoveWorktree]);
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("ctrl-enter", RemoveWorktree, None)]);
+}
 use crate::worktree;
 
 /// Emitted when the user picks a worktree. Only local worktrees can be browsed for now,
@@ -207,7 +214,8 @@ impl ProjectsSidebar {
         let name = worktree_label(&worktree);
         let title: SharedString = format!("Remove worktree {name} on {host}?").into();
         let selected = (location.host.clone(), worktree.path.clone());
-        let dialog = cx.new(|_| RemoveDialog {
+        let dialog = cx.new(|cx| RemoveDialog {
+            focus: cx.focus_handle(),
             force: changes.unwrap_or(0) > 0,
             changes: changes.unwrap_or(0),
             host,
@@ -234,21 +242,40 @@ impl ProjectsSidebar {
             this.load(p, l, cx);
         })
         .detach();
-        window.open_alert_dialog(cx, move |alert, window, _| {
-            let (confirm, busy) = (dialog.clone(), dialog.clone());
-            alert
+        // Enter must never remove: it cancels, and only the button or Ctrl+Enter removes.
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |modal, window, cx| {
+            if initial_focus.replace(false) {
+                let focus = dialog.read(cx).focus.clone();
+                focus.focus(window, cx);
+            }
+            let (remove, cancel, busy) = (dialog.clone(), dialog.clone(), dialog.clone());
+            modal
                 .title(title.clone())
-                .confirm()
-                .ok_text("Remove worktree")
-                .ok_variant(ButtonVariant::Danger)
-                .width(rems(30.).to_pixels(window.rem_size()))
-                .on_ok(move |_, window, cx| {
-                    confirm.update(cx, |dialog, cx| dialog.remove(window, cx));
-                    false
-                })
+                .close_button(false)
+                .w(rems(30.).to_pixels(window.rem_size()))
                 // Closing mid-removal would drop the dialog before the sidebar learns of the result.
+                .on_ok(move |_, _, cx| !cancel.read(cx).busy)
                 .on_cancel(move |_, _, cx| !busy.read(cx).busy)
                 .child(dialog.clone())
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("remove")
+                                .danger()
+                                .label("Remove worktree")
+                                .on_click(move |_, window, cx| {
+                                    remove.update(cx, |dialog, cx| dialog.remove(window, cx))
+                                }),
+                        ),
+                )
         });
     }
 }
@@ -263,6 +290,7 @@ struct Removed;
 
 /// Body of the remove confirmation: what is deleted, what is lost, and the branch option.
 struct RemoveDialog {
+    focus: FocusHandle,
     host: String,
     location: Location,
     path: PathBuf,
@@ -325,6 +353,8 @@ impl Render for RemoveDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let n = self.changes;
         v_flex()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &RemoveWorktree, window, cx| this.remove(window, cx)))
             .gap_3()
             .child(
                 div()

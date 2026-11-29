@@ -22,6 +22,7 @@ use crate::terminal::TerminalView;
 actions!(workspace, [NewTab, SplitRight, SplitDown, ClosePane]);
 
 pub fn init(cx: &mut App) {
+    crate::sidebar::init(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-t", NewTab, None),
         KeyBinding::new("ctrl-shift-d", SplitRight, None),
