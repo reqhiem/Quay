@@ -486,6 +486,8 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
         "tab" if held.shift => b"\x1b[Z".to_vec(),
         "tab" => vec![b'\t'],
         "escape" => vec![0x1b],
+        // Ctrl+Shift+letter is left to the app (copy, paste, inspector), as in most terminals.
+        _ if held.control && held.shift => return None,
         _ if held.control => vec![control(key)?],
         _ => keystroke.key_char.clone()?.into_bytes(),
     };
@@ -569,6 +571,7 @@ mod tests {
         };
         assert_eq!(sent("enter", false), Some(b"\r".to_vec()));
         assert_eq!(sent("ctrl-c", false), Some(vec![3]));
+        assert_eq!(sent("ctrl-shift-c", false), None);
         assert_eq!(sent("up", false), Some(b"\x1b[A".to_vec()));
         assert_eq!(sent("up", true), Some(b"\x1bOA".to_vec()));
     }
