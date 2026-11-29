@@ -64,26 +64,41 @@ pub(crate) fn run(location: &Location, args: &[&str]) -> io::Result<String> {
             cmd.arg("-C").arg(&location.path).args(args);
         }
         Host::Ssh(dest) => {
-            cmd = Command::new("ssh");
-            cmd.args([
-                "-o",
-                "BatchMode=yes",
-                // An unreachable host would otherwise hold "Loading…" for the full TCP timeout.
-                "-o",
-                "ConnectTimeout=10",
-                "--",
-                dest,
-                &remote_command(location, args),
-            ]);
+            cmd = ssh(dest, &remote_command(location, args));
         }
     }
     let out = cmd.output()?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(io::Error::other(
-            String::from_utf8_lossy(&out.stderr).trim(),
-        ))
+        Err(io::Error::other(friendly(&String::from_utf8_lossy(
+            &out.stderr,
+        ))))
+    }
+}
+
+/// `ssh` running `remote` on `dest`, never prompting and giving up on an unreachable host.
+pub(crate) fn ssh(dest: &str, remote: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        // An unreachable host would otherwise hold "Loading…" for the full TCP timeout.
+        "-o",
+        "ConnectTimeout=10",
+        "--",
+        dest,
+        remote,
+    ]);
+    cmd
+}
+
+/// git's `fatal: not a git repository …` is noise for a plain folder.
+fn friendly(stderr: &str) -> String {
+    if stderr.contains("not a git repository") {
+        "Not a git repository".into()
+    } else {
+        stderr.trim().into()
     }
 }
 
@@ -139,6 +154,13 @@ fn parse(out: &str) -> Vec<Worktree> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_git_error_is_friendly() {
+        let raw = "fatal: not a git repository (or any parent up to mount point /)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).";
+        assert_eq!(friendly(raw), "Not a git repository");
+        assert_eq!(friendly("  fatal: other\n"), "fatal: other");
+    }
+
     use super::*;
 
     #[test]

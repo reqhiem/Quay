@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Quay
+Comment=Run CLI coding agents side by side
+Exec=quay
+Icon=quay
+Terminal=false
+Categories=Development;
+StartupWMClass=quay

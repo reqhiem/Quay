@@ -661,6 +661,8 @@ impl Render for FilesPanel {
             let path = c.path.clone();
             h_flex()
                 .id(ElementId::from(format!("change:{}", c.path)))
+                .role(Role::Button)
+                .aria_label(c.path.clone())
                 .h(rems(1.625))
                 .px_2()
                 .gap_1p5()
@@ -735,6 +737,8 @@ impl Render for FilesPanel {
                     .child(
                         h_flex()
                             .id("changes-toggle")
+                            .role(Role::Button)
+                            .aria_label("Changes")
                             .h_8()
                             .px_2()
                             .gap_1p5()

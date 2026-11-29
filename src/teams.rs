@@ -23,13 +23,14 @@ use crate::workspace::{HEADER_HEIGHT, header_bar};
 const SETTLE: Duration = Duration::from_millis(150);
 
 /// The control client for `launch`: a new session, unique to this tab, on Quay's tmux server.
-pub fn command(launch: &Launch) -> Command {
+/// `session_id` starts the lead under that Claude Code session id.
+pub fn command(launch: &Launch, session_id: Option<&str>) -> Command {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let session = format!("quay-{}-{n}", std::process::id());
     let argv = launch
         .agent
-        .tmux_control(&launch.location, &launch.path, &session);
+        .tmux_control(&launch.location, &launch.path, &session, session_id);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     command
@@ -151,7 +152,7 @@ pub struct TeamsView {
     error: Option<String>,
     /// In layout order.
     panes: Vec<TeamPane>,
-    /// Window order, the lead first, with each pane's title and exit.
+    /// Window order, the lead first, with each pane's name and exit.
     info: Vec<PaneInfo>,
     /// The layout tmux last confirmed.
     layout: Option<Layout>,
@@ -228,26 +229,23 @@ impl TeamsView {
         }
     }
 
-    /// Whether a running pane rang the bell and the user hasn't answered since, shown or not.
+    /// Whether a running pane rang the bell, or a hook said it asks, and the user hasn't
+    /// answered since, shown or not.
     fn rang(&self, cx: &App) -> bool {
         self.panes.iter().any(|pane| {
-            let dead = self
-                .info
-                .iter()
-                .any(|i| i.id == pane.id && i.exit.is_some());
-            !dead && pane.view.read(cx).needs_input()
+            let info = self.info.iter().find(|i| i.id == pane.id);
+            let dead = info.is_some_and(|i| i.exit.is_some());
+            let asks = info.is_some_and(|i| i.asks);
+            !dead && (asks || pane.view.read(cx).needs_input())
         })
     }
 
     /// What `pane`'s header says: the bell is kept but not shown while the user is in the pane.
     fn status(&self, pane: &TeamPane, window: &Window, cx: &App) -> Status {
-        let exit = self
-            .info
-            .iter()
-            .find(|i| i.id == pane.id)
-            .and_then(|i| i.exit);
+        let info = self.info.iter().find(|i| i.id == pane.id);
+        let (exit, asks) = info.map_or((None, false), |i| (i.exit, i.asks));
         let view = pane.view.read(cx);
-        Status::of(exit, view.needs_input(), view.has_focus(window))
+        Status::of(exit, asks || view.needs_input(), view.has_focus(window))
     }
 
     /// Whether a pane other than the one the user is in asks for them.
@@ -405,7 +403,7 @@ impl TeamsView {
         self.sent = Some((wanted, tries));
     }
 
-    /// The workspace's pane header: "team-lead" or the teammate's pane title. Marked focused only
+    /// The workspace's pane header: "team-lead" or the teammate's name. Marked focused only
     /// while the team holds focus, as the workspace marks only one pane.
     fn header(
         &self,
@@ -419,14 +417,14 @@ impl TeamsView {
         let name = match info {
             // Claude's own name for the lead.
             _ if lead => "team-lead".to_owned(),
-            Some(info) => info.title.clone(),
+            Some(info) => info.name.clone(),
             None => String::new(),
         };
         let exit = info.and_then(|i| i.exit);
         let focused = team_focused && self.focused == Some(pane.id);
         let status = self.status(pane, window, cx);
         let (dot, id) = (status.dot(cx), pane.id);
-        // Teammates name themselves: a long title truncates in a narrow pane.
+        // A long name truncates in a narrow pane.
         let name = div().min_w_0().truncate().child(name);
         header_bar(Agent::ClaudeCode, name, dot, focused, cx)
             .when_some(status.word(), |row, word| {
@@ -461,7 +459,7 @@ impl TeamsView {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Status {
     Running,
-    /// Rang the bell and the user hasn't typed since.
+    /// Rang the bell, or a hook said it asks, and the user hasn't typed since.
     NeedsInput,
     Exited,
     /// Exited with a non-zero code, or killed by a signal.

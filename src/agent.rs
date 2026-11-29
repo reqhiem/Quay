@@ -75,9 +75,21 @@ impl Agent {
             Agent::ClaudeCode => Some("claude"),
             // Runs inside tmux (see `tmux_control`). The env var is in the command because a
             // tmux server that is already running gives new sessions its own environment.
-            Agent::ClaudeTeams => {
-                Some("env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux")
-            }
+            // Claude rings no bell in tmux, so hooks mark the pane waiting on the user
+            // (`tmux::PaneInfo::asks`). They add to the user's own hooks, teammates inherit
+            // them, and each ends in `|| true`: a failing UserPromptSubmit hook blocks the prompt.
+            // No `idle_prompt`: it fires for every teammate idle a minute, waiting on the lead.
+            Agent::ClaudeTeams => Some(concat!(
+                "env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux --settings '",
+                r#"{"hooks":{"#,
+                r#""PermissionRequest":[{"hooks":[{"type":"command","command":"tmux set -p -t $TMUX_PANE @quay_state needs-input || true"}]}],"#,
+                r#""Notification":[{"matcher":"permission_prompt|elicitation_dialog","#,
+                r#""hooks":[{"type":"command","command":"tmux set -p -t $TMUX_PANE @quay_state needs-input || true"}]}],"#,
+                r#""UserPromptSubmit":[{"hooks":[{"type":"command","command":"tmux set -p -u -t $TMUX_PANE @quay_state || true"}]}],"#,
+                r#""PostToolUse":[{"hooks":[{"type":"command","command":"tmux set -p -u -t $TMUX_PANE @quay_state || true"}]}],"#,
+                r#""Stop":[{"hooks":[{"type":"command","command":"tmux set -p -u -t $TMUX_PANE @quay_state || true"}]}]"#,
+                "}}'"
+            )),
             Agent::Codex => Some("codex"),
             Agent::Antigravity => Some("agy"),
             Agent::Shell => None,
@@ -87,15 +99,21 @@ impl Agent {
     /// The argv for a terminal pane, `None` to run the local `$SHELL` in the pane's cwd.
     /// `path` is a path on `location`'s host. Agents run through the login shell so PATH and
     /// version managers apply; the agent exiting ends the pane, which offers Restart.
+    /// `session_id` starts Claude Code under that id, so its log can be found.
     /// ponytail: a remote `~` is not expanded, and the remote login shell must accept `&&`.
-    pub fn command(self, location: &Location, path: &Path) -> Option<Vec<String>> {
+    pub fn command(
+        self,
+        location: &Location,
+        path: &Path,
+        session_id: Option<&str>,
+    ) -> Option<Vec<String>> {
         match &location.host {
-            Host::Local => Some(vec![shell(), "-lic".into(), self.inner()?]),
+            Host::Local => Some(vec![shell(), "-lic".into(), self.inner(session_id)?]),
             Host::Ssh(dest) => {
                 let remote = format!(
                     "cd {} && {}",
                     remote_path(&path.to_string_lossy()),
-                    self.run()
+                    self.run(session_id)
                 );
                 Some(["ssh", "-t", "--", dest, &remote].map(String::from).into())
             }
@@ -106,7 +124,13 @@ impl Agent {
     /// on Quay's own tmux server (`-L quay`), running the agent in `path`; over `ssh -T` for a
     /// remote location. No config file (`-f /dev/null`): a user's hooks or options would fight
     /// the layout and pane handling Quay imposes.
-    pub fn tmux_control(self, location: &Location, path: &Path, session: &str) -> Vec<String> {
+    pub fn tmux_control(
+        self,
+        location: &Location,
+        path: &Path,
+        session: &str,
+        session_id: Option<&str>,
+    ) -> Vec<String> {
         let tmux = ["tmux", "-L", "quay", "-f", "/dev/null", "-C", "new-session"];
         let tmux = tmux
             .into_iter()
@@ -115,7 +139,7 @@ impl Agent {
         let dir = path.to_string_lossy();
         match &location.host {
             Host::Local => {
-                let run = self.command(location, path);
+                let run = self.command(location, path, session_id);
                 let run = run.unwrap_or_else(|| vec![shell(), "-l".into()]);
                 let start = ["-c".into(), dir.into_owned(), "--".into()];
                 tmux.chain(start).chain(run).collect()
@@ -126,7 +150,7 @@ impl Agent {
                     "cd {} && exec {} {}",
                     remote_path(&dir),
                     tmux.join(" "),
-                    quote(&self.run())
+                    quote(&self.run(session_id))
                 );
                 ["ssh", "-T", "--", dest, &remote].map(String::from).into()
             }
@@ -134,13 +158,17 @@ impl Agent {
     }
 
     /// The agent's line, replacing the login shell once PATH is set up.
-    fn inner(self) -> Option<String> {
-        self.line().map(|line| format!("exec {line}"))
+    fn inner(self, session_id: Option<&str>) -> Option<String> {
+        let line = self.line()?;
+        Some(match session_id {
+            Some(id) if self.program() == "claude" => format!("exec {line} --session-id {id}"),
+            _ => format!("exec {line}"),
+        })
     }
 
     /// The agent, or a shell, through the remote login shell.
-    fn run(self) -> String {
-        match self.inner() {
+    fn run(self, session_id: Option<&str>) -> String {
+        match self.inner(session_id) {
             Some(inner) => format!(r#"exec "$SHELL" -lic {}"#, quote(&inner)),
             None => r#"exec "$SHELL" -l"#.into(),
         }
@@ -166,18 +194,18 @@ mod tests {
     #[test]
     fn command_should_run_local_agents_through_the_login_shell() {
         let argv = Agent::Codex
-            .command(&at(Host::Local), Path::new("/w"))
+            .command(&at(Host::Local), Path::new("/w"), None)
             .unwrap();
         assert_eq!(argv[1..], ["-lic", "exec codex"]);
         assert_eq!(
-            Agent::Shell.command(&at(Host::Local), Path::new("/w")),
+            Agent::Shell.command(&at(Host::Local), Path::new("/w"), None),
             None
         );
     }
 
     #[test]
     fn tmux_control_should_start_teams_on_the_quay_socket() {
-        let argv = Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1");
+        let argv = Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1", None);
         assert_eq!(
             argv[..16],
             [
@@ -199,37 +227,76 @@ mod tests {
                 "--"
             ]
         );
+        assert_eq!(argv[17], "-lic");
         assert_eq!(
-            argv[17..],
-            [
-                "-lic",
-                "exec env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux"
-            ]
+            argv[18],
+            format!("exec {}", Agent::ClaudeTeams.line().unwrap())
         );
         let remote = Agent::ClaudeTeams.tmux_control(
             &at(Host::Ssh("me@box".into())),
             Path::new("/srv"),
             "s1",
+            None,
         );
         assert_eq!(remote[..4], ["ssh", "-T", "--", "me@box"]);
+        let line = Agent::ClaudeTeams.line().unwrap();
         assert_eq!(
             remote[4],
-            r#"cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 'exec "$SHELL" -lic '\''exec env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux'\'''"#
+            format!(
+                "cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 {}",
+                quote(&format!(
+                    r#"exec "$SHELL" -lic {}"#,
+                    quote(&format!("exec {line}"))
+                ))
+            )
         );
+    }
+
+    #[test]
+    fn teams_hooks_should_mark_asking_panes_and_never_fail() {
+        let line = Agent::ClaudeTeams.line().unwrap();
+        let json = line
+            .split_once("--settings '")
+            .unwrap()
+            .1
+            .strip_suffix('\'');
+        let settings: serde_json::Value = serde_json::from_str(json.unwrap()).unwrap();
+        let hooks = settings["hooks"].as_object().unwrap();
+        let command = |event: &str| hooks[event][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command("PermissionRequest").ends_with("@quay_state needs-input || true"));
+        assert!(command("Stop").contains(" -u "));
+        assert!(
+            hooks
+                .keys()
+                .all(|event| command(event).ends_with("|| true"))
+        );
+    }
+
+    #[test]
+    fn command_should_pass_the_session_id_to_claude_only() {
+        let local = at(Host::Local);
+        let claude = Agent::ClaudeCode.command(&local, Path::new("/w"), Some("abc"));
+        assert_eq!(claude.unwrap()[2], "exec claude --session-id abc");
+        let teams = Agent::ClaudeTeams.command(&local, Path::new("/w"), Some("abc"));
+        assert!(teams.unwrap()[2].ends_with("}}' --session-id abc"));
+        let codex = Agent::Codex.command(&local, Path::new("/w"), Some("abc"));
+        assert_eq!(codex.unwrap()[2], "exec codex");
     }
 
     #[test]
     fn command_should_quote_the_remote_path_for_ssh() {
         let host = Host::Ssh("me@box".into());
         let argv = Agent::ClaudeCode
-            .command(&at(host.clone()), Path::new("/srv/it's here"))
+            .command(&at(host.clone()), Path::new("/srv/it's here"), None)
             .unwrap();
         assert_eq!(argv[..4], ["ssh", "-t", "--", "me@box"]);
         assert_eq!(
             argv[4],
             r#"cd '/srv/it'\''s here' && exec "$SHELL" -lic 'exec claude'"#
         );
-        let shell = Agent::Shell.command(&at(host), Path::new("/srv")).unwrap();
+        let shell = Agent::Shell
+            .command(&at(host), Path::new("/srv"), None)
+            .unwrap();
         assert_eq!(shell[4], r#"cd '/srv' && exec "$SHELL" -l"#);
     }
 }
