@@ -104,8 +104,8 @@ impl Agent {
 
     /// The argv of a tmux control client (`-C`, on plain pipes) for a new session `session`
     /// on Quay's own tmux server (`-L quay`), running the agent in `path`; over `ssh -T` for a
-    /// remote location. No config file (`-f /dev/null`): a user's hooks or `remain-on-exit`
-    /// would fight the layout Quay imposes.
+    /// remote location. No config file (`-f /dev/null`): a user's hooks or options would fight
+    /// the layout and pane handling Quay imposes.
     pub fn tmux_control(self, location: &Location, path: &Path, session: &str) -> Vec<String> {
         let tmux = ["tmux", "-L", "quay", "-f", "/dev/null", "-C", "new-session"];
         let tmux = tmux
