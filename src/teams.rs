@@ -151,7 +151,7 @@ pub struct TeamsView {
     error: Option<String>,
     /// In layout order.
     panes: Vec<TeamPane>,
-    /// Window order, the lead first, with each pane's title and exit.
+    /// Window order, the lead first, with each pane's name and exit.
     info: Vec<PaneInfo>,
     /// The layout tmux last confirmed.
     layout: Option<Layout>,
@@ -405,7 +405,7 @@ impl TeamsView {
         self.sent = Some((wanted, tries));
     }
 
-    /// The workspace's pane header: "team-lead" or the teammate's pane title. Marked focused only
+    /// The workspace's pane header: "team-lead" or the teammate's name. Marked focused only
     /// while the team holds focus, as the workspace marks only one pane.
     fn header(
         &self,
@@ -419,14 +419,14 @@ impl TeamsView {
         let name = match info {
             // Claude's own name for the lead.
             _ if lead => "team-lead".to_owned(),
-            Some(info) => info.title.clone(),
+            Some(info) => info.name.clone(),
             None => String::new(),
         };
         let exit = info.and_then(|i| i.exit);
         let focused = team_focused && self.focused == Some(pane.id);
         let status = self.status(pane, window, cx);
         let (dot, id) = (status.dot(cx), pane.id);
-        // Teammates name themselves: a long title truncates in a narrow pane.
+        // A long name truncates in a narrow pane.
         let name = div().min_w_0().truncate().child(name);
         header_bar(Agent::ClaudeCode, name, dot, focused, cx)
             .when_some(status.word(), |row, word| {

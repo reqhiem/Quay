@@ -339,8 +339,8 @@ enum Ask {
 #[derive(Debug, PartialEq)]
 pub struct PaneInfo {
     pub id: PaneId,
-    /// A teammate names itself through its title.
-    pub title: String,
+    /// The teammate's `--agent-name`, else its title: Claude titles a pane with its task.
+    pub name: String,
     /// `Some` once the program exited, with its exit code unless a signal killed it.
     pub exit: Option<Option<i32>>,
 }
@@ -356,7 +356,20 @@ pub enum Change {
     Exit,
 }
 
-const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{history_size} #{history_limit} #{pane_title}'";
+const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{history_size} #{history_limit} #{pane_title}\t#{pane_start_command}'";
+
+/// What a pane's header calls it: the `--agent-name` Claude Code started it with, else its title
+/// minus the status glyph Claude puts in front.
+fn pane_name(title: &str, command: &str) -> String {
+    let mut words = command.split_whitespace();
+    let named = words.find(|w| *w == "--agent-name").and(words.next());
+    match named.map(|w| w.trim_matches(['"', '\''])) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => title
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .to_owned(),
+    }
+}
 
 struct Pane {
     inbox: Arc<FairMutex<Inbox>>,
@@ -443,7 +456,7 @@ impl ControlClient {
         shared.send("refresh-client -f pause-after=5");
         // A pane that exits stays, dead, so its exit code can show; closing it is up to the user.
         shared.send("set-option -w remain-on-exit on");
-        // A notification whenever a pane title (a teammate's name) changes or a pane dies.
+        // A notification whenever a pane title changes or a pane dies.
         shared.send("refresh-client -B 'panes::#{P:#{pane_title}#{pane_dead},}'");
         // The first pane may never see a %layout-change, and pane ids are server-wide.
         shared.ask("display-message -p '#{window_layout}'", Ask::Layout);
@@ -641,10 +654,11 @@ impl Shared {
                         let status = fields.next()?.parse().ok();
                         let history: usize = fields.next()?.parse().ok()?;
                         let limit: usize = fields.next()?.parse().ok()?;
-                        let title = fields.next().unwrap_or_default().to_owned();
+                        let (title, command) =
+                            fields.next().unwrap_or_default().split_once('\t')?;
                         let info = PaneInfo {
                             id,
-                            title,
+                            name: pane_name(title, command),
                             exit: dead.then_some(status),
                         };
                         Some((info, history < limit))
@@ -731,6 +745,13 @@ fn repaint(lines: &[Vec<u8>], x: u16, y: u16) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_name_should_prefer_the_agent_name_over_the_title() {
+        let command = "claude --agent-id a@t --agent-name helper --agent-color blue";
+        assert_eq!(pane_name("✳ general-purpose", command), "helper");
+        assert_eq!(pane_name("✳ general-purpose", "sh"), "general-purpose");
+    }
 
     #[test]
     fn recovered_text_drops_tmuxs_dead_line_and_blank_rows() {
@@ -1000,16 +1021,22 @@ mod live {
 
         client.0.send(&format!("split-window -h -t %{lead} sh"));
         client.0.send(&format!("split-window -v -t %{a} sh"));
-        client.0.send(&format!("split-window -h -t %{b} sh"));
-        client.0.send(&format!("select-pane -t %{c} -T researcher"));
+        // As Claude Code starts a teammate, titled with its task.
+        let teammate = "sh -c 'exec sh' x --agent-name researcher --model haiku";
+        client
+            .0
+            .send(&format!("split-window -h -t %{b} {teammate}"));
+        client
+            .0
+            .send(&format!("select-pane -t %{c} -T '✳ Teammate reply'"));
         let (_, panes) = run(&client, &mut emulators, |e, p| {
-            e.len() == 4 && p.iter().any(|i| i.id == c && i.title == "researcher")
+            e.len() == 4 && p.iter().any(|i| i.id == c && i.name == "researcher")
         });
         assert_eq!(emulators.len(), 4);
         let order: Vec<PaneId> = panes.iter().map(|i| i.id).collect();
         assert_eq!(order, [lead, a, b, c], "window order");
         assert!(
-            panes.iter().any(|i| i.id == c && i.title == "researcher"),
+            panes.iter().any(|i| i.id == c && i.name == "researcher"),
             "{panes:?}"
         );
 
