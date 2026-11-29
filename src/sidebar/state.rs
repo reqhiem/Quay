@@ -1,0 +1,106 @@
+use std::collections::HashMap;
+
+use crate::agent::Agent;
+use crate::project::{Host, Location, Worktree};
+
+/// Emitted on every change of the selected worktree, `None` when nothing is selected.
+/// A location whose worktrees can't be listed is selectable as its own worktree.
+pub struct WorktreeSelected(pub Option<Location>);
+
+/// What runs in one worktree, as the workspace last reported it.
+#[derive(Clone, Default, PartialEq)]
+pub struct WorktreeStatus {
+    /// One entry per running program.
+    pub agents: Vec<Agent>,
+    pub tabs: usize,
+    /// A program in a worktree that isn't shown waits for the user.
+    pub waiting: bool,
+}
+
+/// The status of `location`'s listed worktrees and of the location itself.
+pub(super) fn location_status<'a>(
+    status: &'a HashMap<Location, WorktreeStatus>,
+    location: &'a Location,
+    worktrees: &'a [Worktree],
+) -> impl Iterator<Item = &'a WorktreeStatus> {
+    // Iterating the reports counts the location once when it is also its main worktree.
+    status
+        .iter()
+        .filter(move |(key, _)| {
+            key.host == location.host
+                && (key.path == location.path || worktrees.iter().any(|w| w.path == key.path))
+        })
+        .map(|(_, status)| status)
+}
+
+/// What to select when `location` has been listed and nothing is selected yet: the worktree
+/// the location names, else its first listed one, else the location itself when nothing is
+/// listed. A host that couldn't be reached isn't a place to start.
+pub(super) fn first_selection(
+    location: &Location,
+    listed: &Result<Vec<Worktree>, String>,
+) -> Option<Location> {
+    match listed {
+        Ok(list) if list.iter().any(|w| w.path == location.path) => Some(location.clone()),
+        Ok(list) => Some(list.first().map_or_else(
+            || location.clone(),
+            |w| Location {
+                host: location.host.clone(),
+                path: w.path.clone(),
+            },
+        )),
+        Err(_) if location.host == Host::Local => Some(location.clone()),
+        Err(_) => None,
+    }
+}
+
+/// "1 tab", "3 tabs".
+pub(super) fn tabs_phrase(n: usize) -> String {
+    if n == 1 {
+        "1 tab".into()
+    } else {
+        format!("{n} tabs")
+    }
+}
+
+pub(super) enum Load {
+    Loading,
+    Loaded(Vec<Worktree>),
+    Failed(String),
+}
+
+pub(super) struct LocationState {
+    pub(super) location: Location,
+    pub(super) worktrees: Load,
+    /// The last listing that succeeded: a failed reload must not hide worktrees with tabs.
+    pub(super) known: Vec<Worktree>,
+}
+
+impl LocationState {
+    pub(super) fn new(location: Location) -> Self {
+        Self {
+            location,
+            worktrees: Load::Loading,
+            known: Vec::new(),
+        }
+    }
+
+    /// Whether the location row is itself a worktree to select: when no listed worktree is the
+    /// location and the listing failed or came back empty, or while it is selected or has tabs.
+    pub(super) fn selectable(&self, selected: bool, tabs: usize) -> bool {
+        match &self.worktrees {
+            Load::Loading => selected || tabs > 0,
+            Load::Failed(_) => true,
+            Load::Loaded(list) => {
+                !list.iter().any(|w| w.path == self.location.path)
+                    && (list.is_empty() || selected || tabs > 0)
+            }
+        }
+    }
+}
+
+pub(super) struct ProjectState {
+    pub(super) name: String,
+    pub(super) expanded: bool,
+    pub(super) locations: Vec<LocationState>,
+}
