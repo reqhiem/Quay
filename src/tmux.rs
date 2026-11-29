@@ -1080,6 +1080,24 @@ mod live {
         }
     }
 
+    /// tmux passes a pane's bell on in its output, for the emulator to report.
+    #[test]
+    fn a_bell_in_a_pane_reaches_its_emulator() {
+        let server = Server::new("bell");
+        let Some(client) = server.client(80, 24, &["sh", "-c", "printf 'ding\\a'; exec sleep 30"])
+        else {
+            eprintln!("tmux not installed; skipping");
+            return;
+        };
+        let rang = std::cell::Cell::new(false);
+        let mut emulators = Vec::new();
+        run(&client, &mut emulators, |e, _| {
+            rang.set(rang.get() || e.iter().any(|(_, e)| e.take_bell()));
+            rang.get()
+        });
+        assert!(rang.get(), "no bell reached the emulator");
+    }
+
     /// A pane whose program exited stays, dead, with the code it exited with.
     #[test]
     fn a_pane_that_exits_stays_with_its_exit_status() {

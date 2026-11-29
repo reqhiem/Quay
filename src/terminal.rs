@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     fs::File,
     future::{Future, poll_fn},
@@ -48,6 +48,8 @@ pub struct TerminalView {
     mouse_cell: Option<(usize, usize)>,
     /// A tmux pane: tmux sizes it from the layout and answers terminal queries itself.
     tmux: bool,
+    /// Rang the bell since the user last typed.
+    waiting: bool,
     _reader: Option<Task<()>>,
     _keys: Subscription,
 }
@@ -140,6 +142,7 @@ impl TerminalView {
             mouse_cell: None,
             selecting: false,
             tmux,
+            waiting: false,
             _reader: reader,
             _keys: keys,
         }
@@ -183,6 +186,9 @@ impl TerminalView {
 
     /// What the user types or pastes: it brings the view back to the newest output.
     fn input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.waiting) {
+            cx.notify();
+        }
         let term = &mut self.emulator.term;
         if term.grid().display_offset() != 0 || term.selection.is_some() {
             term.scroll_display(Scroll::Bottom);
@@ -336,6 +342,14 @@ impl TerminalView {
         if !replies.is_empty() && !self.tmux {
             self.write(&replies);
         }
+        self.waiting |= self.emulator.take_bell();
+    }
+
+    /// Whether the program rang the bell and the user hasn't answered since: Claude Code rings
+    /// it when it waits for them. ponytail: output after the bell never clears it, as a TUI
+    /// redraws constantly; only typing does.
+    pub(crate) fn needs_input(&self) -> bool {
+        self.waiting
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -560,15 +574,22 @@ pub(crate) struct Emulator {
     term: Term<Replies>,
     parser: Processor,
     replies: Rc<RefCell<Vec<u8>>>,
+    bell: Rc<Cell<bool>>,
 }
 
-/// Collects what the terminal answers to queries (DA, DSR), to send back to the source.
-struct Replies(Rc<RefCell<Vec<u8>>>);
+/// Collects what the terminal answers to queries (DA, DSR), to send back to the source, and
+/// whether it rang the bell.
+struct Replies {
+    bytes: Rc<RefCell<Vec<u8>>>,
+    bell: Rc<Cell<bool>>,
+}
 
 impl EventListener for Replies {
     fn send_event(&self, event: TermEvent) {
-        if let TermEvent::PtyWrite(text) = event {
-            self.0.borrow_mut().extend_from_slice(text.as_bytes());
+        match event {
+            TermEvent::PtyWrite(text) => self.bytes.borrow_mut().extend_from_slice(text.as_bytes()),
+            TermEvent::Bell => self.bell.set(true),
+            _ => {}
         }
     }
 }
@@ -606,16 +627,22 @@ impl Emulator {
     }
 
     pub(crate) fn new(cols: usize, rows: usize) -> Self {
-        let replies = Rc::default();
+        let (replies, bell) = (Rc::default(), Rc::default());
+        let listener = Replies {
+            bytes: Rc::clone(&replies),
+            bell: Rc::clone(&bell),
+        };
         Self {
-            term: Term::new(
-                Config::default(),
-                &TermSize::new(cols, rows),
-                Replies(Rc::clone(&replies)),
-            ),
+            term: Term::new(Config::default(), &TermSize::new(cols, rows), listener),
             parser: Processor::new(),
             replies,
+            bell,
         }
+    }
+
+    /// Whether a bell rang since the last call.
+    pub(crate) fn take_bell(&self) -> bool {
+        self.bell.take()
     }
 
     /// The grid size in cells, `(columns, rows)`.
@@ -1282,6 +1309,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bell_rings_once_and_a_title_ended_by_bel_is_not_one() {
+        let mut emulator = Emulator::new(20, 3);
+        emulator.feed(b"\x1b]0;title\x07");
+        assert!(!emulator.take_bell());
+        emulator.feed(b"a\x07b");
+        assert!(emulator.take_bell());
+        assert!(!emulator.take_bell(), "taken");
+    }
+
+    #[test]
     fn paste_brackets_only_when_asked() {
         assert_eq!(paste_bytes("a\nb", false), b"a\rb".to_vec());
         assert_eq!(
@@ -1333,6 +1370,41 @@ pub(crate) mod tests {
                 .detach();
             });
         assert_eq!(*exited.borrow(), Some(Some(3)));
+    }
+
+    #[test]
+    fn bell_needs_input_until_the_user_types() {
+        let _app = one_app_at_a_time();
+        let argv = ["/bin/sh", "-c", "printf 'ding\\a'; exec cat"]
+            .map(String::from)
+            .to_vec();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&seen);
+        gpui_kit::application()
+            .with_windowing(WindowingRequest::Headless)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let (window, view) =
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        cx.new(|cx| TerminalView::new("/".into(), Some(argv), window, cx))
+                    })
+                    .expect("headless window");
+                cx.spawn(async move |cx| {
+                    let half_second = Duration::from_millis(500);
+                    cx.background_executor().timer(half_second).await;
+                    log.borrow_mut()
+                        .push(cx.update(|cx| view.read(cx).needs_input()));
+                    let key = Keystroke::parse("x").expect("keystroke");
+                    let _ = cx
+                        .update_window(window, |_, window, cx| window.dispatch_keystroke(key, cx));
+                    cx.background_executor().timer(half_second).await;
+                    log.borrow_mut()
+                        .push(cx.update(|cx| view.read(cx).needs_input()));
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        assert_eq!(*seen.borrow(), [true, false]);
     }
 
     /// Runs `script` in the whole view on a headless GPUI app (real PTY, reader thread, pump,

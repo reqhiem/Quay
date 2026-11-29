@@ -376,7 +376,9 @@ impl TeamsView {
         };
         let exit = info.and_then(|i| i.exit);
         let focused = team_focused && self.focused == Some(pane.id);
-        let status = Status::of(exit);
+        // The pane in front needs no flag: the user sees what it asks.
+        let waiting = !focused && pane.view.read(cx).needs_input();
+        let status = Status::of(exit, waiting);
         let (dot, id) = (status.dot(cx), pane.id);
         // Teammates name themselves: a long title truncates in a narrow pane.
         let name = div().min_w_0().truncate().child(name);
@@ -412,14 +414,18 @@ impl TeamsView {
 #[derive(Debug, PartialEq)]
 enum Status {
     Running,
+    /// Rang the bell and the user hasn't typed since.
+    NeedsInput,
     Exited,
     /// Exited with a non-zero code, or killed by a signal.
     Failed,
 }
 
 impl Status {
-    fn of(exit: Option<Option<i32>>) -> Self {
+    /// An exit outranks a bell.
+    fn of(exit: Option<Option<i32>>, waiting: bool) -> Self {
         match exit {
+            None if waiting => Status::NeedsInput,
             None => Status::Running,
             Some(Some(0)) => Status::Exited,
             Some(_) => Status::Failed,
@@ -431,6 +437,7 @@ impl Status {
         let theme = cx.theme();
         match self {
             Status::Running => theme.success,
+            Status::NeedsInput => theme.warning,
             Status::Exited => theme.muted_foreground,
             Status::Failed => theme.danger,
         }
@@ -439,6 +446,7 @@ impl Status {
     fn word(&self) -> Option<&'static str> {
         match self {
             Status::Running => None,
+            Status::NeedsInput => Some("needs input"),
             Status::Exited => Some("exited"),
             Status::Failed => Some("error"),
         }
@@ -576,10 +584,11 @@ mod tests {
 
     #[test]
     fn status_should_say_exited_only_for_a_clean_exit() {
-        assert_eq!(Status::of(None), Status::Running);
-        assert_eq!(Status::of(Some(Some(0))), Status::Exited);
-        assert_eq!(Status::of(Some(Some(3))), Status::Failed);
-        assert_eq!(Status::of(Some(None)), Status::Failed, "killed by a signal");
+        assert_eq!(Status::of(None, false), Status::Running);
+        assert_eq!(Status::of(None, true), Status::NeedsInput);
+        assert_eq!(Status::of(Some(Some(0)), true), Status::Exited);
+        assert_eq!(Status::of(Some(Some(3)), false), Status::Failed);
+        assert_eq!(Status::of(Some(None), true), Status::Failed, "a signal");
     }
 
     #[test]
@@ -617,46 +626,66 @@ mod tests {
         assert_eq!(rects[0].size.width, px(560.));
     }
 
-    /// A program that splits itself, as Claude does, ends up in our layout.
-    #[test]
-    fn team_panes_take_our_layout_after_the_program_splits() {
-        let _app = crate::terminal::tests::one_app_at_a_time();
-        let socket = format!("quay-test-{}-teams", std::process::id());
-        let tmux = |args: &[&str]| {
+    /// A throwaway tmux server on a socket of its own, killed with its socket on drop.
+    struct Server {
+        name: String,
+        socket: Option<String>,
+    }
+
+    impl Server {
+        /// `None` without tmux.
+        fn new(name: &str) -> Option<Server> {
+            let mut server = Server {
+                name: format!("quay-test-{}-{name}", std::process::id()),
+                socket: None,
+            };
+            server.run(&["-V"]).ok()?;
+            // A detached session keeps the server up and tells us its socket.
+            let _ = server.run(&["new-session", "-d", "-s", "keep"]);
+            server.socket = server
+                .run(&["display", "-p", "#{socket_path}"])
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+            Some(server)
+        }
+
+        fn run(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
             Command::new("tmux")
-                .args(["-L", &socket, "-f", "/dev/null"])
+                .args(["-L", &self.name, "-f", "/dev/null"])
                 .args(args)
                 .env_remove("TMUX")
                 .env_remove("TMUX_PANE")
                 .output()
-        };
-        if tmux(&["-V"]).is_err() {
+        }
+
+        /// A control client on a new session running `script`, which may drive the session with
+        /// `tmux` itself ($TMUX is this server).
+        fn client(&self, script: &str) -> Command {
+            let mut command = Command::new("tmux");
+            command.args(["-L", &self.name, "-f", "/dev/null", "-C", "new-session"]);
+            command.args(["-s", "t", "--", "sh", "-c", script]);
+            command
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.run(&["kill-server"]);
+            if let Some(path) = self.socket.as_deref().filter(|p| !p.is_empty()) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// A program that splits itself, as Claude does, ends up in our layout.
+    #[test]
+    fn team_panes_take_our_layout_after_the_program_splits() {
+        let _app = crate::terminal::tests::one_app_at_a_time();
+        let Some(server) = Server::new("teams") else {
             eprintln!("tmux not installed; skipping");
             return;
-        }
-        // A detached session keeps the throwaway server up and tells us its socket.
-        let _ = tmux(&["new-session", "-d", "-s", "keep"]);
-        let socket_path = tmux(&["display", "-p", "#{socket_path}"])
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .unwrap_or_default();
-        let mut command = Command::new("tmux");
-        // Splits itself the way Claude does, inside the session ($TMUX is the throwaway server).
-        command.args([
-            "-L",
-            &socket,
-            "-f",
-            "/dev/null",
-            "-C",
-            "new-session",
-            "-s",
-            "t",
-        ]);
-        command.args([
-            "--",
-            "sh",
-            "-c",
-            "tmux split-window -h; tmux split-window -v; exec sh",
-        ]);
+        };
+        let command = server.client("tmux split-window -h; tmux split-window -v; exec sh");
 
         type Settled = (Vec<PaneId>, Vec<(PaneId, Rect)>);
         let seen: Rc<RefCell<Option<Settled>>> = Rc::default();
@@ -692,10 +721,6 @@ mod tests {
                 })
                 .detach();
             });
-        let _ = tmux(&["kill-server"]);
-        if !socket_path.is_empty() {
-            let _ = std::fs::remove_file(&socket_path);
-        }
         let (order, panes) = seen.take().expect("team settled in our layout");
         let lead = panes
             .iter()
@@ -710,6 +735,66 @@ mod tests {
                 .iter()
                 .all(|(id, r)| *id == order[0] || r.x > lead.width),
             "{panes:?}"
+        );
+    }
+
+    /// A teammate that rings the bell needs input; one that exits has its exit code.
+    #[test]
+    fn team_follows_a_bell_and_an_exit() {
+        let _app = crate::terminal::tests::one_app_at_a_time();
+        let Some(server) = Server::new("status") else {
+            eprintln!("tmux not installed; skipping");
+            return;
+        };
+        // Splits once the client has asked for remain-on-exit, or the dead pane would vanish.
+        let command = server.client(
+            "sleep 1; tmux split-window 'printf \"\\a\"; exec sleep 30'; \
+             tmux split-window 'exit 3'; exec sleep 30",
+        );
+        type Seen = Vec<(Option<Option<i32>>, bool)>;
+        let seen: Rc<RefCell<Seen>> = Rc::default();
+        let shown = Rc::clone(&seen);
+        gpui_kit::application()
+            .with_windowing(WindowingRequest::Headless)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let (_, team) =
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        cx.new(|cx| TeamsView::new(command, window, cx))
+                    })
+                    .expect("headless window");
+                cx.spawn(async move |cx| {
+                    for _ in 0..100 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        let state = cx.update(|cx| {
+                            let team = team.read(cx);
+                            let state: Seen = team
+                                .info
+                                .iter()
+                                .map(|i| {
+                                    let pane = team.panes.iter().find(|p| p.id == i.id);
+                                    let waiting =
+                                        pane.is_some_and(|p| p.view.read(cx).needs_input());
+                                    (i.exit, waiting)
+                                })
+                                .collect();
+                            (state.len() == 3 && state[1].1 && state[2].0.is_some())
+                                .then_some(state)
+                        });
+                        if let Some(state) = state {
+                            *shown.borrow_mut() = state;
+                            break;
+                        }
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        assert_eq!(
+            *seen.borrow(),
+            [(None, false), (None, true), (Some(Some(3)), false)]
         );
     }
 }
