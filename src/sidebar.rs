@@ -94,6 +94,26 @@ impl ProjectsSidebar {
         this
     }
 
+    /// The first project's name and its locations with their loaded worktrees.
+    // ponytail: one project until projects are persisted.
+    pub fn choices(&self) -> (String, Vec<(Location, Vec<Worktree>)>) {
+        let Some(project) = self.projects.first() else {
+            return (String::new(), Vec::new());
+        };
+        let locations = project
+            .locations
+            .iter()
+            .map(|state| {
+                let worktrees = match &state.worktrees {
+                    Load::Loaded(list) => list.clone(),
+                    _ => Vec::new(),
+                };
+                (state.location.clone(), worktrees)
+            })
+            .collect();
+        (project.name.clone(), locations)
+    }
+
     fn load(&self, p: usize, l: usize, cx: &mut Context<Self>) {
         let location = self.projects[p].locations[l].location.clone();
         let task = cx

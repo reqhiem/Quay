@@ -14,6 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::files::FilesPanel;
+use crate::new_tab;
 use crate::project::{Host, Location, Project};
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
 use crate::terminal::TerminalView;
@@ -219,6 +220,26 @@ impl Workspace {
         cx.notify();
     }
 
+    fn new_tab_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (project, choices) = self.sidebar.read(cx).choices();
+        let workspace = cx.weak_entity();
+        new_tab::open(
+            window,
+            cx,
+            &project,
+            choices,
+            |_, _| None,
+            move |launch, window, cx| {
+                workspace
+                    .update(cx, |this, cx| {
+                        let title = launch.agent.label().into();
+                        this.open_tab(title, launch.cwd(), launch.command(), window, cx);
+                    })
+                    .ok();
+            },
+        );
+    }
+
     fn new_shell_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_tab("Shell".into(), self.cwd.clone(), None, window, cx);
     }
@@ -329,7 +350,7 @@ impl Workspace {
                     .icon(IconName::Plus)
                     .ghost()
                     .xsmall()
-                    .on_click(cx.listener(|this, _, window, cx| this.new_shell_tab(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.new_tab_dialog(window, cx))),
             )
     }
 }
@@ -344,7 +365,7 @@ impl Render for Workspace {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_shell_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                 this.split_shell(Axis::Horizontal, window, cx)
             }))
