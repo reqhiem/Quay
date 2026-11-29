@@ -368,8 +368,7 @@ impl Render for ProjectsSidebar {
                         item.into_any_element()
                     });
                 }
-                if let Some((_, _, form)) = self.creating.as_ref().filter(|c| (c.0, c.1) == (p, l))
-                {
+                if let Some((_, form)) = self.creating.as_ref().filter(|c| c.0 == *loc) {
                     rows.push(form.clone().into_any_element());
                 }
             }

@@ -251,8 +251,10 @@ impl ProjectsSidebar {
         let Some((p, l)) = self.find_location(location) else {
             return;
         };
-        // Open forms address locations by position, which this shifts.
-        self.creating = None;
+        if self.creating.as_ref().is_some_and(|c| c.0 == *location) {
+            self.creating = None;
+        }
+        // The SSH form addresses its project by position, which this may shift.
         self.adding_ssh = None;
         let state = if self.projects[p].locations.len() == 1 {
             self.projects.remove(p).locations.remove(l)

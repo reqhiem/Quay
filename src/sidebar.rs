@@ -43,8 +43,8 @@ use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
 pub struct ProjectsSidebar {
     projects: Vec<ProjectState>,
     selected: Option<Location>,
-    /// The open "new worktree" form with the (project, location) it belongs to.
-    creating: Option<(usize, usize, Entity<NewWorktreeForm>)>,
+    /// The open "new worktree" form with the location it belongs to.
+    creating: Option<(Location, Entity<NewWorktreeForm>)>,
     /// The open "add SSH location" form with the project it belongs to; `None` makes a new one.
     adding_ssh: Option<(Option<usize>, Entity<AddSshForm>)>,
     status: HashMap<Location, WorktreeStatus>,
@@ -238,7 +238,7 @@ impl ProjectsSidebar {
     }
 
     fn new_worktree(&mut self, p: usize, l: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.creating.as_ref().is_some_and(|c| c.2.read(cx).busy) {
+        if self.creating.as_ref().is_some_and(|c| c.1.read(cx).busy) {
             return;
         }
         let state = &self.projects[p].locations[l];
@@ -248,7 +248,7 @@ impl ProjectsSidebar {
             _ => state.location.path.clone(),
         };
         let (host, location) = (host_name(&state.location.host), state.location.clone());
-        let listed = location.clone();
+        let (listed, owner) = (location.clone(), location.clone());
         let form = cx.new(|cx| NewWorktreeForm::new(host, location, repo, window, cx));
         cx.subscribe_in(
             &form,
@@ -263,7 +263,7 @@ impl ProjectsSidebar {
             },
         )
         .detach();
-        self.creating = Some((p, l, form));
+        self.creating = Some((owner, form));
         cx.notify();
     }
 
