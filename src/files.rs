@@ -14,18 +14,32 @@ use gpui_kit::*;
 use crate::project::{Host, Location};
 use crate::theme;
 
-actions!(files, [OpenSelected]);
+actions!(files, [OpenSelected, ShowMenu]);
 
 pub fn init(cx: &mut App) {
     // The tree's own Enter only toggles folders; this opens the selected file.
     cx.bind_keys([
         KeyBinding::new("enter", OpenSelected, Some("Tree")),
         KeyBinding::new("enter", OpenSelected, Some("FileChange")),
+        KeyBinding::new("menu", ShowMenu, Some("Tree")),
+        KeyBinding::new("shift-f10", ShowMenu, Some("Tree")),
     ]);
 }
 
 /// Asks the workspace to open a file of the current worktree, by absolute path.
 pub struct OpenFile(pub Location);
+
+pub enum FileOp {
+    Rename,
+    Duplicate,
+    Delete,
+}
+
+pub struct FileRequest {
+    pub op: FileOp,
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
 
 /// Sent after each batch of filesystem events (or fallback poll), and when the window is
 /// activated, whichever worktree is selected: open files check themselves against the disk.
@@ -77,10 +91,12 @@ pub struct FilesPanel {
     skip: Arc<Mutex<Vec<PathBuf>>>,
     // Replacing the task drops its watcher.
     _watch: Task<()>,
+    menu: Option<menu::OpenMenu>,
     window: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
 }
 
+impl EventEmitter<FileRequest> for FilesPanel {}
 impl EventEmitter<OpenFile> for FilesPanel {}
 impl EventEmitter<Tick> for FilesPanel {}
 
@@ -115,6 +131,7 @@ impl FilesPanel {
             _load: Task::ready(()),
             skip: Arc::default(),
             _watch: Task::ready(()),
+            menu: None,
             window: window.window_handle(),
             _subscriptions: vec![expanded, activated],
         }
@@ -409,6 +426,8 @@ impl Render for FilesPanel {
                 let letters = self.letters.clone();
                 let mono = mono.clone();
                 let panel = cx.weak_entity();
+                let menu_panel = panel.clone();
+                let worktree = self.worktree.clone();
                 tree(&self.tree, move |_, entry, _, _, cx| {
                     let theme = cx.theme();
                     let item = entry.item();
@@ -464,11 +483,23 @@ impl Render for FilesPanel {
                                 }),
                         )
                 })
+                .context_menu(move |_, entry, menu, _, _| {
+                    let item = entry.item();
+                    menu::file_menu(
+                        menu,
+                        menu_panel.clone(),
+                        &worktree,
+                        &item.id,
+                        entry.is_folder(),
+                    )
+                })
                 .into_any_element()
             }
         };
         let body = div()
             .size_full()
+            .on_action(cx.listener(Self::show_menu))
+            .children(self.menu.as_ref().map(menu::OpenMenu::element))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
                 let tree = this.tree.read(cx);
                 if let Some(entry) = tree.selected_entry().filter(|e| !e.is_folder()) {
@@ -598,6 +629,8 @@ impl Render for FilesPanel {
 }
 
 mod git;
+mod menu;
+pub mod ops;
 mod watch;
 use git::{snapshot, tree_items};
 use watch::{Inbox, pending, poke, start_watching};

@@ -120,7 +120,7 @@ pub fn open(
     });
 }
 
-fn kbd(key: &str) -> Kbd {
+pub(crate) fn kbd(key: &str) -> Kbd {
     Kbd::new(Keystroke {
         modifiers: Modifiers::default(),
         key: key.into(),

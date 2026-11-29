@@ -175,6 +175,22 @@ impl FileView {
         &self.file
     }
 
+    pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.file.path = path;
+        if !self.dirty {
+            self.kind = kind(&self.file.path);
+            self.body = if self.kind == Kind::Image {
+                Body::Image
+            } else {
+                Body::Loading
+            };
+            if matches!(self.body, Body::Loading) {
+                self.load(true, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn is_readonly(&self) -> bool {
         self.file.host != Host::Local
     }
