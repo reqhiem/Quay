@@ -86,6 +86,31 @@ enum Load {
 struct LocationState {
     location: Location,
     worktrees: Load,
+    /// The last listing that succeeded: a failed reload must not hide worktrees with tabs.
+    known: Vec<Worktree>,
+}
+
+impl LocationState {
+    fn new(location: Location) -> Self {
+        Self {
+            location,
+            worktrees: Load::Loading,
+            known: Vec::new(),
+        }
+    }
+
+    /// Whether the location row is itself a worktree to select: when no listed worktree is the
+    /// location and the listing failed or came back empty, or while it is selected or has tabs.
+    fn selectable(&self, selected: bool, tabs: usize) -> bool {
+        match &self.worktrees {
+            Load::Loading => selected || tabs > 0,
+            Load::Failed(_) => true,
+            Load::Loaded(list) => {
+                !list.iter().any(|w| w.path == self.location.path)
+                    && (list.is_empty() || selected || tabs > 0)
+            }
+        }
+    }
 }
 
 struct ProjectState {
@@ -132,10 +157,7 @@ impl ProjectsSidebar {
             locations: project
                 .locations
                 .into_iter()
-                .map(|location| LocationState {
-                    location,
-                    worktrees: Load::Loading,
-                })
+                .map(LocationState::new)
                 .collect(),
         });
         for l in 0..self.projects[p].locations.len() {
@@ -210,11 +232,7 @@ impl ProjectsSidebar {
     /// Open tabs in location `l` of project `p`, its worktrees' included.
     fn location_tabs(&self, p: usize, l: usize) -> usize {
         let state = &self.projects[p].locations[l];
-        let worktrees = match &state.worktrees {
-            Load::Loaded(list) => list.as_slice(),
-            _ => &[],
-        };
-        location_status(&self.status, &state.location, worktrees)
+        location_status(&self.status, &state.location, &state.known)
             .map(|s| s.tabs)
             .sum()
     }
@@ -269,7 +287,10 @@ impl ProjectsSidebar {
                     .filter(|state| state.location == location)
                 {
                     state.worktrees = match &result {
-                        Ok(list) => Load::Loaded(list.clone()),
+                        Ok(list) => {
+                            state.known = list.clone();
+                            Load::Loaded(list.clone())
+                        }
                         Err(e) => Load::Failed(e.clone()),
                     };
                 }
@@ -348,10 +369,9 @@ impl ProjectsSidebar {
                 this.focus.focus(window, cx);
                 match (event.added.clone(), p) {
                     (Some(location), Some(p)) => {
-                        this.projects[p].locations.push(LocationState {
-                            location: location.clone(),
-                            worktrees: Load::Loading,
-                        });
+                        this.projects[p]
+                            .locations
+                            .push(LocationState::new(location.clone()));
                         this.load(location, cx);
                         this.save(cx);
                     }
@@ -469,7 +489,7 @@ impl ProjectsSidebar {
         let on_removed = |sel: &Location| {
             sel.host == state.location.host
                 && (sel.path == state.location.path
-                    || matches!(&state.worktrees, Load::Loaded(list) if list.iter().any(|w| w.path == sel.path)))
+                    || state.known.iter().any(|w| w.path == sel.path))
         };
         if self.selected.as_ref().is_some_and(on_removed) {
             let next = self
@@ -608,8 +628,43 @@ fn worktree_label(w: &Worktree) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Host, Location, Worktree, WorktreeStatus, location_status};
+    use super::{Host, Load, Location, LocationState, Worktree, WorktreeStatus, location_status};
     use std::collections::HashMap;
+
+    fn worktree(path: &str) -> Worktree {
+        Worktree {
+            path: path.into(),
+            branch: None,
+            head: String::new(),
+        }
+    }
+
+    fn state(worktrees: Load) -> LocationState {
+        LocationState {
+            worktrees,
+            ..LocationState::new(Location {
+                host: Host::Ssh("box".into()),
+                path: "~/repo".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn location_should_be_selectable_when_its_listing_failed() {
+        assert!(state(Load::Failed("down".into())).selectable(false, 0));
+    }
+
+    #[test]
+    fn location_should_stay_selectable_while_it_has_tabs_after_listing_other_paths() {
+        let listed = state(Load::Loaded(vec![worktree("/home/u/repo")]));
+        assert!(listed.selectable(false, 2) && !listed.selectable(false, 0));
+    }
+
+    #[test]
+    fn location_should_not_be_selectable_when_a_worktree_row_is_the_location() {
+        let listed = state(Load::Loaded(vec![worktree("~/repo")]));
+        assert!(!listed.selectable(true, 2));
+    }
 
     #[test]
     fn location_status_should_count_a_location_that_is_its_own_main_worktree_once() {
@@ -621,11 +676,7 @@ mod tests {
             tabs,
             ..WorktreeStatus::default()
         };
-        let worktree = |path: &str| Worktree {
-            path: path.into(),
-            branch: None,
-            head: String::new(),
-        };
+
         let status = HashMap::from([
             (at("/repo"), tabs(2)),
             (at("/repo-wt"), tabs(1)),

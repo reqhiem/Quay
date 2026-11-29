@@ -199,11 +199,7 @@ impl Render for ProjectsSidebar {
                     (!project.expanded)
                         .then(|| {
                             project_meta(project.locations.iter().flat_map(|state| {
-                                let worktrees = match &state.worktrees {
-                                    Load::Loaded(list) => list.as_slice(),
-                                    _ => &[],
-                                };
-                                location_status(&self.status, &state.location, worktrees)
+                                location_status(&self.status, &state.location, &state.known)
                             }))
                         })
                         .flatten(),
@@ -242,9 +238,12 @@ impl Render for ProjectsSidebar {
                     host_key(&loc.host),
                     loc.path.display()
                 );
-                // Without worktree rows to pick, the location itself is the worktree.
-                let own = matches!(&state.worktrees, Load::Failed(_))
-                    || matches!(&state.worktrees, Load::Loaded(list) if list.is_empty());
+                // Without worktree rows to pick, the location itself is the worktree; it stays one
+                // while it holds tabs, or they would be unreachable.
+                let own = state.selectable(
+                    self.selected.as_ref() == Some(loc),
+                    self.status.get(loc).map_or(0, |s| s.tabs),
+                );
                 let location_row = row(format!("location:{loc_id}"), rems(1.25), cx);
                 let location_row = if own {
                     let key = loc.clone();
