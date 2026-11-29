@@ -1,12 +1,17 @@
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::LazyLock;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    alert::Alert,
+    button::{Button, ButtonVariant, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::{Escape, Input, InputEvent, InputState},
+    menu::{ContextMenuExt as _, PopupMenuItem},
+    notification::Notification,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -142,6 +147,206 @@ impl ProjectsSidebar {
         .detach();
         self.creating = Some((p, l, form));
         cx.notify();
+    }
+
+    /// Counts the worktree's uncommitted changes in the background, then asks for confirmation.
+    fn remove_worktree(
+        &mut self,
+        p: usize,
+        l: usize,
+        worktree: Worktree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let location = self.projects[p].locations[l].location.clone();
+        let path = worktree.path.clone();
+        let task = cx.background_spawn(async move { uncommitted(&location, &path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let changes = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.confirm_remove(p, l, worktree, changes, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn confirm_remove(
+        &mut self,
+        p: usize,
+        l: usize,
+        worktree: Worktree,
+        changes: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let location = self.projects[p].locations[l].location.clone();
+        let host = host_name(&location.host);
+        let name = worktree_label(&worktree);
+        let title: SharedString = format!("Remove worktree {name} on {host}?").into();
+        let selected = (location.host.clone(), worktree.path.clone());
+        let dialog = cx.new(|_| RemoveDialog {
+            force: changes.unwrap_or(0) > 0,
+            changes: changes.unwrap_or(0),
+            host,
+            location,
+            path: worktree.path,
+            branch: worktree.branch,
+            delete_branch: false,
+            error: None,
+            busy: false,
+        });
+        cx.subscribe(&dialog, move |this, _, _: &Removed, cx| {
+            // Don't leave the files panel on a deleted directory: fall back to the main checkout.
+            if this.selected.as_ref() == Some(&selected)
+                && let Load::Loaded(list) = &this.projects[p].locations[l].worktrees
+                && let Some(main) = list.first()
+            {
+                let key = (selected.0.clone(), main.path.clone());
+                this.selected = Some(key.clone());
+                cx.emit(WorktreeSelected {
+                    host: key.0,
+                    path: key.1,
+                });
+            }
+            this.load(p, l, cx);
+        })
+        .detach();
+        window.open_alert_dialog(cx, move |alert, window, _| {
+            let confirm = dialog.clone();
+            alert
+                .title(title.clone())
+                .confirm()
+                .ok_text("Remove worktree")
+                .ok_variant(ButtonVariant::Danger)
+                .width(rems(30.).to_pixels(window.rem_size()))
+                .on_ok(move |_, window, cx| {
+                    confirm.update(cx, |dialog, cx| dialog.remove(window, cx));
+                    false
+                })
+                .child(dialog.clone())
+        });
+    }
+}
+
+fn worktree_label(w: &Worktree) -> String {
+    w.branch
+        .clone()
+        .unwrap_or_else(|| w.head.chars().take(7).collect())
+}
+
+/// Uncommitted changes in the worktree at `path`; `None` when they can't be counted.
+// ponytail: counting runs git directly, so SSH locations aren't counted (removal then
+// relies on git refusing a dirty tree); expose a remote runner in worktree.rs to fix.
+fn uncommitted(location: &Location, path: &Path) -> Option<usize> {
+    if location.host != Host::Local {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        out.stdout
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .count()
+    })
+}
+
+struct Removed;
+
+/// Body of the remove confirmation: what is deleted, what is lost, and the branch option.
+struct RemoveDialog {
+    host: String,
+    location: Location,
+    path: PathBuf,
+    branch: Option<String>,
+    changes: usize,
+    /// Set once the user has seen that uncommitted changes would be discarded.
+    force: bool,
+    delete_branch: bool,
+    error: Option<String>,
+    busy: bool,
+}
+
+impl EventEmitter<Removed> for RemoveDialog {}
+
+impl RemoveDialog {
+    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let (location, path, force) = (self.location.clone(), self.path.clone(), self.force);
+        let branch = self.branch.clone().filter(|_| self.delete_branch);
+        let task = cx.background_spawn(async move {
+            worktree::remove(&location, &path, force).map_err(|e| e.to_string())?;
+            // The worktree is gone by now, so a branch failure is reported separately.
+            Ok::<_, String>(branch.and_then(|b| worktree::delete_branch(&location, &b).err()))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(branch_error) => {
+                        cx.emit(Removed);
+                        window.close_dialog(cx);
+                        if let Some(e) = branch_error {
+                            let message = format!(
+                                "Removed the worktree, but couldn't delete its branch: {e}"
+                            );
+                            window.push_notification(Notification::error(message), cx);
+                        }
+                    }
+                    Err(e) if !this.force && e.contains("--force") => {
+                        this.force = true;
+                        this.error = Some(format!("{e}. Remove again to discard them."));
+                    }
+                    Err(e) => this.error = Some(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl Render for RemoveDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let n = self.changes;
+        v_flex()
+            .gap_3()
+            .child(div().text_color(cx.theme().muted_foreground).child(format!(
+                "Deletes the checkout at {}. Commits on the branch stay in the repository.",
+                self.path.display()
+            )))
+            .when(n > 0, |this| {
+                this.child(Alert::warning(
+                    "uncommitted",
+                    format!(
+                        "{n} uncommitted {} on {} will be lost.",
+                        if n == 1 { "change" } else { "changes" },
+                        self.host
+                    ),
+                ))
+            })
+            .children(self.error.clone().map(|e| Alert::error("remove-error", e)))
+            .children(self.branch.clone().map(|branch| {
+                Checkbox::new("delete-branch")
+                    .checked(self.delete_branch)
+                    .label(format!("Also delete branch {branch} on {}", self.host))
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.delete_branch = *checked;
+                        cx.notify();
+                    }))
+            }))
     }
 }
 
@@ -467,39 +672,55 @@ impl Render for ProjectsSidebar {
                         note(format!("Can't list worktrees: {e}"), theme.danger).into_any_element(),
                     ),
                     Load::Loaded(list) => {
-                        for w in list {
+                        for (i, w) in list.iter().enumerate() {
                             let key = (loc.host.clone(), w.path.clone());
                             let selected = self.selected.as_ref() == Some(&key);
-                            let label = w
-                                .branch
-                                .clone()
-                                .unwrap_or_else(|| w.head.chars().take(7).collect());
-                            rows.push(
-                                actionable(
-                                    row(
-                                        format!(
-                                            "worktree:{}:{}",
-                                            host_key(&loc.host),
-                                            w.path.display()
-                                        ),
-                                        rems(2.),
-                                        cx,
+                            // The first listed worktree is the main checkout; the location may be another.
+                            let removable = i > 0 && w.path != loc.path;
+                            let item = actionable(
+                                row(
+                                    format!(
+                                        "worktree:{}:{}",
+                                        host_key(&loc.host),
+                                        w.path.display()
                                     ),
-                                    selected,
+                                    rems(2.),
                                     cx,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected = Some(key.clone());
-                                    cx.emit(WorktreeSelected {
-                                        host: key.0.clone(),
-                                        path: key.1.clone(),
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(Icon::new(IconName::GitBranch).size_4().text_color(muted))
-                                .child(div().flex_1().min_w_0().truncate().child(label))
-                                .into_any_element(),
-                            );
+                                ),
+                                selected,
+                                cx,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected = Some(key.clone());
+                                cx.emit(WorktreeSelected {
+                                    host: key.0.clone(),
+                                    path: key.1.clone(),
+                                });
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::GitBranch).size_4().text_color(muted))
+                            .child(div().flex_1().min_w_0().truncate().child(worktree_label(w)));
+                            rows.push(if removable {
+                                let (sidebar, w) = (cx.entity().downgrade(), w.clone());
+                                item.context_menu(move |menu, _, _| {
+                                    let (sidebar, w) = (sidebar.clone(), w.clone());
+                                    menu.item(
+                                        PopupMenuItem::new("Remove worktree…")
+                                            .icon(IconName::Trash)
+                                            .on_click(move |_, window, cx| {
+                                                let w = w.clone();
+                                                sidebar
+                                                    .update(cx, |this, cx| {
+                                                        this.remove_worktree(p, l, w, window, cx)
+                                                    })
+                                                    .ok();
+                                            }),
+                                    )
+                                })
+                                .into_any_element()
+                            } else {
+                                item.into_any_element()
+                            });
                         }
                     }
                 }
