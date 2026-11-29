@@ -623,13 +623,18 @@ fn row(id: String, pl: Rems, cx: &App) -> Stateful<Div> {
 }
 
 /// Hover, selected and keyboard-focus states; Enter and Space fire `on_click`.
+/// Focus is a ring, never a fill: a dialog hands focus back to the row it was opened from,
+/// and a filled row would read as selected.
 fn actionable(row: Stateful<Div>, selected: bool, cx: &App) -> Stateful<Div> {
-    let (hover, active) = (cx.theme().list_hover, cx.theme().list_active);
+    let theme = cx.theme();
+    let (hover, active, ring) = (theme.list_hover, theme.list_active, theme.ring);
     row.focusable()
         .tab_stop(true)
+        .border_1()
+        .border_color(transparent_black())
         .when(selected, |s| s.bg(active))
         .hover(move |s| if selected { s } else { s.bg(hover) })
-        .focus_visible(move |s| s.bg(hover))
+        .focus_visible(move |s| s.border_color(ring))
 }
 
 /// What is running in a worktree: each agent type once, in picker order, with its pane count.
