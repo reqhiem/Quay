@@ -765,18 +765,19 @@ pub fn shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
 }
 
+/// Quay may run inside tmux or Claude Code: a stray tmux command in a child must not reach
+/// that session, and an agent started here must not think it is nested in another one. Only
+/// Claude's session markers go; users set CLAUDE_CODE_* config variables globally.
+pub(crate) const INHERITED: [&str; 5] = [
+    "TMUX",
+    "TMUX_PANE",
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+];
+
 fn spawn(program: &str, args: &[&str], cwd: &Path, size: WindowSize) -> io::Result<(Pty, File)> {
-    // Quay may run inside tmux or Claude Code: a stray tmux command in this shell must not reach
-    // that session, and an agent started here must not think it is nested in another one. Only
-    // Claude's session markers go; users set CLAUDE_CODE_* config variables globally.
     // tty::Options can only add variables, so `env -u` removes them in the child.
-    const INHERITED: [&str; 5] = [
-        "TMUX",
-        "TMUX_PANE",
-        "CLAUDECODE",
-        "CLAUDE_CODE_CHILD_SESSION",
-        "CLAUDE_CODE_ENTRYPOINT",
-    ];
     let argv = INHERITED
         .iter()
         .flat_map(|var| ["-u", var])
@@ -817,14 +818,37 @@ fn writer(mut pty: File) -> mpsc::Sender<Vec<u8>> {
     sender
 }
 
-const INBOX_LIMIT: usize = 1 << 20;
+/// How much output a view may fall behind before its source holds back.
+pub(crate) const INBOX_LIMIT: usize = 1 << 20;
 const BATCH_GAP: Duration = Duration::from_millis(4);
 
+/// Output waiting for a view, filled by a reader thread.
 #[derive(Default)]
-struct Inbox {
-    bytes: Vec<u8>,
+pub(crate) struct Inbox {
+    pub(crate) bytes: Vec<u8>,
     waker: Option<Waker>,
-    closed: bool,
+    pub(crate) closed: bool,
+    /// Runs once the view has taken and fed everything queued so far.
+    pub(crate) drained: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Inbox {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+        self.wake();
+    }
+
+    /// The source is gone: the view feeds what is left and reports the exit.
+    pub(crate) fn close(&mut self) {
+        self.closed = true;
+        self.wake();
+    }
+
+    fn wake(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
 }
 
 /// Reads the PTY on its own thread into an inbox for `pump`.
@@ -843,16 +867,13 @@ fn read(mut reader: File) -> Arc<FairMutex<Inbox>> {
             let read = reader.read(&mut buf);
             let mut inbox = sink.lock();
             match read {
-                Ok(n) if n > 0 => inbox.bytes.extend_from_slice(&buf[..n]),
+                Ok(n) if n > 0 => inbox.push(&buf[..n]),
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 // EIO (or EOF) once the child and everything it spawned closed the PTY.
-                _ => inbox.closed = true,
-            }
-            if let Some(waker) = inbox.waker.take() {
-                waker.wake();
-            }
-            if inbox.closed {
-                break;
+                _ => {
+                    inbox.close();
+                    break;
+                }
             }
         }
     });
@@ -872,7 +893,7 @@ fn pump(inbox: Arc<FairMutex<Inbox>>, cx: &mut Context<TerminalView>) -> Task<()
                 cx.background_executor()
                     .timer(deadline.saturating_duration_since(Instant::now()))
             });
-            let (bytes, closed) = poll_fn(|task| {
+            let (bytes, closed, drained) = poll_fn(|task| {
                 let expired = expiry
                     .as_mut()
                     .is_some_and(|timer| Pin::new(timer).poll(task).is_ready());
@@ -881,7 +902,8 @@ fn pump(inbox: Arc<FairMutex<Inbox>>, cx: &mut Context<TerminalView>) -> Task<()
                     inbox.waker = Some(task.waker().clone());
                     Poll::Pending
                 } else {
-                    Poll::Ready((std::mem::take(&mut inbox.bytes), inbox.closed))
+                    let bytes = std::mem::take(&mut inbox.bytes);
+                    Poll::Ready((bytes, inbox.closed, inbox.drained.take()))
                 }
             })
             .await;
@@ -891,6 +913,9 @@ fn pump(inbox: Arc<FairMutex<Inbox>>, cx: &mut Context<TerminalView>) -> Task<()
             });
             if fed.is_err() {
                 break;
+            }
+            if let Some(drained) = drained {
+                drained();
             }
             if closed {
                 // A program that died mid-update never ends it; show what it last drew.

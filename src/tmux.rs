@@ -1,57 +1,106 @@
-//! Spike: tmux control mode (`tmux -C`) for the Teams view.
-//! Parses notifications, octal-unescapes pane output, and reads and writes layout strings.
+//! tmux control mode (`tmux -C`) for the Teams view: a client on plain pipes, the parser for
+//! its notifications and replies, and layout strings.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::future::poll_fn;
+use std::io::{self, BufRead, BufReader, Write as _};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Arc, mpsc};
+use std::task::{Poll, Waker};
+
+use alacritty_terminal::sync::FairMutex;
+
+use crate::terminal::{INBOX_LIMIT, INHERITED, Inbox};
 
 pub type PaneId = u32;
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Output(PaneId, Vec<u8>),
-    LayoutChange {
-        window: String,
-        layout: Layout,
+    LayoutChange(Layout),
+    /// tmux stopped sending a pane's output; what the pane writes meanwhile is dropped.
+    Pause(PaneId),
+    Continue(PaneId),
+    /// A command's reply. `ours` when this client sent the command.
+    Reply {
+        ours: bool,
+        ok: bool,
+        lines: Vec<Vec<u8>>,
     },
+    SubscriptionChanged,
     Exit,
-    /// A notification the view doesn't use yet (`%window-pane-changed`, `%session-changed`, ...).
+    /// A notification the view doesn't use (`%window-pane-changed`, `%session-changed`, ...).
     Other,
 }
 
-/// Splits the control stream into events, skipping command replies between `%begin` and `%end`.
+/// Splits the control stream into events, collecting command replies between `%begin` and `%end`.
 #[derive(Default)]
 pub struct Parser {
-    in_reply: bool,
+    /// The open reply: its `%begin` arguments, whether it is ours, and its lines so far.
+    reply: Option<(Vec<u8>, bool, Vec<Vec<u8>>)>,
 }
 
 impl Parser {
     pub fn line(&mut self, line: &[u8]) -> Option<Event> {
-        if self.in_reply {
-            if line.starts_with(b"%end ") || line.starts_with(b"%error ") {
-                self.in_reply = false;
+        // `refresh-client -A` reports these inside its own reply.
+        if let Some(rest) = line.strip_prefix(b"%pause ") {
+            return Some(Event::Pause(pane_id(rest)?.0));
+        }
+        if let Some(rest) = line.strip_prefix(b"%continue ") {
+            return Some(Event::Continue(pane_id(rest)?.0));
+        }
+        if let Some((args, _, lines)) = &mut self.reply {
+            // Only the %end or %error repeating %begin's arguments closes it, so captured screen
+            // text that looks like one can't.
+            let end = match (line.strip_prefix(b"%end "), line.strip_prefix(b"%error ")) {
+                (Some(rest), _) => Some((rest, true)),
+                (_, Some(rest)) => Some((rest, false)),
+                _ => None,
+            };
+            if let Some((rest, ok)) = end
+                && rest == args.as_slice()
+            {
+                let (_, ours, lines) = self.reply.take()?;
+                return Some(Event::Reply { ours, ok, lines });
             }
+            lines.push(line.to_vec());
             return None;
         }
-        if line.starts_with(b"%begin ") {
-            self.in_reply = true;
+        if let Some(args) = line.strip_prefix(b"%begin ") {
+            // `%begin time number flags`: flag 1 marks a command this client sent.
+            let flags = args.rsplit(|&b| b == b' ').next().and_then(number);
+            let ours = flags.is_some_and(|(flags, _)| flags & 1 == 1);
+            self.reply = Some((args.to_vec(), ours, Vec::new()));
             return None;
         }
-        if let Some(rest) = line.strip_prefix(b"%output %") {
-            let space = rest.iter().position(|&b| b == b' ')?;
-            let pane = std::str::from_utf8(&rest[..space]).ok()?.parse().ok()?;
-            return Some(Event::Output(pane, unescape(&rest[space + 1..])));
+        if let Some(rest) = line.strip_prefix(b"%output ") {
+            let (pane, data) = pane_id(rest)?;
+            return Some(Event::Output(pane, unescape(data.strip_prefix(b" ")?)));
+        }
+        if let Some(rest) = line.strip_prefix(b"%extended-output ") {
+            // `%extended-output %N age ... : data`
+            let (pane, rest) = pane_id(rest)?;
+            let colon = rest.windows(3).position(|w| w == b" : ")?;
+            return Some(Event::Output(pane, unescape(&rest[colon + 3..])));
         }
         if let Some(rest) = line.strip_prefix(b"%layout-change ") {
             let rest = std::str::from_utf8(rest).ok()?;
-            let mut fields = rest.split(' ');
-            let window = fields.next()?.to_owned();
-            let layout = Layout::parse(fields.next()?)?;
-            return Some(Event::LayoutChange { window, layout });
+            return Some(Event::LayoutChange(Layout::parse(rest.split(' ').nth(1)?)?));
+        }
+        if line.starts_with(b"%subscription-changed ") {
+            return Some(Event::SubscriptionChanged);
         }
         if line.starts_with(b"%exit") {
             return Some(Event::Exit);
         }
         Some(Event::Other)
     }
+}
+
+/// `%N` and what follows it.
+fn pane_id(s: &[u8]) -> Option<(PaneId, &[u8])> {
+    number(s.strip_prefix(b"%")?)
 }
 
 /// Control mode writes bytes below 32 and `\` as `\ooo`; everything else, UTF-8 included, is raw.
@@ -108,6 +157,13 @@ impl Layout {
         let (_checksum, body) = s.split_once(',')?;
         let (layout, rest) = parse_node(body.as_bytes())?;
         rest.is_empty().then_some(layout)
+    }
+
+    /// The whole window's rectangle.
+    pub fn rect(&self) -> Rect {
+        match self {
+            Layout::Pane(rect, _) | Layout::Row(rect, _) | Layout::Column(rect, _) => *rect,
+        }
     }
 
     pub fn panes(&self) -> Vec<(PaneId, Rect)> {
@@ -213,6 +269,7 @@ fn checksum(body: &str) -> u16 {
 }
 
 /// Splits `total` cells into `n` parts separated by 1-cell borders, as tmux does.
+/// Needs `total >= 2 * n - 1`, so every part gets a cell.
 fn split(total: u16, n: u16) -> Vec<u16> {
     let usable = total - (n - 1);
     (0..n)
@@ -221,8 +278,9 @@ fn split(total: u16, n: u16) -> Vec<u16> {
 }
 
 /// Lead pane in a full-height column on the left (`lead_cols` wide), teammates in a grid on the
-/// right, filled row by row. `panes` is in window order, lead first.
-pub fn lead_and_grid(panes: &[PaneId], cols: u16, rows: u16, lead_cols: u16) -> Layout {
+/// right, filled row by row. `panes` is in window order, lead first. `None` when the window is
+/// too small to give every pane a cell.
+pub fn lead_and_grid(panes: &[PaneId], cols: u16, rows: u16, lead_cols: u16) -> Option<Layout> {
     let window = Rect {
         width: cols,
         height: rows,
@@ -230,14 +288,18 @@ pub fn lead_and_grid(panes: &[PaneId], cols: u16, rows: u16, lead_cols: u16) -> 
         y: 0,
     };
     let (lead, mates) = match panes {
-        [] | [_] => return Layout::Pane(window, panes.first().copied().unwrap_or(0)),
+        [] => return None,
+        [lead] => return Some(Layout::Pane(window, *lead)),
         [lead, mates @ ..] => (*lead, mates),
     };
-    let grid_x = lead_cols + 1;
-    let grid_w = cols - grid_x;
-    let n = mates.len() as u16;
-    let grid_cols = (1..=n).find(|c| c * c >= n).unwrap_or(1);
+    let n = u16::try_from(mates.len()).ok()?;
+    let grid_cols = (1..=n).find(|c| c * c >= n)?;
     let grid_rows = n.div_ceil(grid_cols);
+    let grid_x = lead_cols + 1;
+    let grid_w = cols.checked_sub(grid_x)?;
+    if lead_cols == 0 || grid_w < 2 * grid_cols - 1 || rows < 2 * grid_rows - 1 {
+        return None;
+    }
     let mut mates = mates.iter();
     let mut y = 0;
     let mut grid = Vec::new();
@@ -252,7 +314,7 @@ pub fn lead_and_grid(panes: &[PaneId], cols: u16, rows: u16, lead_cols: u16) -> 
                 x,
                 y,
             };
-            row.push(Layout::Pane(rect, *mates.next().expect("counted")));
+            row.push(Layout::Pane(rect, *mates.next()?));
             x += width + 1;
         }
         let rect = Rect {
@@ -288,7 +350,348 @@ pub fn lead_and_grid(panes: &[PaneId], cols: u16, rows: u16, lead_cols: u16) -> 
         },
         lead,
     );
-    Layout::Row(window, vec![lead, grid])
+    Some(Layout::Row(window, vec![lead, grid]))
+}
+
+/// The layout to impose once tmux confirmed `confirmed` for the panes in window order `order`
+/// (lead first): ours, unless it is already in place, `order` is out of date, or the window is
+/// too small for it. Only a layout that isn't ours triggers a re-apply, so applying ours settles.
+pub fn reapply(confirmed: &Layout, order: &[PaneId]) -> Option<Layout> {
+    let mut confirmed_ids: Vec<PaneId> = confirmed.panes().iter().map(|(id, _)| *id).collect();
+    let mut ordered = order.to_vec();
+    confirmed_ids.sort_unstable();
+    ordered.sort_unstable();
+    if confirmed_ids != ordered {
+        return None;
+    }
+    let window = confirmed.rect();
+    // Two fifths for the lead keeps its own TUI usable next to a grid of teammates.
+    let lead_cols = (u32::from(window.width) * 2 / 5) as u16;
+    let ours = lead_and_grid(order, window.width, window.height, lead_cols)?;
+    (ours.panes() != confirmed.panes()).then_some(ours)
+}
+
+/// What to do with a command's reply. Replies come back in the order the commands went out.
+#[derive(Clone, Copy)]
+enum Ask {
+    Nothing,
+    Layout,
+    Panes,
+    Capture(PaneId),
+    Cursor(PaneId),
+}
+
+/// What the view learns from the client.
+#[derive(Debug)]
+pub enum Change {
+    /// tmux confirmed the window's layout.
+    Layout(Layout),
+    /// The panes in window order, the lead first, with their titles.
+    Panes(Vec<(PaneId, String)>),
+    /// The client ended: the session is gone or tmux failed.
+    Exit,
+}
+
+const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_title}'";
+
+struct Pane {
+    inbox: Arc<FairMutex<Inbox>>,
+    paused: bool,
+    /// The screen captured after a pause, waiting for the cursor position.
+    capture: Vec<Vec<u8>>,
+}
+
+impl Default for Pane {
+    fn default() -> Self {
+        Self {
+            inbox: Arc::new(FairMutex::new(Inbox::default())),
+            paused: false,
+            capture: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    panes: HashMap<PaneId, Pane>,
+    changes: Vec<Change>,
+    waker: Option<Waker>,
+}
+
+struct Commands {
+    /// `None` once the client is dropped, which closes tmux's stdin.
+    writer: Option<mpsc::Sender<String>>,
+    asked: VecDeque<Ask>,
+}
+
+/// Lock order: `state` before `commands`, never the other way round.
+struct Shared {
+    state: FairMutex<State>,
+    commands: FairMutex<Commands>,
+}
+
+/// One `tmux -C` client on plain pipes, the only client of its session. Pane output goes to
+/// per-pane inboxes, read by `TerminalView`s; layouts and pane lists come from [`changes`].
+/// Dropping it ends the session.
+///
+/// [`changes`]: ControlClient::changes
+pub struct ControlClient(Arc<Shared>);
+
+impl ControlClient {
+    /// Starts `command`, a tmux invocation ending in `-C new-session ...`.
+    pub fn spawn(mut command: Command) -> io::Result<Self> {
+        for var in INHERITED {
+            command.env_remove(var);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(io::Error::other("tmux has no pipes"));
+        };
+        // Commands go out on their own thread: a write tmux doesn't read must not stall the UI.
+        let (writer, lines) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in lines {
+                if stdin.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+        let shared = Arc::new(Shared {
+            state: FairMutex::new(State::default()),
+            commands: FairMutex::new(Commands {
+                writer: Some(writer),
+                asked: VecDeque::new(),
+            }),
+        });
+        let reader = Arc::clone(&shared);
+        std::thread::spawn(move || reader.read(stdout, child));
+        // Ends the session with its last client, so a Quay that dies doesn't leave a team running.
+        shared.send("set-option destroy-unattached on");
+        // tmux pauses a pane this far behind instead of buffering its output without bound.
+        shared.send("refresh-client -f pause-after=5");
+        // A notification whenever a pane title (a teammate's name) changes.
+        shared.send("refresh-client -B 'titles::#{P:#{pane_title}}'");
+        // The first pane may never see a %layout-change, and pane ids are server-wide.
+        shared.ask("display-message -p '#{window_layout}'", Ask::Layout);
+        Ok(Self(shared))
+    }
+
+    /// Where `pane`'s output arrives.
+    pub fn inbox(&self, pane: PaneId) -> Arc<FairMutex<Inbox>> {
+        let mut state = self.0.state.lock();
+        Arc::clone(&state.panes.entry(pane).or_default().inbox)
+    }
+
+    /// A sink that types bytes into `pane`.
+    pub fn keys(&self, pane: PaneId) -> impl Fn(&[u8]) + 'static {
+        let shared = Arc::clone(&self.0);
+        move |bytes| {
+            for chunk in bytes.chunks(1024) {
+                shared.send(&send_keys(pane, chunk));
+            }
+        }
+    }
+
+    /// Declares the client's size in cells; tmux fits the window to it.
+    pub fn resize(&self, cols: u16, rows: u16) {
+        self.0.send(&format!("refresh-client -C {cols}x{rows}"));
+    }
+
+    pub fn select_layout(&self, layout: &Layout) {
+        self.0
+            .send(&format!("select-layout '{}'", layout.to_tmux()));
+    }
+
+    /// Waits for what changed since the last call.
+    pub async fn changes(&self) -> Vec<Change> {
+        poll_fn(|task| {
+            let mut state = self.0.state.lock();
+            if state.changes.is_empty() {
+                state.waker = Some(task.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(std::mem::take(&mut state.changes))
+            }
+        })
+        .await
+    }
+}
+
+impl Drop for ControlClient {
+    fn drop(&mut self) {
+        self.0.send("kill-session");
+        // Closes stdin once the queue is written. The reader keeps draining until tmux closes
+        // stdout: a control client whose output stops being read never exits.
+        self.0.commands.lock().writer = None;
+    }
+}
+
+impl Shared {
+    fn ask(&self, command: &str, ask: Ask) {
+        let mut commands = self.commands.lock();
+        if let Some(writer) = &commands.writer
+            && writer.send(format!("{command}\n")).is_ok()
+        {
+            commands.asked.push_back(ask);
+        }
+    }
+
+    fn send(&self, command: &str) {
+        self.ask(command, Ask::Nothing);
+    }
+
+    fn change(&self, state: &mut State, change: Change) {
+        state.changes.push(change);
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// Drains tmux's stdout until it closes, whether or not anyone still listens.
+    fn read(self: Arc<Self>, stdout: ChildStdout, mut child: Child) {
+        let mut parser = Parser::default();
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            match parser.line(&line) {
+                Some(Event::Output(pane, bytes)) => self.output(pane, &bytes),
+                Some(Event::LayoutChange(layout)) => self.layout(layout),
+                Some(Event::Pause(pane)) => self.paused(pane),
+                Some(Event::Continue(pane)) => {
+                    if let Some(pane) = self.state.lock().panes.get_mut(&pane) {
+                        pane.paused = false;
+                    }
+                }
+                Some(Event::Reply {
+                    ours: true,
+                    ok,
+                    lines,
+                }) => {
+                    let ask = self.commands.lock().asked.pop_front();
+                    if let Some(ask) = ask.filter(|_| ok) {
+                        self.answer(ask, lines);
+                    }
+                }
+                Some(Event::SubscriptionChanged) => self.ask(LIST_PANES, Ask::Panes),
+                _ => {}
+            }
+        }
+        let mut state = self.state.lock();
+        for pane in state.panes.values() {
+            pane.inbox.lock().close();
+        }
+        self.change(&mut state, Change::Exit);
+        drop(state);
+        let _ = child.wait();
+    }
+
+    fn output(&self, id: PaneId, bytes: &[u8]) {
+        let mut state = self.state.lock();
+        let pane = state.panes.entry(id).or_default();
+        let mut inbox = pane.inbox.lock();
+        inbox.push(bytes);
+        // The view fell this far behind: tmux holds the pane until it has caught up.
+        let behind = inbox.bytes.len() > INBOX_LIMIT;
+        drop(inbox);
+        if behind && !pane.paused {
+            pane.paused = true;
+            self.send(&format!("refresh-client -A '%{id}:pause'"));
+        }
+    }
+
+    fn paused(self: &Arc<Self>, id: PaneId) {
+        let mut state = self.state.lock();
+        let Some(pane) = state.panes.get_mut(&id) else {
+            return;
+        };
+        pane.paused = true;
+        let mut inbox = pane.inbox.lock();
+        if inbox.bytes.is_empty() {
+            drop(inbox);
+            self.resume(id);
+        } else {
+            let shared = Arc::clone(self);
+            inbox.drained = Some(Box::new(move || shared.resume(id)));
+        }
+    }
+
+    fn resume(&self, id: PaneId) {
+        self.send(&format!("refresh-client -A '%{id}:continue'"));
+        // What the pane wrote while paused is gone: redraw it from what tmux shows now.
+        self.ask(&format!("capture-pane -p -e -t %{id}"), Ask::Capture(id));
+        let cursor = format!("display-message -p -t %{id} '#{{cursor_x}} #{{cursor_y}}'");
+        self.ask(&cursor, Ask::Cursor(id));
+    }
+
+    fn layout(&self, layout: Layout) {
+        let ids: Vec<PaneId> = layout.panes().iter().map(|(id, _)| *id).collect();
+        let mut state = self.state.lock();
+        // A pane gone from the layout has exited.
+        state.panes.retain(|id, pane| {
+            let alive = ids.contains(id);
+            if !alive {
+                pane.inbox.lock().close();
+            }
+            alive
+        });
+        for id in &ids {
+            state.panes.entry(*id).or_default();
+        }
+        self.change(&mut state, Change::Layout(layout));
+        drop(state);
+        self.ask(LIST_PANES, Ask::Panes);
+    }
+
+    fn answer(&self, ask: Ask, lines: Vec<Vec<u8>>) {
+        let text = |line: &[u8]| String::from_utf8_lossy(line).into_owned();
+        match ask {
+            Ask::Nothing => {}
+            Ask::Layout => {
+                if let Some(layout) = lines.first().and_then(|l| Layout::parse(&text(l))) {
+                    self.layout(layout);
+                }
+            }
+            Ask::Panes => {
+                let panes = lines
+                    .iter()
+                    .filter_map(|line| {
+                        let line = text(line);
+                        let (id, title) = line.split_once(' ').unwrap_or((&line, ""));
+                        Some((id.strip_prefix('%')?.parse().ok()?, title.to_owned()))
+                    })
+                    .collect();
+                self.change(&mut self.state.lock(), Change::Panes(panes));
+            }
+            Ask::Capture(id) => {
+                if let Some(pane) = self.state.lock().panes.get_mut(&id) {
+                    pane.capture = lines;
+                }
+            }
+            Ask::Cursor(id) => {
+                let cursor = lines.first().map(|l| text(l)).unwrap_or_default();
+                let mut xy = cursor.split(' ').filter_map(|n| n.parse::<u16>().ok());
+                let (x, y) = (xy.next().unwrap_or(0), xy.next().unwrap_or(0));
+                if let Some(pane) = self.state.lock().panes.get_mut(&id) {
+                    let screen = std::mem::take(&mut pane.capture);
+                    pane.inbox.lock().push(&repaint(&screen, x, y));
+                }
+            }
+        }
+    }
+}
+
+/// Bytes that redraw a screen from `capture-pane -e` lines and put the cursor back at `x`, `y`.
+fn repaint(lines: &[Vec<u8>], x: u16, y: u16) -> Vec<u8> {
+    // CAN drops any escape sequence the pause cut in half.
+    let mut out = b"\x18\x1b[0m\x1b[H\x1b[2J".to_vec();
+    for (row, line) in lines.iter().enumerate() {
+        let _ = write!(out, "\x1b[{};1H", row + 1);
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\x1b[0m");
+    }
+    let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+    out
 }
 
 #[cfg(test)]
@@ -296,14 +699,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn output_is_unescaped_and_replies_are_skipped() {
+    fn output_is_unescaped_and_replies_are_collected() {
         let mut p = Parser::default();
-        assert_eq!(p.line(b"%begin 1 2 0"), None);
+        assert_eq!(p.line(b"%begin 1 2 1"), None);
         assert_eq!(p.line(b"%output %9 looks like output"), None);
-        assert_eq!(p.line(b"%end 1 2 0"), None);
+        assert_eq!(p.line(b"%end 1 3 1"), None, "another block's end is text");
+        assert_eq!(
+            p.line(b"%end 1 2 1"),
+            Some(Event::Reply {
+                ours: true,
+                ok: true,
+                lines: vec![
+                    b"%output %9 looks like output".to_vec(),
+                    b"%end 1 3 1".to_vec()
+                ],
+            })
+        );
+        assert_eq!(p.line(b"%begin 5 6 0"), None);
+        assert_eq!(
+            p.line(b"%error 5 6 0"),
+            Some(Event::Reply {
+                ours: false,
+                ok: false,
+                lines: vec![],
+            })
+        );
         assert_eq!(
             p.line(b"%output %3 hol\xc3\xa1\\015\\012\\134"),
             Some(Event::Output(3, b"hol\xc3\xa1\r\n\\".to_vec()))
+        );
+    }
+
+    #[test]
+    fn extended_output_and_flow_notifications_parse() {
+        let mut p = Parser::default();
+        assert_eq!(
+            p.line(b"%extended-output %4 15 : a : b\\015"),
+            Some(Event::Output(4, b"a : b\r".to_vec()))
+        );
+        assert_eq!(p.line(b"%begin 1 7 1"), None);
+        assert_eq!(
+            p.line(b"%pause %4"),
+            Some(Event::Pause(4)),
+            "inside its reply"
+        );
+        assert!(matches!(p.line(b"%end 1 7 1"), Some(Event::Reply { .. })));
+        assert_eq!(p.line(b"%continue %4"), Some(Event::Continue(4)));
+        assert_eq!(
+            p.line(b"%subscription-changed titles $0 - - - : x"),
+            Some(Event::SubscriptionChanged)
         );
     }
 
@@ -317,45 +761,19 @@ mod tests {
 
     #[test]
     fn lead_column_and_teammate_grid_tile_the_window() {
-        let layout = lead_and_grid(&[0, 1, 2, 3], 120, 40, 50);
+        let layout = lead_and_grid(&[0, 1, 2, 3], 120, 40, 50).expect("fits");
         let panes = layout.panes();
-        assert_eq!(
-            panes[0].1,
-            Rect {
-                width: 50,
-                height: 40,
-                x: 0,
-                y: 0
-            }
-        );
+        let rect = |width, height, x, y| Rect {
+            width,
+            height,
+            x,
+            y,
+        };
+        assert_eq!(panes[0].1, rect(50, 40, 0, 0));
         // Three teammates: a 2x2 grid with one cell left empty, so the bottom pane spans it.
-        assert_eq!(
-            panes[1].1,
-            Rect {
-                width: 34,
-                height: 20,
-                x: 51,
-                y: 0
-            }
-        );
-        assert_eq!(
-            panes[2].1,
-            Rect {
-                width: 34,
-                height: 20,
-                x: 86,
-                y: 0
-            }
-        );
-        assert_eq!(
-            panes[3].1,
-            Rect {
-                width: 69,
-                height: 19,
-                x: 51,
-                y: 21
-            }
-        );
+        assert_eq!(panes[1].1, rect(34, 20, 51, 0));
+        assert_eq!(panes[2].1, rect(34, 20, 86, 0));
+        assert_eq!(panes[3].1, rect(69, 19, 51, 21));
         let area: u32 = panes
             .iter()
             .map(|(_, r)| r.width as u32 * r.height as u32)
@@ -363,95 +781,152 @@ mod tests {
         let borders = 40 + 69 + 20; // lead|grid column, row border, cell border
         assert_eq!(area + borders, 120 * 40);
     }
+
+    #[test]
+    fn lead_and_grid_should_refuse_a_window_too_small() {
+        assert!(lead_and_grid(&[0, 1, 2, 3, 4], 10, 2, 4).is_none());
+        assert!(lead_and_grid(&[0, 1], 3, 1, 3).is_none());
+        assert!(lead_and_grid(&[0, 1], 3, 1, 1).is_some());
+    }
+
+    #[test]
+    fn reapply_should_impose_ours_only_over_a_foreign_layout() {
+        // Claude's main-vertical for three panes, leader at 30%.
+        let theirs =
+            Layout::parse("0000,100x30,0,0{30x30,0,0,0,69x30,31,0[69x15,31,0,1,69x14,31,16,2]}")
+                .expect("parses");
+        let ours = reapply(&theirs, &[0, 1, 2]).expect("re-applies");
+        assert_eq!(ours.panes()[0].1.width, 40);
+        assert_eq!(reapply(&ours, &[0, 1, 2]), None, "ours is left alone");
+        assert_eq!(reapply(&theirs, &[0, 1]), None, "a stale pane list waits");
+        let alone = Layout::parse("0000,100x30,0,0,7").expect("parses");
+        assert_eq!(reapply(&alone, &[7]), None);
+    }
+
+    #[test]
+    fn repaint_clears_then_draws_rows_and_cursor() {
+        let bytes = repaint(&[b"a".to_vec(), b"b".to_vec()], 3, 1);
+        let mut screen = crate::terminal::Emulator::new(10, 3);
+        let _ = screen.feed(b"old\x1b[3");
+        let _ = screen.feed(&bytes);
+        let _ = screen.feed(b"X");
+        assert_eq!(
+            screen.text().lines().take(2).collect::<Vec<_>>(),
+            ["a         ", "b  X      "]
+        );
+    }
 }
 
-/// Runs a real control client against a throwaway server on its own socket.
+/// Runs real control clients against throwaway servers on sockets of their own.
 #[cfg(test)]
 mod live {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, ChildStdin, Command, Stdio};
-    use std::sync::mpsc;
+    use std::future::Future as _;
+    use std::process::Command;
     use std::time::{Duration, Instant};
 
     use super::*;
     use crate::terminal::Emulator;
 
+    /// A throwaway tmux server, killed with its socket on drop. A detached session keeps it up
+    /// while tests end theirs.
     struct Server {
-        socket: String,
-        client: Child,
-        input: ChildStdin,
-        events: mpsc::Receiver<Event>,
+        name: String,
+        socket: Option<String>,
     }
 
     impl Server {
-        fn tmux(socket: &str) -> Command {
+        fn new(name: &str) -> Server {
+            let mut server = Server {
+                name: format!("quay-test-{}-{name}", std::process::id()),
+                socket: None,
+            };
+            let started = server
+                .tmux()
+                .args(["new-session", "-d", "-s", "keep"])
+                .status();
+            if started.is_ok_and(|s| s.success()) {
+                let path = server
+                    .tmux()
+                    .args(["display", "-p", "#{socket_path}"])
+                    .output();
+                server.socket = path
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().into());
+            }
+            server
+        }
+
+        fn tmux(&self) -> Command {
             let mut cmd = Command::new("tmux");
             // Never the team's own servers: a socket of our own, no config, no TMUX inherited.
-            cmd.args(["-L", socket, "-f", "/dev/null"])
+            cmd.args(["-L", &self.name, "-f", "/dev/null"])
                 .env_remove("TMUX")
                 .env_remove("TMUX_PANE");
             cmd
         }
 
-        fn start(cols: u16, rows: u16) -> Option<Server> {
-            let socket = format!("quay-spike-{}", std::process::id());
-            let mut client = Self::tmux(&socket)
-                .args(["-C", "new-session", "-s", "spike"])
-                .args(["-x", &cols.to_string(), "-y", &rows.to_string()])
-                .arg("sh")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .ok()?;
-            let input = client.stdin.take()?;
-            let stdout = client.stdout.take()?;
-            let (tx, events) = mpsc::channel();
-            std::thread::spawn(move || {
-                let mut parser = Parser::default();
-                for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
-                    if let Some(event) = parser.line(&line)
-                        && tx.send(event).is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            Some(Server {
-                socket,
-                client,
-                input,
-                events,
-            })
+        /// A control client on a new session `t` running `argv`; `None` without tmux.
+        fn client(&self, cols: u16, rows: u16, argv: &[&str]) -> Option<ControlClient> {
+            let mut cmd = self.tmux();
+            cmd.args(["-C", "new-session", "-s", "t"])
+                .args(["-x", &cols.to_string(), "-y", &rows.to_string(), "--"])
+                .args(argv);
+            ControlClient::spawn(cmd).ok()
         }
+    }
 
-        fn send(&mut self, command: &str) {
-            writeln!(self.input, "{command}").expect("control client alive");
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.tmux().arg("kill-server").output();
+            if let Some(path) = self.socket.as_deref().filter(|p| !p.is_empty()) {
+                let _ = std::fs::remove_file(path);
+            }
         }
+    }
 
-        /// Feeds output into one emulator per pane until `done` holds or 3 s pass.
-        fn pump(
-            &self,
-            emulators: &mut Vec<(PaneId, Emulator)>,
-            done: impl Fn(&[(PaneId, Emulator)]) -> bool,
-        ) -> Option<Layout> {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut last_layout = None;
-            while Instant::now() < deadline && !done(emulators) {
-                let Ok(event) = self.events.recv_timeout(Duration::from_millis(50)) else {
-                    continue;
-                };
-                match event {
-                    Event::Output(pane, bytes) => {
-                        if let Some((_, e)) = emulators.iter_mut().find(|(p, _)| *p == pane) {
-                            // tmux already answered any query; a second reply would reach the program.
-                            let _ = e.feed(&bytes);
-                        }
-                    }
-                    Event::LayoutChange { layout, .. } => {
-                        // Size every emulator from the layout tmux confirms, never from pixels.
-                        let panes = layout.panes();
-                        emulators.retain(|(p, _)| panes.iter().any(|(q, _)| q == p));
-                        for (pane, rect) in panes {
+    /// `changes()` polled once: what is there, without waiting.
+    fn take_changes(client: &ControlClient) -> Vec<Change> {
+        let mut changes = std::pin::pin!(client.changes());
+        let mut task = std::task::Context::from_waker(Waker::noop());
+        match changes.as_mut().poll(&mut task) {
+            Poll::Ready(changes) => changes,
+            Poll::Pending => Vec::new(),
+        }
+    }
+
+    /// Feeds each pane's inbox into its emulator, as a view's pump does.
+    fn drain(client: &ControlClient, emulators: &mut [(PaneId, Emulator)]) {
+        for (pane, emulator) in emulators {
+            let inbox = client.inbox(*pane);
+            let (bytes, drained) = {
+                let mut inbox = inbox.lock();
+                (std::mem::take(&mut inbox.bytes), inbox.drained.take())
+            };
+            // tmux already answered any query; a second reply would reach the program.
+            let _ = emulator.feed(&bytes);
+            if let Some(drained) = drained {
+                drained();
+            }
+        }
+    }
+
+    /// Follows layouts and output until `done` holds or 5 s pass; returns the last layout and
+    /// pane list seen.
+    fn run(
+        client: &ControlClient,
+        emulators: &mut Vec<(PaneId, Emulator)>,
+        done: impl Fn(&[(PaneId, Emulator)], &[(PaneId, String)]) -> bool,
+    ) -> (Option<Layout>, Vec<(PaneId, String)>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut last_layout, mut panes) = (None, Vec::new());
+        while Instant::now() < deadline && !done(emulators, &panes) {
+            for change in take_changes(client) {
+                match change {
+                    // Size every emulator from the layout tmux confirms, never from pixels.
+                    Change::Layout(layout) => {
+                        let rects = layout.panes();
+                        emulators.retain(|(p, _)| rects.iter().any(|(q, _)| q == p));
+                        for (pane, rect) in rects {
                             let (cols, rows) = (rect.width.into(), rect.height.into());
                             match emulators.iter_mut().find(|(p, _)| *p == pane) {
                                 Some((_, e)) => e.resize(cols, rows),
@@ -460,57 +935,69 @@ mod live {
                         }
                         last_layout = Some(layout);
                     }
-                    _ => {}
+                    Change::Panes(list) => panes = list,
+                    Change::Exit => {}
                 }
             }
-            last_layout
+            drain(client, emulators);
+            std::thread::sleep(Duration::from_millis(10));
         }
+        (last_layout, panes)
     }
 
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let path = Self::tmux(&self.socket)
-                .args(["display", "-p", "#{socket_path}"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
-            let _ = Self::tmux(&self.socket).arg("kill-server").status();
-            let _ = self.client.wait();
-            if let Ok(path) = path.as_deref()
-                && !path.is_empty()
-            {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+    fn screen(emulators: &[(PaneId, Emulator)], pane: PaneId) -> String {
+        emulators
+            .iter()
+            .find(|(p, _)| *p == pane)
+            .map(|(_, e)| e.text())
+            .unwrap_or_default()
     }
 
     #[test]
-    fn control_client_drives_emulators_and_layouts() {
-        let Some(mut server) = Server::start(120, 40) else {
+    fn control_client_drives_emulators_layouts_and_titles() {
+        let server = Server::new("drive");
+        let Some(client) = server.client(120, 40, &["sh"]) else {
             eprintln!("tmux not installed; skipping");
             return;
         };
-        server.send("refresh-client -C 120x40");
-        let mut emulators = vec![(0, Emulator::new(120, 40))];
-
-        server.send(&send_keys(0, "echo hol\u{e1}-$((40+2))\r".as_bytes()));
-        server.pump(&mut emulators, |e| e[0].1.text().contains("holá-42"));
+        client.resize(120, 40);
+        let mut emulators = Vec::new();
+        // Pane ids are server-wide: the first pane shows up through the layout asked for at start.
+        run(&client, &mut emulators, |e, _| !e.is_empty());
+        let lead = emulators.first().expect("first pane").0;
+        let [a, b, c] = [lead + 1, lead + 2, lead + 3];
+        client.keys(lead)("echo hol\u{e1}-$((40+2))\r".as_bytes());
+        run(&client, &mut emulators, |e, _| {
+            screen(e, lead).contains("holá-42")
+        });
         assert!(
-            emulators[0].1.text().contains("holá-42"),
+            screen(&emulators, lead).contains("holá-42"),
             "{}",
-            emulators[0].1.text()
+            screen(&emulators, lead)
         );
 
-        server.send("split-window -h -t %0 sh");
-        server.send("split-window -v -t %1 sh");
-        server.send("split-window -h -t %2 sh");
-        server.pump(&mut emulators, |e| e.len() == 4);
+        client.0.send(&format!("split-window -h -t %{lead} sh"));
+        client.0.send(&format!("split-window -v -t %{a} sh"));
+        client.0.send(&format!("split-window -h -t %{b} sh"));
+        client.0.send(&format!("select-pane -t %{c} -T researcher"));
+        let (_, panes) = run(&client, &mut emulators, |e, p| {
+            e.len() == 4 && p.iter().any(|(id, t)| *id == c && t == "researcher")
+        });
         assert_eq!(emulators.len(), 4);
+        let order: Vec<PaneId> = panes.iter().map(|(id, _)| *id).collect();
+        assert_eq!(order, [lead, a, b, c], "window order");
+        assert!(panes.contains(&(c, "researcher".into())), "{panes:?}");
 
-        let wanted = lead_and_grid(&[0, 1, 2, 3], 120, 40, 50);
-        server.send(&format!("select-layout -t spike '{}'", wanted.to_tmux()));
-        let confirmed = server
-            .pump(&mut emulators, |_| false)
-            .expect("layout confirmed");
+        let wanted = lead_and_grid(&order, 120, 40, 50).expect("fits");
+        client.select_layout(&wanted);
+        let sized = |e: &[(PaneId, Emulator)]| {
+            wanted.panes().iter().all(|(pane, r)| {
+                e.iter()
+                    .any(|(p, e)| p == pane && e.size() == (r.width.into(), r.height.into()))
+            })
+        };
+        let (confirmed, _) = run(&client, &mut emulators, |e, _| sized(e));
+        let confirmed = confirmed.expect("layout confirmed");
         assert_eq!(confirmed.panes(), wanted.panes());
         for (pane, rect) in confirmed.panes() {
             let e = &emulators
@@ -525,19 +1012,22 @@ mod live {
             );
         }
 
-        server.send(&send_keys(3, b"echo in-pane-three\r"));
-        server.pump(&mut emulators, |e| {
-            e.iter()
-                .any(|(p, e)| *p == 3 && e.text().contains("in-pane-three"))
+        client.keys(c)(b"echo in-pane-three\r");
+        run(&client, &mut emulators, |e, _| {
+            screen(e, c).contains("in-pane-three")
         });
-        let three = &emulators.iter().find(|(p, _)| *p == 3).expect("pane 3").1;
-        assert!(three.text().contains("in-pane-three"), "{}", three.text());
+        assert!(
+            screen(&emulators, c).contains("in-pane-three"),
+            "{}",
+            screen(&emulators, c)
+        );
 
         // The window follows the declared client size; tmux rescales the custom layout.
-        server.send("refresh-client -C 90x30");
-        let shrunk = server
-            .pump(&mut emulators, |_| false)
-            .expect("resize confirmed");
+        client.resize(90, 30);
+        let (shrunk, _) = run(&client, &mut emulators, |e, _| {
+            e.iter().any(|(p, e)| *p == lead && e.size().1 == 30)
+        });
+        let shrunk = shrunk.expect("resize confirmed");
         assert!(
             shrunk
                 .panes()
@@ -547,11 +1037,65 @@ mod live {
             shrunk.panes()
         );
 
-        server.send("kill-pane -t %2");
-        server.pump(&mut emulators, |e| e.len() == 3);
+        let closing = client.inbox(b);
+        client.0.send(&format!("kill-pane -t %{b}"));
+        run(&client, &mut emulators, |e, _| e.len() == 3);
         assert!(
-            emulators.iter().all(|(p, _)| *p != 2),
+            emulators.iter().all(|(p, _)| *p != b),
             "closed pane dropped"
         );
+        assert!(closing.lock().closed, "a closed pane's inbox closes");
+
+        // Dropping the client ends its session.
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let alive = || {
+            server
+                .tmux()
+                .args(["has-session", "-t", "t"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        while alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(), "session outlived its client");
+    }
+
+    #[test]
+    fn a_flooding_pane_is_paused_then_redrawn() {
+        let server = Server::new("flood");
+        let flood = "seq 1 2000000; echo END-OF-FLOOD; exec sleep 30";
+        let Some(client) = server.client(80, 24, &["sh", "-c", flood]) else {
+            eprintln!("tmux not installed; skipping");
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let lead = loop {
+            let known = client.0.state.lock().panes.keys().next().copied();
+            match known {
+                Some(lead) => break lead,
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                None => panic!("no pane"),
+            }
+        };
+        // Nobody feeds the inbox: it outgrows the limit and the client pauses the pane.
+        let inbox = client.inbox(lead);
+        while inbox.lock().drained.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(inbox.lock().drained.is_some(), "pane never paused");
+        // The flood ends while paused, so its last lines exist only in tmux's copy of the screen.
+        std::thread::sleep(Duration::from_secs(2));
+        let mut emulators = vec![(lead, Emulator::new(80, 24))];
+        run(&client, &mut emulators, |e, _| {
+            screen(e, lead).contains("END-OF-FLOOD")
+        });
+        let text = screen(&emulators, lead);
+        assert!(
+            text.contains("2000000") && text.contains("END-OF-FLOOD"),
+            "{text}"
+        );
+        assert!(!client.0.state.lock().panes[&lead].paused, "pane resumed");
     }
 }
