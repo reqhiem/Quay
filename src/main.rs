@@ -1,5 +1,7 @@
+mod theme;
+
 use gpui_kit::component::{
-    ActiveTheme as _, Theme, ThemeMode, h_flex,
+    ActiveTheme as _, h_flex,
     sidebar::{Sidebar, SidebarMenu},
     status_bar::StatusBar,
     tab::{Tab, TabBar},
@@ -47,7 +49,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            theme::apply_theme(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Quay".into()),
