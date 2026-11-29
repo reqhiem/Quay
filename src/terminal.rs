@@ -357,6 +357,11 @@ impl TerminalView {
         self.waiting
     }
 
+    /// Whether the user is typing into this terminal: it has keyboard focus in the window in front.
+    pub(crate) fn has_focus(&self, window: &Window) -> bool {
+        window.is_window_active() && self.focus.is_focused(window)
+    }
+
     fn write(&mut self, bytes: &[u8]) {
         if let Some(write) = &self.writer {
             write(bytes);

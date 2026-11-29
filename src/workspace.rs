@@ -26,7 +26,7 @@ use crate::files::{self, FilesPanel, OpenFile};
 use crate::new_tab::{self, Launch};
 use crate::project::{self, Host, Location, Project};
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
-use crate::teams::{self, TeamsView};
+use crate::teams::{self, Status, TeamsView};
 use crate::terminal::{TerminalEvent, TerminalView};
 
 actions!(
@@ -161,11 +161,15 @@ impl Pane {
         }
     }
 
-    /// Whether a teammate waits for the user.
-    fn waiting(&self, cx: &App) -> bool {
-        match (&self.view, self.exited) {
-            (PaneView::Team(team), None) => team.read(cx).needs_input(cx),
-            _ => false,
+    /// Whether the program, or a teammate, waits for the user, who isn't already in it.
+    fn waiting(&self, window: &Window, cx: &App) -> bool {
+        match &self.view {
+            PaneView::Terminal(view) => {
+                let view = view.read(cx);
+                Status::of(self.exited, view.needs_input(), view.has_focus(window))
+                    == Status::NeedsInput
+            }
+            PaneView::Team(team) => self.exited.is_none() && team.read(cx).needs_input(window, cx),
         }
     }
 
@@ -341,9 +345,19 @@ impl Workspace {
         let mut subscriptions = vec![focus];
         match &view {
             PaneView::Terminal(view) => {
-                subscriptions.push(cx.subscribe(view, move |this, _, event, cx| {
-                    this.pane_exited(id, event, cx)
-                }))
+                let mut rang = false;
+                subscriptions.extend([
+                    cx.subscribe(view, move |this, _, event, cx| {
+                        this.pane_exited(id, event, cx)
+                    }),
+                    // A background tab isn't painted, so its bell must wake the title bar.
+                    cx.observe(view, move |_, view, cx| {
+                        let now = view.read(cx).needs_input();
+                        if std::mem::replace(&mut rang, now) != now {
+                            cx.notify();
+                        }
+                    }),
+                ]);
             }
             PaneView::Team(view) => subscriptions.extend([
                 cx.subscribe(view, move |this, _, event, cx| {
@@ -815,7 +829,14 @@ impl Workspace {
     }
 
     /// Agent, status, worktree and the pane's actions; splits only on the focused pane.
-    fn pane_header(&self, id: PaneId, pane: &Pane, focused: bool, cx: &Context<Self>) -> Div {
+    fn pane_header(
+        &self,
+        id: PaneId,
+        pane: &Pane,
+        focused: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let theme = cx.theme();
         let agent = pane.launch.agent;
         let path = &pane.launch.path;
@@ -834,7 +855,7 @@ impl Workspace {
         let action = |id: (&'static str, PaneId), icon: IconName| {
             Button::new(id).icon(icon).ghost().xsmall()
         };
-        let waiting = pane.waiting(cx);
+        let waiting = pane.waiting(window, cx);
         let status = match pane.exited {
             None if waiting => theme.warning,
             None => theme.success,
@@ -921,7 +942,13 @@ impl Workspace {
             )
     }
 
-    fn render_layout(&self, tab: &PaneTab, layout: &Layout, cx: &Context<Self>) -> AnyElement {
+    fn render_layout(
+        &self,
+        tab: &PaneTab,
+        layout: &Layout,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         match layout {
             Layout::Pane(id) => {
                 let pane = &tab.panes[id];
@@ -944,7 +971,7 @@ impl Workspace {
                             window.focus(&handle, cx)
                         }
                     })
-                    .child(self.pane_header(*id, pane, tab.focused == *id, cx))
+                    .child(self.pane_header(*id, pane, tab.focused == *id, window, cx))
                     .child(
                         div()
                             .flex_1()
@@ -960,20 +987,20 @@ impl Workspace {
             Layout::Split { id, axis, a, b } => h_resizable(("split", *id))
                 .with_state(&tab.splits[id])
                 .axis(*axis)
-                .child(resizable_panel().child(self.render_layout(tab, a, cx)))
-                .child(resizable_panel().child(self.render_layout(tab, b, cx)))
+                .child(resizable_panel().child(self.render_layout(tab, a, window, cx)))
+                .child(resizable_panel().child(self.render_layout(tab, b, window, cx)))
                 .into_any_element(),
         }
     }
 
-    fn tab(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn tab(&self, ix: usize, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let active = ix == self.active;
         // The tab in front shows its own panes' headers.
         let waiting = !active
             && self.tabs[ix]
                 .panes()
-                .is_some_and(|tab| tab.panes.values().any(|p| p.waiting(cx)));
+                .is_some_and(|tab| tab.panes.values().any(|p| p.waiting(window, cx)));
         h_flex()
             .id(("tab", ix))
             .h_full()
@@ -1058,9 +1085,11 @@ impl Workspace {
 
     /// One 32px row per Figma: logo, menu, sidebar toggle, tabs, new tab, drag space,
     /// files toggle, then the window controls TitleBar adds.
-    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pane = self.tabs[self.active].focus_handle(cx);
-        let tabs: Vec<_> = (0..self.tabs.len()).map(|ix| self.tab(ix, cx)).collect();
+        let tabs: Vec<_> = (0..self.tabs.len())
+            .map(|ix| self.tab(ix, window, cx))
+            .collect();
         let theme = cx.theme();
         // Figma's toggled fill is the selection colour, not gpui-kit's pressed grey.
         let toggled = theme.list_active;
@@ -1218,10 +1247,10 @@ fn agent_tile(agent: Agent, cx: &App) -> Div {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title_bar = self.title_bar(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title_bar = self.title_bar(window, cx);
         let content = match &self.tabs[self.active] {
-            Tab::Panes(tab) => self.render_layout(tab, &tab.layout, cx),
+            Tab::Panes(tab) => self.render_layout(tab, &tab.layout, window, cx),
             Tab::File(tab) => tab.view.clone().into_any_element(),
         };
         let theme = cx.theme();

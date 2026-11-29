@@ -39,7 +39,7 @@ struct TeamPane {
     id: PaneId,
     view: Entity<TerminalView>,
     _focus: Subscription,
-    /// Tells the workspace, which sees only the team, when a bell flips [`TeamsView::needs_input`].
+    /// Tells the workspace, which sees only the team, when a bell flips [`TeamsView::rang`].
     _bell: Subscription,
 }
 
@@ -163,7 +163,7 @@ pub struct TeamsView {
     declared: Option<(u16, u16)>,
     /// The layout last sent and how many times in a row, so one tmux won't take can't loop.
     sent: Option<(String, u8)>,
-    /// [`TeamsView::needs_input`] as last notified.
+    /// [`TeamsView::rang`] as last notified.
     waiting: bool,
     ended: bool,
     settle: Option<Task<()>>,
@@ -228,8 +228,8 @@ impl TeamsView {
         }
     }
 
-    /// Whether a running pane rang the bell and the user hasn't answered since.
-    pub fn needs_input(&self, cx: &App) -> bool {
+    /// Whether a running pane rang the bell and the user hasn't answered since, shown or not.
+    fn rang(&self, cx: &App) -> bool {
         self.panes.iter().any(|pane| {
             let dead = self
                 .info
@@ -237,6 +237,24 @@ impl TeamsView {
                 .any(|i| i.id == pane.id && i.exit.is_some());
             !dead && pane.view.read(cx).needs_input()
         })
+    }
+
+    /// What `pane`'s header says: the bell is kept but not shown while the user is in the pane.
+    fn status(&self, pane: &TeamPane, window: &Window, cx: &App) -> Status {
+        let exit = self
+            .info
+            .iter()
+            .find(|i| i.id == pane.id)
+            .and_then(|i| i.exit);
+        let view = pane.view.read(cx);
+        Status::of(exit, view.needs_input(), view.has_focus(window))
+    }
+
+    /// Whether a pane other than the one the user is in asks for them.
+    pub fn needs_input(&self, window: &Window, cx: &App) -> bool {
+        self.panes
+            .iter()
+            .any(|pane| self.status(pane, window, cx) == Status::NeedsInput)
     }
 
     /// Applies what the client reported; `true` once the session is gone.
@@ -266,7 +284,7 @@ impl TeamsView {
                 }
             }
         }
-        self.waiting = self.needs_input(cx);
+        self.waiting = self.rang(cx);
         cx.notify();
         false
     }
@@ -298,7 +316,7 @@ impl TeamsView {
                             cx.notify();
                         });
                     let bell = cx.observe(&view, |this, _, cx| {
-                        let waiting = this.needs_input(cx);
+                        let waiting = this.rang(cx);
                         if std::mem::replace(&mut this.waiting, waiting) != waiting {
                             cx.notify();
                         }
@@ -389,7 +407,13 @@ impl TeamsView {
 
     /// The workspace's pane header: "team-lead" or the teammate's pane title. Marked focused only
     /// while the team holds focus, as the workspace marks only one pane.
-    fn header(&self, pane: &TeamPane, team_focused: bool, cx: &Context<Self>) -> Div {
+    fn header(
+        &self,
+        pane: &TeamPane,
+        team_focused: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let info = self.info.iter().find(|i| i.id == pane.id);
         let lead = self.info.first().is_none_or(|i| i.id == pane.id);
         let name = match info {
@@ -400,9 +424,7 @@ impl TeamsView {
         };
         let exit = info.and_then(|i| i.exit);
         let focused = team_focused && self.focused == Some(pane.id);
-        // The pane in front needs no flag: the user sees what it asks.
-        let waiting = !focused && pane.view.read(cx).needs_input();
-        let status = Status::of(exit, waiting);
+        let status = self.status(pane, window, cx);
         let (dot, id) = (status.dot(cx), pane.id);
         // Teammates name themselves: a long title truncates in a narrow pane.
         let name = div().min_w_0().truncate().child(name);
@@ -437,7 +459,7 @@ impl TeamsView {
 
 /// What a pane header says about its program, besides its name.
 #[derive(Debug, PartialEq)]
-enum Status {
+pub(crate) enum Status {
     Running,
     /// Rang the bell and the user hasn't typed since.
     NeedsInput,
@@ -447,10 +469,11 @@ enum Status {
 }
 
 impl Status {
-    /// An exit outranks a bell.
-    fn of(exit: Option<Option<i32>>, waiting: bool) -> Self {
+    /// An exit outranks a bell; a bell is kept but not shown while the user is in the pane, as
+    /// they see what it asks.
+    pub(crate) fn of(exit: Option<Option<i32>>, rang: bool, focused: bool) -> Self {
         match exit {
-            None if waiting => Status::NeedsInput,
+            None if rang && !focused => Status::NeedsInput,
             None => Status::Running,
             Some(Some(0)) => Status::Exited,
             Some(_) => Status::Failed,
@@ -518,7 +541,7 @@ impl Render for TeamsView {
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         window.focus(&handle, cx)
                     })
-                    .child(self.header(pane, team_focused, cx))
+                    .child(self.header(pane, team_focused, window, cx))
                     .child(div().flex_1().min_h_0().child(pane.view.clone())),
             )
         });
@@ -611,11 +634,23 @@ mod tests {
 
     #[test]
     fn status_should_say_exited_only_for_a_clean_exit() {
-        assert_eq!(Status::of(None, false), Status::Running);
-        assert_eq!(Status::of(None, true), Status::NeedsInput);
-        assert_eq!(Status::of(Some(Some(0)), true), Status::Exited);
-        assert_eq!(Status::of(Some(Some(3)), false), Status::Failed);
-        assert_eq!(Status::of(Some(None), true), Status::Failed, "a signal");
+        assert_eq!(Status::of(None, false, false), Status::Running);
+        assert_eq!(Status::of(None, true, false), Status::NeedsInput);
+        assert_eq!(Status::of(Some(Some(0)), true, false), Status::Exited);
+        assert_eq!(Status::of(Some(Some(3)), false, false), Status::Failed);
+        assert_eq!(
+            Status::of(Some(None), true, false),
+            Status::Failed,
+            "a signal"
+        );
+    }
+
+    /// The bell is kept but hidden while the user is in the pane.
+    #[test]
+    fn status_should_hide_a_bell_only_while_the_pane_is_focused() {
+        assert_eq!(Status::of(None, true, true), Status::Running);
+        assert_eq!(Status::of(None, false, true), Status::Running);
+        assert_eq!(Status::of(Some(Some(3)), true, true), Status::Failed);
     }
 
     #[test]
@@ -806,7 +841,7 @@ mod tests {
                     })
                     .expect("headless window");
                 cx.observe(&team, move |team, cx| {
-                    told_in.set(told_in.get() || team.read(cx).needs_input(cx));
+                    told_in.set(told_in.get() || team.read(cx).rang(cx));
                 })
                 .detach();
                 cx.spawn(async move |cx| {
@@ -930,7 +965,7 @@ mod tests {
                     .expect("headless window");
                 let seen = Rc::clone(&told_in);
                 cx.observe(&team, move |team, cx| {
-                    seen.set(seen.get() || team.read(cx).needs_input(cx));
+                    seen.set(seen.get() || team.read(cx).rang(cx));
                 })
                 .detach();
                 cx.spawn(async move |cx| {
