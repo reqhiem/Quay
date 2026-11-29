@@ -334,33 +334,101 @@ impl Workspace {
         self.focus_active(window, cx);
     }
 
-    /// Closes the focused pane; the last pane of a tab closes the tab.
-    fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes pane `closing` of the active tab; the last pane of a tab closes the tab.
+    fn close_pane(&mut self, closing: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let tab = &mut self.tabs[self.active];
         let order = tab.layout.panes();
-        let closing = tab.focused;
         let Some(layout) = tab.layout.clone().remove(closing) else {
             return self.close_tab(self.active, window, cx);
         };
-        // Focus falls to the pane before the closed one, or the next if it was first.
-        let ix = order.iter().position(|&p| p == closing).unwrap_or(0);
-        tab.focused = order[if ix == 0 { 1 } else { ix - 1 }];
+        if tab.focused == closing {
+            // Focus falls to the pane before the closed one, or the next if it was first.
+            let ix = order.iter().position(|&p| p == closing).unwrap_or(0);
+            tab.focused = order[if ix == 0 { 1 } else { ix - 1 }];
+        }
         tab.layout = layout;
         tab.panes.remove(&closing);
         self.sync_agents(cx);
         self.focus_active(window, cx);
     }
 
-    fn render_layout(&self, tab: &Tab, layout: &Layout, cx: &App) -> AnyElement {
+    /// Agent, status, worktree and the pane's actions; splits only on the focused pane.
+    fn pane_header(&self, id: PaneId, pane: &Pane, focused: bool, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let agent = pane.launch.agent;
+        let path = &pane.launch.path;
+        let worktree = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let action = |id: (&'static str, PaneId), icon: IconName| {
+            Button::new(id).icon(icon).ghost().xsmall()
+        };
+        h_flex()
+            .h(rems(1.875))
+            .flex_shrink_0()
+            .px_2()
+            .gap_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(if focused {
+                theme.secondary
+            } else {
+                theme.tab_bar
+            })
+            .text_xs()
+            .child(agent_tile(agent, cx))
+            .child(
+                div()
+                    .size(rems(0.4375))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(theme.success),
+            )
+            .child(agent.label())
+            .child(
+                Icon::new(IconName::GitBranch)
+                    .size_3p5()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(worktree),
+            )
+            .when(focused, |row| {
+                row.child(
+                    action(("split-right", id), IconName::Columns2).on_click(cx.listener(
+                        |this, _, window, cx| this.split_shell(Axis::Horizontal, window, cx),
+                    )),
+                )
+                .child(action(("split-down", id), IconName::Rows2).on_click(
+                    cx.listener(|this, _, window, cx| this.split_shell(Axis::Vertical, window, cx)),
+                ))
+            })
+            .child(
+                action(("close-pane", id), IconName::Close).on_click(
+                    cx.listener(move |this, _, window, cx| this.close_pane(id, window, cx)),
+                ),
+            )
+    }
+
+    fn render_layout(&self, tab: &Tab, layout: &Layout, cx: &Context<Self>) -> AnyElement {
         match layout {
             Layout::Pane(id) => {
-                let view = tab.panes[id].view.clone();
+                let pane = &tab.panes[id];
+                let view = pane.view.clone();
                 let handle = view.focus_handle(cx);
                 // Only a split needs to show which pane has focus; every pane keeps the
                 // border so focusing one doesn't shift the grid.
                 let marked = tab.panes.len() > 1 && tab.focused == *id;
                 // The terminal has no click handling of its own, so clicking a pane focuses it here.
-                div()
+                v_flex()
                     .size_full()
                     .border_1()
                     .border_color(if marked {
@@ -371,7 +439,8 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         window.focus(&handle, cx)
                     })
-                    .child(view)
+                    .child(self.pane_header(*id, pane, tab.focused == *id, cx))
+                    .child(div().flex_1().min_h_0().child(view))
                     .into_any_element()
             }
             Layout::Split { id, axis, a, b } => h_resizable(("split", *id))
@@ -546,7 +615,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
                 this.split_shell(Axis::Vertical, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ClosePane, window, cx| this.close_pane(window, cx)))
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
+                this.close_pane(this.tabs[this.active].focused, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
             )
