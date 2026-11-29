@@ -7,3 +7,9 @@ rust-version = "1.100"
 [dependencies]
 alacritty_terminal = "0.26"
 gpui-kit = "0.11"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
