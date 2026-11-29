@@ -49,7 +49,7 @@ impl Workspace {
         });
         Self {
             sidebar,
-            terminal: cx.new(|cx| TerminalView::new(cwd, window, cx)),
+            terminal: cx.new(|cx| TerminalView::new(cwd, None, window, cx)),
             files,
             _subscriptions: vec![retarget],
         }

@@ -35,19 +35,27 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `command` is the argv to run; `None` runs the user's shell.
+    pub fn new(
+        cwd: PathBuf,
+        command: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (cols, rows) = (80, 24);
         let mut emulator = Emulator::new(cols, rows);
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let command = command.unwrap_or_else(|| vec![shell()]);
+        let (program, args) = command.split_first().expect("non-empty command");
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let (pty, reader) = match spawn(
-            &shell,
-            &[],
+            program,
+            &args,
             &cwd,
             window_size(cols, rows, size(px(1.), px(1.))),
         ) {
             Ok((pty, reader)) => (Some(pty), Some(pump(reader, cx))),
             Err(err) => {
-                emulator.feed(format!("quay: cannot start {shell}: {err}\r\n").as_bytes());
+                emulator.feed(format!("quay: cannot start {program}: {err}\r\n").as_bytes());
                 (None, None)
             }
         };
@@ -354,6 +362,10 @@ fn window_size(cols: usize, rows: usize, cell: Size<Pixels>) -> WindowSize {
         cell_width: f32::from(cell.width) as u16,
         cell_height: f32::from(cell.height) as u16,
     }
+}
+
+pub fn shell() -> String {
+    std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
 }
 
 fn spawn(program: &str, args: &[&str], cwd: &Path, size: WindowSize) -> io::Result<(Pty, File)> {
