@@ -75,9 +75,21 @@ impl Agent {
             Agent::ClaudeCode => Some("claude"),
             // Runs inside tmux (see `tmux_control`). The env var is in the command because a
             // tmux server that is already running gives new sessions its own environment.
-            Agent::ClaudeTeams => {
-                Some("env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux")
-            }
+            // Claude rings no bell in tmux, so hooks mark the pane waiting on the user
+            // (`tmux::PaneInfo::asks`). They add to the user's own hooks, teammates inherit
+            // them, and each ends in `|| true`: a failing UserPromptSubmit hook blocks the prompt.
+            // No `idle_prompt`: it fires for every teammate idle a minute, waiting on the lead.
+            Agent::ClaudeTeams => Some(concat!(
+                "env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux --settings '",
+                r#"{"hooks":{"#,
+                r#""PermissionRequest":[{"hooks":[{"type":"command","command":"tmux set -p -t $TMUX_PANE @quay_state needs-input || true"}]}],"#,
+                r#""Notification":[{"matcher":"permission_prompt|elicitation_dialog","#,
+                r#""hooks":[{"type":"command","command":"tmux set -p -t $TMUX_PANE @quay_state needs-input || true"}]}],"#,
+                r#""UserPromptSubmit":[{"hooks":[{"type":"command","command":"tmux set -p -u -t $TMUX_PANE @quay_state || true"}]}],"#,
+                r#""PostToolUse":[{"hooks":[{"type":"command","command":"tmux set -p -u -t $TMUX_PANE @quay_state || true"}]}],"#,
+                r#""Stop":[{"hooks":[{"type":"command","command":"tmux set -p -u -t $TMUX_PANE @quay_state || true"}]}]"#,
+                "}}'"
+            )),
             Agent::Codex => Some("codex"),
             Agent::Antigravity => Some("agy"),
             Agent::Shell => None,
@@ -199,12 +211,10 @@ mod tests {
                 "--"
             ]
         );
+        assert_eq!(argv[17], "-lic");
         assert_eq!(
-            argv[17..],
-            [
-                "-lic",
-                "exec env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux"
-            ]
+            argv[18],
+            format!("exec {}", Agent::ClaudeTeams.line().unwrap())
         );
         let remote = Agent::ClaudeTeams.tmux_control(
             &at(Host::Ssh("me@box".into())),
@@ -212,9 +222,36 @@ mod tests {
             "s1",
         );
         assert_eq!(remote[..4], ["ssh", "-T", "--", "me@box"]);
+        let line = Agent::ClaudeTeams.line().unwrap();
         assert_eq!(
             remote[4],
-            r#"cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 'exec "$SHELL" -lic '\''exec env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux'\'''"#
+            format!(
+                "cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 {}",
+                quote(&format!(
+                    r#"exec "$SHELL" -lic {}"#,
+                    quote(&format!("exec {line}"))
+                ))
+            )
+        );
+    }
+
+    #[test]
+    fn teams_hooks_should_mark_asking_panes_and_never_fail() {
+        let line = Agent::ClaudeTeams.line().unwrap();
+        let json = line
+            .split_once("--settings '")
+            .unwrap()
+            .1
+            .strip_suffix('\'');
+        let settings: serde_json::Value = serde_json::from_str(json.unwrap()).unwrap();
+        let hooks = settings["hooks"].as_object().unwrap();
+        let command = |event: &str| hooks[event][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command("PermissionRequest").ends_with("@quay_state needs-input || true"));
+        assert!(command("Stop").contains(" -u "));
+        assert!(
+            hooks
+                .keys()
+                .all(|event| command(event).ends_with("|| true"))
         );
     }
 
