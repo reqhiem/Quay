@@ -75,7 +75,7 @@ impl TerminalView {
                 return;
             }
             if view
-                .update(cx, |view, _| view.key(&event.keystroke))
+                .update(cx, |view, cx| view.key(&event.keystroke, cx))
                 .unwrap_or(false)
             {
                 cx.stop_propagation();
@@ -92,13 +92,30 @@ impl TerminalView {
         }
     }
 
-    fn key(&mut self, keystroke: &Keystroke) -> bool {
+    fn key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let held = keystroke.modifiers;
+        let shortcut = held == Modifiers::control_shift() || held == Modifiers::command();
+        if shortcut && keystroke.key == "v" {
+            self.paste(cx);
+            return true;
+        }
         let app_cursor = self.emulator.term.mode().contains(TermMode::APP_CURSOR);
         let Some(bytes) = key_bytes(keystroke, app_cursor) else {
             return false;
         };
         self.write(&bytes);
         true
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let bracketed = self
+                .emulator
+                .term
+                .mode()
+                .contains(TermMode::BRACKETED_PASTE);
+            self.write(&paste_bytes(&text, bracketed));
+        }
     }
 
     fn feed(&mut self, bytes: &[u8]) {
@@ -575,6 +592,17 @@ fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Pasted text as a typed shell expects it: line ends as Enter, and wrapped when the program
+/// asked for bracketed paste. ESC is dropped there so the text can't end the bracket early.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed {
+        format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes()
+    } else {
+        text.into_bytes()
+    }
+}
+
 fn control(key: &str) -> Option<u8> {
     match key {
         "space" | "@" => Some(0),
@@ -601,7 +629,7 @@ mod tests {
     use gpui_kit::{AppContext as _, Keystroke, WindowOptions, WindowingRequest, px, size};
 
     // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
-    use super::{Emulator, TerminalView, key_bytes, spawn, window_size, writer};
+    use super::{Emulator, TerminalView, key_bytes, paste_bytes, spawn, window_size, writer};
 
     fn screen_text(emulator: &Emulator) -> String {
         let term = &emulator.term;
@@ -675,6 +703,15 @@ mod tests {
         assert_eq!(sent("ctrl-shift-c", false), None);
         assert_eq!(sent("up", false), Some(b"\x1b[A".to_vec()));
         assert_eq!(sent("up", true), Some(b"\x1bOA".to_vec()));
+    }
+
+    #[test]
+    fn paste_brackets_only_when_asked() {
+        assert_eq!(paste_bytes("a\nb", false), b"a\rb".to_vec());
+        assert_eq!(
+            paste_bytes("a\x1b[201~b", true),
+            b"\x1b[200~a[201~b\x1b[201~".to_vec()
+        );
     }
 
     #[test]
