@@ -26,6 +26,7 @@ use alacritty_terminal::{
     vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
 };
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::theme::ANSI;
@@ -46,6 +47,8 @@ pub struct TerminalView {
     selecting: bool,
     /// The last cell a motion report went out for, so moving within a cell sends nothing.
     mouse_cell: Option<(usize, usize)>,
+    /// A tmux pane: tmux sizes it from the layout and answers terminal queries itself.
+    tmux: bool,
     _reader: Option<Task<()>>,
     _keys: Subscription,
 }
@@ -83,9 +86,34 @@ impl TerminalView {
                 (None, None, None)
             }
         };
+        let view = Self::with(emulator, pty, writer, reader, false, cx);
+        window.focus(&view.focus, cx);
+        view
+    }
 
+    /// A tmux pane's view: output from `inbox`, input to `keys`, `cols` x `rows` until its
+    /// owner sets the size tmux confirms.
+    pub(crate) fn tmux_pane(
+        inbox: Arc<FairMutex<Inbox>>,
+        keys: impl Fn(&[u8]) + 'static,
+        cols: usize,
+        rows: usize,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let reader = Some(pump(inbox, cx));
+        let emulator = Emulator::new(cols, rows);
+        Self::with(emulator, None, Some(Box::new(keys)), reader, true, cx)
+    }
+
+    fn with(
+        emulator: Emulator,
+        pty: Option<Pty>,
+        writer: Option<Sink>,
+        reader: Option<Task<()>>,
+        tmux: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
-        window.focus(&focus, cx);
         // An interceptor runs before key bindings, so Tab and Ctrl+C reach the shell
         // instead of gpui-base Root's focus-cycling and Copy bindings.
         let view = cx.weak_entity();
@@ -112,6 +140,7 @@ impl TerminalView {
             scroll_rest: px(0.),
             mouse_cell: None,
             selecting: false,
+            tmux,
             _reader: reader,
             _keys: keys,
         }
@@ -305,7 +334,7 @@ impl TerminalView {
 
     fn feed(&mut self, bytes: &[u8]) {
         let replies = self.emulator.feed(bytes);
-        if !replies.is_empty() {
+        if !replies.is_empty() && !self.tmux {
             self.write(&replies);
         }
     }
@@ -318,8 +347,17 @@ impl TerminalView {
 
     /// `Some` once the child has exited, with its exit code when it has one.
     fn exit_status(&mut self) -> Option<Option<i32>> {
-        let ChildEvent::Exited(status) = self.pty.as_mut()?.next_child_event()?;
+        let Some(pty) = self.pty.as_mut() else {
+            return Some(None);
+        };
+        let ChildEvent::Exited(status) = pty.next_child_event()?;
         Some(status.and_then(|status| status.code()))
+    }
+
+    /// Sets a tmux pane's size, as tmux confirmed it.
+    pub(crate) fn set_size(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) {
+        self.resize(cols, rows, self.cell);
+        cx.notify();
     }
 
     fn resize(&mut self, cols: usize, rows: usize, cell: Size<Pixels>) {
@@ -438,27 +476,17 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (font, font_size, cell) = mono(window, cx);
         let theme = cx.theme();
         let (fg, bg, selected) = (theme.foreground, theme.background, theme.selection);
-        let font_size = theme.mono_font_size;
-        let font = Font {
-            features: FontFeatures::disable_ligatures(),
-            ..font(theme.mono_font_family.clone())
-        };
-        let text = window.text_system();
-        let cell_width = text
-            .advance(text.resolve_font(&font), font_size, 'm')
-            .map_or(font_size * 0.6, |advance| advance.width);
-        // ponytail: fixed 1.3 leading; derive from font ascent/descent if box-drawing shows gaps.
-        let cell = size(cell_width, (font_size * 1.3).round());
         self.cell = cell;
         let view = cx.entity();
         let focus = self.focus.clone();
+        let tmux = self.tmux;
 
         div()
             .size_full()
-            .pl_4()
-            .pt_3()
+            .when(!tmux, |term| term.pl_4().pt_3())
             .bg(bg)
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::wheel))
@@ -481,7 +509,9 @@ impl Render for TerminalView {
                         let focused = focus.is_focused(window);
                         let (frame, hollow) = view.update(cx, |view, _| {
                             view.origin = bounds.origin;
-                            view.resize(cols, rows, cell);
+                            if !tmux {
+                                view.resize(cols, rows, cell);
+                            }
                             view.emulator.frame(fg, bg, selected, focused)
                         });
                         paint(frame, bounds.origin, cell, &font, font_size, window, cx);
@@ -497,7 +527,29 @@ impl Render for TerminalView {
     }
 }
 
-/// Byte-fed screen. The PTY is one byte source; tmux control mode will be another.
+/// The terminal font, its size, and the size of one cell.
+fn mono(window: &Window, cx: &App) -> (Font, Pixels, Size<Pixels>) {
+    let theme = cx.theme();
+    let font_size = theme.mono_font_size;
+    let font = Font {
+        features: FontFeatures::disable_ligatures(),
+        ..font(theme.mono_font_family.clone())
+    };
+    let text = window.text_system();
+    let cell_width = text
+        .advance(text.resolve_font(&font), font_size, 'm')
+        .map_or(font_size * 0.6, |advance| advance.width);
+    // ponytail: fixed 1.3 leading; derive from font ascent/descent if box-drawing shows gaps.
+    let cell = size(cell_width, (font_size * 1.3).round());
+    (font, font_size, cell)
+}
+
+/// The size of one terminal cell, as every `TerminalView` paints it.
+pub(crate) fn cell_size(window: &Window, cx: &App) -> Size<Pixels> {
+    mono(window, cx).2
+}
+
+/// Byte-fed screen, fed from a PTY or a tmux pane.
 pub(crate) struct Emulator {
     term: Term<Replies>,
     parser: Processor,

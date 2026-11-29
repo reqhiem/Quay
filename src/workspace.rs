@@ -21,6 +21,7 @@ use crate::files::FilesPanel;
 use crate::new_tab::{self, Launch};
 use crate::project::{self, Host, Location, Project};
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
+use crate::teams::{self, TeamsView};
 use crate::terminal::{TerminalEvent, TerminalView};
 
 actions!(
@@ -111,13 +112,46 @@ impl Layout {
     }
 }
 
+/// A pane's content: one terminal, or a whole Claude Code team in tmux.
+enum PaneView {
+    Terminal(Entity<TerminalView>),
+    Team(Entity<TeamsView>),
+}
+
+impl PaneView {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            PaneView::Terminal(view) => view.focus_handle(cx),
+            PaneView::Team(view) => view.focus_handle(cx),
+        }
+    }
+
+    fn element(&self) -> AnyElement {
+        match self {
+            PaneView::Terminal(view) => view.clone().into_any_element(),
+            PaneView::Team(view) => view.clone().into_any_element(),
+        }
+    }
+}
+
 struct Pane {
-    view: Entity<TerminalView>,
+    view: PaneView,
     /// What the pane runs and where; `launch.path` is its worktree.
     launch: Launch,
     /// `Some` once the program exited, with its exit code when it has one.
     exited: Option<Option<i32>>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Pane {
+    /// How many programs the pane runs: a team counts each of its panes.
+    fn running(&self, cx: &App) -> usize {
+        match (&self.view, self.exited) {
+            (_, Some(_)) => 0,
+            (PaneView::Terminal(_), None) => 1,
+            (PaneView::Team(team), None) => team.read(cx).live_panes(),
+        }
+    }
 }
 
 struct Tab {
@@ -205,8 +239,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Pane {
-        // The terminal takes focus itself on creation.
-        let view = cx.new(|cx| TerminalView::new(launch.cwd(), launch.command(), window, cx));
+        // The view takes focus itself on creation.
+        let view = match launch.agent {
+            // ponytail: a remote team needs tmux 3.2+ on the host and isn't checked for it.
+            Agent::ClaudeTeams => {
+                let command = teams::command(&launch);
+                PaneView::Team(cx.new(|cx| TeamsView::new(command, window, cx)))
+            }
+            _ => PaneView::Terminal(
+                cx.new(|cx| TerminalView::new(launch.cwd(), launch.command(), window, cx)),
+            ),
+        };
         let handle = view.focus_handle(cx);
         let focus = cx.on_focus_in(&handle, window, move |this, _, cx| {
             if let Some(tab) = this.tabs.iter_mut().find(|t| t.panes.contains_key(&id)) {
@@ -214,20 +257,40 @@ impl Workspace {
                 cx.notify();
             }
         });
-        let exit = cx.subscribe(&view, move |this, _, TerminalEvent::Exited(code), cx| {
-            let Some(pane) = this.tabs.iter_mut().find_map(|t| t.panes.get_mut(&id)) else {
-                return;
-            };
-            pane.exited = Some(*code);
-            this.sync_agents(cx);
-            cx.notify();
-        });
+        let mut subscriptions = vec![focus];
+        match &view {
+            PaneView::Terminal(view) => {
+                subscriptions.push(cx.subscribe(view, move |this, _, event, cx| {
+                    this.pane_exited(id, event, cx)
+                }))
+            }
+            PaneView::Team(view) => subscriptions.extend([
+                cx.subscribe(view, move |this, _, event, cx| {
+                    this.pane_exited(id, event, cx)
+                }),
+                // Teammates come and go.
+                cx.observe(view, |this, _, cx| {
+                    this.sync_agents(cx);
+                    cx.notify();
+                }),
+            ]),
+        }
         Pane {
             view,
             launch,
             exited: None,
-            _subscriptions: [focus, exit],
+            _subscriptions: subscriptions,
         }
+    }
+
+    fn pane_exited(&mut self, id: PaneId, event: &TerminalEvent, cx: &mut Context<Self>) {
+        let TerminalEvent::Exited(code) = event;
+        let Some(pane) = self.tabs.iter_mut().find_map(|t| t.panes.get_mut(&id)) else {
+            return;
+        };
+        pane.exited = Some(*code);
+        self.sync_agents(cx);
+        cx.notify();
     }
 
     /// Runs an exited pane of the active tab again, in place.
@@ -241,22 +304,24 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Panes whose program is still running, in every tab.
-    fn live_panes(&self) -> impl Iterator<Item = &Pane> {
+    /// Every pane with a program still running, with how many it runs.
+    fn live_panes<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Pane, usize)> {
         self.tabs
             .iter()
             .flat_map(|tab| tab.panes.values())
-            .filter(|pane| pane.exited.is_none())
+            .map(|pane| (pane, pane.running(cx)))
+            .filter(|(_, n)| *n > 0)
     }
 
     /// Each running agent with how many panes run it, then a token placeholder.
     // ponytail: "—" until token usage is read from the agents' logs.
     fn status_usage(&self, cx: &Context<Self>) -> Div {
         let counts = Agent::ALL.into_iter().filter_map(|agent| {
-            let n = self
-                .live_panes()
-                .filter(|p| p.launch.agent == agent)
-                .count();
+            let n: usize = self
+                .live_panes(cx)
+                .filter(|(p, _)| p.launch.agent == agent)
+                .map(|(_, n)| n)
+                .sum();
             (n > 0).then_some((agent, n))
         });
         h_flex()
@@ -277,8 +342,10 @@ impl Workspace {
     // ponytail: paths only, so a remote worktree at the same path as a local one shares its agents.
     fn sync_agents(&self, cx: &mut Context<Self>) {
         let agents = self
-            .live_panes()
-            .map(|pane| (pane.launch.path.clone(), pane.launch.agent))
+            .live_panes(cx)
+            .flat_map(|(pane, n)| {
+                std::iter::repeat_n((pane.launch.path.clone(), pane.launch.agent), n)
+            })
             .collect();
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_agents(agents, cx));
@@ -543,12 +610,12 @@ impl Workspace {
         match layout {
             Layout::Pane(id) => {
                 let pane = &tab.panes[id];
-                let view = pane.view.clone();
-                let handle = view.focus_handle(cx);
+                let handle = pane.view.focus_handle(cx);
                 // Only a split needs to show which pane has focus; every pane keeps the
                 // border so focusing one doesn't shift the grid.
                 let marked = tab.panes.len() > 1 && tab.focused == *id;
-                // The terminal has no click handling of its own, so clicking a pane focuses it here.
+                // The terminal has no click handling of its own, so clicking a pane focuses it here,
+                // unless a team inside already focused the teammate under the click.
                 v_flex()
                     .size_full()
                     .border_1()
@@ -558,7 +625,9 @@ impl Workspace {
                         transparent_black()
                     })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        window.focus(&handle, cx)
+                        if !handle.contains_focused(window, cx) {
+                            window.focus(&handle, cx)
+                        }
                     })
                     .child(self.pane_header(*id, pane, tab.focused == *id, cx))
                     .child(
@@ -566,7 +635,7 @@ impl Workspace {
                             .flex_1()
                             .min_h_0()
                             .when(pane.exited.is_some(), |term| term.opacity(0.6))
-                            .child(view),
+                            .child(pane.view.element()),
                     )
                     .when_some(pane.exited, |pane, code| {
                         pane.child(self.exit_callout(*id, code, cx))

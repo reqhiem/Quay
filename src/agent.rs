@@ -72,12 +72,11 @@ impl Agent {
     fn line(self) -> Option<&'static str> {
         match self {
             Agent::ClaudeCode => Some("claude"),
-            // The env var is inside tmux's command: a tmux server that is already running
-            // gives new sessions its own environment, not the caller's. `-L quay` keeps this
-            // off the default tmux server.
-            Agent::ClaudeTeams => Some(
-                "tmux -L quay new-session 'env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux'",
-            ),
+            // Runs inside tmux (see `tmux_control`). The env var is in the command because a
+            // tmux server that is already running gives new sessions its own environment.
+            Agent::ClaudeTeams => {
+                Some("env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux")
+            }
             Agent::Codex => Some("codex"),
             Agent::Antigravity => Some("agy"),
             Agent::Shell => None,
@@ -89,17 +88,55 @@ impl Agent {
     /// version managers apply, and fall back to a shell when the agent exits.
     /// ponytail: a remote `~` is not expanded, and the remote login shell must accept `&&`.
     pub fn command(self, location: &Location, path: &Path) -> Option<Vec<String>> {
-        let inner = self.line().map(|line| format!(r#"{line}; exec "$SHELL""#));
         match &location.host {
-            Host::Local => Some(vec![shell(), "-lic".into(), inner?]),
+            Host::Local => Some(vec![shell(), "-lic".into(), self.inner()?]),
             Host::Ssh(dest) => {
-                let run = match inner {
-                    Some(inner) => format!(r#"exec "$SHELL" -lic {}"#, quote(&inner)),
-                    None => r#"exec "$SHELL" -l"#.into(),
-                };
-                let remote = format!("cd {} && {run}", quote(&path.to_string_lossy()));
+                let remote = format!("cd {} && {}", quote(&path.to_string_lossy()), self.run());
                 Some(["ssh", "-t", "--", dest, &remote].map(String::from).into())
             }
+        }
+    }
+
+    /// The argv of a tmux control client (`-C`, on plain pipes) for a new session `session`
+    /// on Quay's own tmux server (`-L quay`), running the agent in `path`; over `ssh -T` for a
+    /// remote location.
+    pub fn tmux_control(self, location: &Location, path: &Path, session: &str) -> Vec<String> {
+        let tmux = ["tmux", "-L", "quay", "-C", "new-session", "-s", session];
+        let tmux = tmux
+            .into_iter()
+            .chain(["-x", "80", "-y", "24"])
+            .map(String::from);
+        let dir = path.to_string_lossy();
+        match &location.host {
+            Host::Local => {
+                let run = self.command(location, path);
+                let run = run.unwrap_or_else(|| vec![shell(), "-l".into()]);
+                let start = ["-c".into(), dir.into_owned(), "--".into()];
+                tmux.chain(start).chain(run).collect()
+            }
+            Host::Ssh(dest) => {
+                let tmux: Vec<String> = tmux.collect();
+                let remote = format!(
+                    "cd {} && exec {} {}",
+                    quote(&dir),
+                    tmux.join(" "),
+                    quote(&self.run())
+                );
+                ["ssh", "-T", "--", dest, &remote].map(String::from).into()
+            }
+        }
+    }
+
+    /// The agent's line falling back to a shell when it exits.
+    fn inner(self) -> Option<String> {
+        self.line().map(|line| format!(r#"{line}; exec "$SHELL""#))
+    }
+
+    /// The agent, or a shell, through the remote login shell.
+    fn run(self) -> String {
+        match self.inner() {
+            Some(inner) => format!(r#"exec "$SHELL" -lic {}"#, quote(&inner)),
+            None => r#"exec "$SHELL" -l"#.into(),
         }
     }
 }
@@ -133,17 +170,44 @@ mod tests {
     }
 
     #[test]
-    fn command_should_keep_teams_on_the_quay_tmux_socket() {
-        let argv = Agent::ClaudeTeams
-            .command(&at(Host::Local), Path::new("/w"))
-            .unwrap();
-        let line = &argv[2];
-        assert!(line.contains("tmux -L quay new-session"));
-        assert!(
-            line.contains("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux")
+    fn tmux_control_should_start_teams_on_the_quay_socket() {
+        let argv = Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1");
+        assert_eq!(
+            argv[..14],
+            [
+                "tmux",
+                "-L",
+                "quay",
+                "-C",
+                "new-session",
+                "-s",
+                "s1",
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "-c",
+                "/w",
+                "--"
+            ]
         );
-        assert_eq!(line.matches("tmux ").count(), 1);
-        assert!(line.starts_with("tmux -L quay "));
+        assert_eq!(
+            argv[15..],
+            [
+                "-lic",
+                r#"env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux; exec "$SHELL""#
+            ]
+        );
+        let remote = Agent::ClaudeTeams.tmux_control(
+            &at(Host::Ssh("me@box".into())),
+            Path::new("/srv"),
+            "s1",
+        );
+        assert_eq!(remote[..4], ["ssh", "-T", "--", "me@box"]);
+        assert_eq!(
+            remote[4],
+            r#"cd '/srv' && exec tmux -L quay -C new-session -s s1 -x 80 -y 24 'exec "$SHELL" -lic '\''env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux; exec "$SHELL"'\'''"#
+        );
     }
 
     #[test]
@@ -156,13 +220,6 @@ mod tests {
         assert_eq!(
             argv[4],
             r#"cd '/srv/it'\''s here' && exec "$SHELL" -lic 'claude; exec "$SHELL"'"#
-        );
-        let teams = Agent::ClaudeTeams
-            .command(&at(host.clone()), Path::new("/srv"))
-            .unwrap();
-        assert_eq!(
-            teams[4],
-            r#"cd '/srv' && exec "$SHELL" -lic 'tmux -L quay new-session '\''env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux'\''; exec "$SHELL"'"#
         );
         let shell = Agent::Shell.command(&at(host), Path::new("/srv")).unwrap();
         assert_eq!(shell[4], r#"cd '/srv' && exec "$SHELL" -l"#);

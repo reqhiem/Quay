@@ -4,9 +4,9 @@ mod files;
 mod new_tab;
 mod project;
 mod sidebar;
+mod teams;
 mod terminal;
 mod theme;
-#[cfg(test)]
 mod tmux;
 mod workspace;
 mod worktree;
