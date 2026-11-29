@@ -2,6 +2,7 @@ mod agent;
 mod assets;
 mod editor;
 mod files;
+mod history;
 mod new_tab;
 mod project;
 mod sidebar;
