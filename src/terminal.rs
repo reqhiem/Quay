@@ -383,12 +383,18 @@ impl Render for TerminalView {
                         );
                         let cols = ((bounds.size.width / cell.width) as usize).max(2);
                         let rows = ((bounds.size.height / cell.height) as usize).max(1);
-                        let frame = view.update(cx, |view, _| {
+                        let focused = focus.is_focused(window);
+                        let (frame, hollow) = view.update(cx, |view, _| {
                             view.origin = bounds.origin;
                             view.resize(cols, rows, cell);
-                            view.emulator.frame(fg, bg, selected)
+                            view.emulator.frame(fg, bg, selected, focused)
                         });
                         paint(frame, bounds.origin, cell, &font, font_size, window, cx);
+                        if let Some((row, col)) = hollow {
+                            let at = point(cell.width * col as f32, cell.height * row as f32);
+                            let block = Bounds::new(bounds.origin + at, cell);
+                            window.paint_quad(outline(block, fg, BorderStyle::Solid));
+                        }
                     },
                 )
                 .size_full(),
@@ -461,7 +467,15 @@ impl Emulator {
         self.parser.sync_timeout().sync_timeout()
     }
 
-    fn frame(&self, fg: Hsla, bg: Hsla, selected: Hsla) -> Vec<Vec<Run>> {
+    /// The grid as styled runs per row, and where to outline the cursor when it isn't drawn
+    /// as a block (the pane is unfocused).
+    fn frame(
+        &self,
+        fg: Hsla,
+        bg: Hsla,
+        selected: Hsla,
+        focused: bool,
+    ) -> (Vec<Vec<Run>>, Option<(usize, usize)>) {
         let content = self.term.renderable_content();
         let selection = content.selection;
         let cursor = (content.cursor.shape != CursorShape::Hidden).then_some(content.cursor.point);
@@ -469,8 +483,10 @@ impl Emulator {
         let mut rows: Vec<Vec<Run>> = std::iter::repeat_with(Vec::new)
             .take(self.term.screen_lines())
             .collect();
+        let mut hollow = None;
         for cell in content.display_iter {
-            let Some(row) = rows.get_mut((cell.point.line.0 + offset) as usize) else {
+            let y = (cell.point.line.0 + offset) as usize;
+            let Some(row) = rows.get_mut(y) else {
                 continue;
             };
             let flags = cell.flags;
@@ -482,7 +498,11 @@ impl Emulator {
                 ground = selected;
             }
             if Some(cell.point) == cursor {
-                (ink, ground) = (bg, fg);
+                if focused {
+                    (ink, ground) = (bg, fg);
+                } else {
+                    hollow = Some((y, cell.point.column.0));
+                }
             }
             let style = Style {
                 fg: ink,
@@ -513,7 +533,7 @@ impl Emulator {
                 }),
             }
         }
-        rows
+        (rows, hollow)
     }
 }
 
@@ -967,11 +987,28 @@ mod tests {
             Some("hello")
         );
         let (fg, bg, selected) = (gpui_kit::black(), gpui_kit::white(), gpui_kit::red());
-        let first = &emulator.frame(fg, bg, selected)[0][0];
+        let first = &emulator.frame(fg, bg, selected, true).0[0][0];
         assert_eq!(
             (first.text.as_str(), first.style.bg),
             ("hello", Some(selected))
         );
+    }
+
+    #[test]
+    fn cursor_is_a_block_only_when_focused() {
+        let mut emulator = Emulator::new(20, 3);
+        emulator.feed(b"ab");
+        let (fg, bg, selected) = (gpui_kit::black(), gpui_kit::white(), gpui_kit::red());
+        let (rows, hollow) = emulator.frame(fg, bg, selected, true);
+        assert_eq!(hollow, None);
+        assert!(
+            rows[0]
+                .iter()
+                .any(|run| run.col == 2 && run.style.bg == Some(fg))
+        );
+        let (rows, hollow) = emulator.frame(fg, bg, selected, false);
+        assert_eq!(hollow, Some((0, 2)));
+        assert!(rows[0].iter().all(|run| run.style.bg.is_none()));
     }
 
     #[test]
