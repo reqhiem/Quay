@@ -490,7 +490,7 @@ impl Render for TerminalView {
 }
 
 /// Byte-fed screen. The PTY is one byte source; tmux control mode will be another.
-struct Emulator {
+pub(crate) struct Emulator {
     term: Term<Replies>,
     parser: Processor,
     replies: Rc<RefCell<Vec<u8>>>,
@@ -524,7 +524,22 @@ struct Run {
 }
 
 impl Emulator {
-    fn new(cols: usize, rows: usize) -> Self {
+    /// The visible grid as text, one line per row.
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> String {
+        let term = &self.term;
+        (0..term.screen_lines() as i32)
+            .map(|line| {
+                let row = &term.grid()[Line(line)];
+                (0..term.columns())
+                    .map(|col| row[Column(col)].c)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub(crate) fn new(cols: usize, rows: usize) -> Self {
         let replies = Rc::default();
         Self {
             term: Term::new(
@@ -537,7 +552,7 @@ impl Emulator {
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.parser.advance(&mut self.term, bytes);
         // vte holds output back during a synchronized update (ESC[?2026h) until the program
         // ends it. Ending one the program left open is the caller's job, or the screen freezes.
@@ -1027,7 +1042,6 @@ mod tests {
     };
 
     use alacritty_terminal::{
-        grid::Dimensions,
         index::{Column, Line, Point, Side},
         selection::{Selection, SelectionType},
     };
@@ -1041,16 +1055,7 @@ mod tests {
     };
 
     fn screen_text(emulator: &Emulator) -> String {
-        let term = &emulator.term;
-        (0..term.screen_lines() as i32)
-            .map(|line| {
-                let row = &term.grid()[Line(line)];
-                (0..term.columns())
-                    .map(|col| row[Column(col)].c)
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        emulator.text()
     }
 
     #[test]
