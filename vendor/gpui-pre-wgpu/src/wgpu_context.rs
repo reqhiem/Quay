@@ -488,10 +488,27 @@ impl WgpuContext {
         ))
     }
 
+    /// A Vulkan-only instance. Quay patch: creating the GL backend eagerly initialised EGL, which
+    /// on NVIDIA's proprietary driver falls through to Mesa llvmpipe (~35 MB, 33 idle threads)
+    /// and panics when only NVIDIA's EGL vendor is configured. GL is now `instance_gl`, used only
+    /// when no Vulkan adapter can configure the surface.
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        Self::instance_with(display, wgpu::Backends::VULKAN)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn instance_gl(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        Self::instance_with(display, wgpu::Backends::GL)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn instance_with(
+        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+        backends: wgpu::Backends,
+    ) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
