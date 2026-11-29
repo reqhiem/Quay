@@ -65,6 +65,7 @@ pub fn init(cx: &mut App) {
 }
 
 mod layout;
+mod status_bar;
 
 use layout::Layout;
 
@@ -1402,10 +1403,6 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(content))
                     .when(self.files_open, |row| row.child(self.files.clone())),
             )
-            .child(
-                StatusBar::new()
-                    .left(self.quota.clone())
-                    .right(self.status_usage(cx)),
-            )
+            .child(self.status_bar(cx))
     }
 }
