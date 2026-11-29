@@ -10,6 +10,16 @@ use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+actions!(files, [OpenSelected]);
+
+pub fn init(cx: &mut App) {
+    // The tree's own Enter only toggles folders; this opens the selected file.
+    cx.bind_keys([KeyBinding::new("enter", OpenSelected, Some("Tree"))]);
+}
+
+/// Asks the workspace to open a file of the current worktree, by absolute path.
+pub struct OpenFile(pub PathBuf);
+
 #[derive(Debug, PartialEq)]
 struct Change {
     /// M modified, A added, D deleted, R renamed, ? untracked, U unmerged.
@@ -40,6 +50,8 @@ pub struct FilesPanel {
     // Replacing the task cancels the previous load, so a stale result never lands.
     _load: Task<()>,
 }
+
+impl EventEmitter<OpenFile> for FilesPanel {}
 
 impl FilesPanel {
     pub fn new(worktree: PathBuf, _window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -72,6 +84,16 @@ impl FilesPanel {
         );
         self.state = Load::Loading;
         self.load(cx);
+    }
+
+    /// The git status letter of `path`, an absolute path in this worktree.
+    pub fn status(&self, path: &Path) -> Option<char> {
+        let relative = path.strip_prefix(&self.worktree).ok()?;
+        self.letters.get(relative.to_str()?).copied()
+    }
+
+    fn open(&self, relative: &str, cx: &mut Context<Self>) {
+        cx.emit(OpenFile(self.worktree.join(relative)));
     }
 
     // ponytail: one snapshot per worktree, no refresh; add a watcher or manual reload when needed.
@@ -277,10 +299,12 @@ impl Render for FilesPanel {
             Load::Loaded => {
                 let letters = self.letters.clone();
                 let mono = mono.clone();
+                let panel = cx.weak_entity();
                 tree(&self.tree, move |_, entry, _, _, cx| {
                     let theme = cx.theme();
                     let item = entry.item();
                     let letter = letters.get(&*item.id).copied();
+                    let (panel, id) = (panel.clone(), item.id.clone());
                     let icon = if !entry.is_folder() {
                         IconName::File
                     } else if entry.is_expanded() {
@@ -296,6 +320,11 @@ impl Render for FilesPanel {
                         .rounded_sm()
                         .text_size(rems(0.8125))
                         .text_color(theme.sidebar_foreground)
+                        .when(!entry.is_folder(), |row| {
+                            row.on_click(move |_, _, cx| {
+                                panel.update(cx, |panel, cx| panel.open(&id, cx)).ok();
+                            })
+                        })
                         .child(
                             h_flex()
                                 .w_full()
@@ -322,8 +351,19 @@ impl Render for FilesPanel {
                 .into_any_element()
             }
         };
+        let body = div()
+            .size_full()
+            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
+                let tree = this.tree.read(cx);
+                if let Some(entry) = tree.selected_entry().filter(|e| !e.is_folder()) {
+                    let id = entry.item().id.clone();
+                    this.open(&id, cx);
+                }
+            }))
+            .child(body);
 
         let rows = self.changes.iter().map(|c| {
+            let path = c.path.clone();
             h_flex()
                 .id(ElementId::from(format!("change:{}", c.path)))
                 .h(rems(1.625))
@@ -331,6 +371,14 @@ impl Render for FilesPanel {
                 .gap_1p5()
                 .flex_shrink_0()
                 .rounded_sm()
+                // A deleted file has nothing to open.
+                .when(c.status != 'D', |row| {
+                    row.focusable()
+                        .tab_stop(true)
+                        .hover(move |s| s.bg(hover))
+                        .focus_visible(move |s| s.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open(&path, cx)))
+                })
                 .text_size(rems(0.8125))
                 .child(
                     div()

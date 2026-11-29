@@ -20,7 +20,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
-use crate::files::FilesPanel;
+use crate::editor::{self, FileView};
+use crate::files::{self, FilesPanel, OpenFile};
 use crate::new_tab::{self, Launch};
 use crate::project::{self, Host, Location, Project};
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
@@ -45,6 +46,8 @@ pub fn init(cx: &mut App) {
         .with_show_delay(Duration::from_millis(400))
         .install(cx);
     crate::sidebar::init(cx);
+    files::init(cx);
+    editor::init(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-t", NewTab, None),
         KeyBinding::new("ctrl-shift-d", SplitRight, None),
@@ -167,7 +170,7 @@ impl Pane {
     }
 }
 
-struct Tab {
+struct PaneTab {
     /// The agent the tab was opened with; names the tab.
     agent: Agent,
     layout: Layout,
@@ -179,9 +182,43 @@ struct Tab {
     focused: PaneId,
 }
 
-impl Tab {
+impl PaneTab {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.panes[&self.focused].view.focus_handle(cx)
+    }
+}
+
+struct FileTab {
+    view: Entity<FileView>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Terminal tabs split into panes; a file tab holds one file.
+enum Tab {
+    Panes(PaneTab),
+    File(FileTab),
+}
+
+impl Tab {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            Tab::Panes(tab) => tab.focus_handle(cx),
+            Tab::File(tab) => tab.view.focus_handle(cx),
+        }
+    }
+
+    fn panes(&self) -> Option<&PaneTab> {
+        match self {
+            Tab::Panes(tab) => Some(tab),
+            Tab::File(_) => None,
+        }
+    }
+
+    fn panes_mut(&mut self) -> Option<&mut PaneTab> {
+        match self {
+            Tab::Panes(tab) => Some(tab),
+            Tab::File(_) => None,
+        }
     }
 }
 
@@ -224,6 +261,9 @@ impl Workspace {
                     .update(cx, |files, cx| files.set_worktree(path, cx));
             }
         });
+        let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
+            this.open_file(event.0.clone(), window, cx)
+        });
         let mut this = Self {
             sidebar,
             files,
@@ -233,7 +273,7 @@ impl Workspace {
             cwd,
             sidebar_open: true,
             files_open: true,
-            _subscriptions: vec![refresh, retarget],
+            _subscriptions: vec![refresh, retarget, open],
         };
         this.new_shell_tab(window, cx);
         this
@@ -265,7 +305,12 @@ impl Workspace {
         };
         let handle = view.focus_handle(cx);
         let focus = cx.on_focus_in(&handle, window, move |this, _, cx| {
-            if let Some(tab) = this.tabs.iter_mut().find(|t| t.panes.contains_key(&id)) {
+            if let Some(tab) = this
+                .tabs
+                .iter_mut()
+                .filter_map(Tab::panes_mut)
+                .find(|t| t.panes.contains_key(&id))
+            {
                 tab.focused = id;
                 cx.notify();
             }
@@ -298,7 +343,12 @@ impl Workspace {
 
     fn pane_exited(&mut self, id: PaneId, event: &TerminalEvent, cx: &mut Context<Self>) {
         let TerminalEvent::Exited(code) = event;
-        let Some(pane) = self.tabs.iter_mut().find_map(|t| t.panes.get_mut(&id)) else {
+        let Some(pane) = self
+            .tabs
+            .iter_mut()
+            .filter_map(Tab::panes_mut)
+            .find_map(|t| t.panes.get_mut(&id))
+        else {
             return;
         };
         pane.exited = Some(*code);
@@ -308,11 +358,16 @@ impl Workspace {
 
     /// Runs an exited pane of the active tab again, in place.
     fn restart_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(old) = self.tabs[self.active].panes.remove(&id) else {
+        let Some(old) = self.tabs[self.active]
+            .panes_mut()
+            .and_then(|tab| tab.panes.remove(&id))
+        else {
             return;
         };
         let pane = self.new_pane(id, old.launch, window, cx);
-        self.tabs[self.active].panes.insert(id, pane);
+        if let Some(tab) = self.tabs[self.active].panes_mut() {
+            tab.panes.insert(id, pane);
+        }
         self.sync_agents(cx);
         cx.notify();
     }
@@ -321,6 +376,7 @@ impl Workspace {
     fn live_panes<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Pane, usize)> {
         self.tabs
             .iter()
+            .filter_map(Tab::panes)
             .flat_map(|tab| tab.panes.values())
             .map(|pane| (pane, pane.running(cx)))
             .filter(|(_, n)| *n > 0)
@@ -369,19 +425,20 @@ impl Workspace {
         let agent = launch.agent;
         let id = self.next_pane_id();
         let pane = self.new_pane(id, launch, window, cx);
-        self.tabs.push(Tab {
+        self.tabs.push(Tab::Panes(PaneTab {
             agent,
             layout: Layout::Pane(id),
             panes: HashMap::from([(id, pane)]),
             splits: HashMap::new(),
             focused: id,
-        });
+        }));
         self.active = self.tabs.len() - 1;
         self.sync_agents(cx);
         cx.notify();
     }
 
     /// Splits the focused pane of the active tab; `axis` is the direction the panes line up in.
+    /// A file tab doesn't split.
     pub fn split_pane(
         &mut self,
         axis: Axis,
@@ -389,15 +446,41 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tabs[self.active].panes().is_none() {
+            return;
+        }
         let id = self.next_pane_id();
         let pane = self.new_pane(id, launch, window, cx);
-        let tab = &mut self.tabs[self.active];
+        let Some(tab) = self.tabs[self.active].panes_mut() else {
+            return;
+        };
         tab.layout.split(tab.focused, id, axis);
         tab.panes.insert(id, pane);
         tab.splits.insert(id, cx.new(|_| ResizableState::default()));
         tab.focused = id;
         self.sync_agents(cx);
         cx.notify();
+    }
+
+    /// Opens `path` in a file tab, or focuses the tab that already shows it.
+    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self
+            .tabs
+            .iter()
+            .position(|tab| matches!(tab, Tab::File(file) if file.view.read(cx).path() == path));
+        if let Some(ix) = open {
+            return self.select_tab(ix, window, cx);
+        }
+        let (root, files) = (self.cwd.clone(), self.files.clone());
+        let view = cx.new(|cx| FileView::new(path, root, files, window, cx));
+        // The tab shows the file's unsaved state.
+        let dirty = cx.observe(&view, |_, _, cx| cx.notify());
+        self.tabs.push(Tab::File(FileTab {
+            view,
+            _subscriptions: vec![dirty],
+        }));
+        self.active = self.tabs.len() - 1;
+        self.focus_active(window, cx);
     }
 
     fn new_tab_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -465,7 +548,9 @@ impl Workspace {
         let Some(tab) = self.tabs.get(ix) else {
             return;
         };
-        let teammates = tab.panes.values().map(|p| p.teammates(cx)).sum();
+        let teammates = tab
+            .panes()
+            .map_or(0, |tab| tab.panes.values().map(|p| p.teammates(cx)).sum());
         self.end_team_then(teammates, window, cx, move |this, window, cx| {
             this.close_tab_now(ix, window, cx)
         });
@@ -490,7 +575,9 @@ impl Workspace {
 
     /// Closes pane `closing` of the active tab; the last pane of a tab closes the tab.
     fn close_pane(&mut self, closing: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = &self.tabs[self.active];
+        let Some(tab) = self.tabs[self.active].panes() else {
+            return self.close_tab(self.active, window, cx);
+        };
         let teammates = tab.panes.get(&closing).map_or(0, |p| p.teammates(cx));
         self.end_team_then(teammates, window, cx, move |this, window, cx| {
             this.close_pane_now(closing, window, cx)
@@ -498,7 +585,9 @@ impl Workspace {
     }
 
     fn close_pane_now(&mut self, closing: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = &mut self.tabs[self.active];
+        let Some(tab) = self.tabs[self.active].panes_mut() else {
+            return;
+        };
         let order = tab.layout.panes();
         let Some(layout) = tab.layout.clone().remove(closing) else {
             return self.close_tab_now(self.active, window, cx);
@@ -677,7 +766,7 @@ impl Workspace {
             )
     }
 
-    fn render_layout(&self, tab: &Tab, layout: &Layout, cx: &Context<Self>) -> AnyElement {
+    fn render_layout(&self, tab: &PaneTab, layout: &Layout, cx: &Context<Self>) -> AnyElement {
         match layout {
             Layout::Pane(id) => {
                 let pane = &tab.panes[id];
@@ -751,13 +840,29 @@ impl Workspace {
                 cx.stop_propagation();
                 this.select_tab(ix, window, cx);
             }))
-            .child(agent_tile(self.tabs[ix].agent, cx))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(self.tabs[ix].agent.label()),
-            )
+            .map(|row| match &self.tabs[ix] {
+                Tab::Panes(tab) => row
+                    .child(agent_tile(tab.agent, cx))
+                    .child(div().min_w_0().truncate().child(tab.agent.label())),
+                Tab::File(tab) => {
+                    let view = tab.view.read(cx);
+                    let name = view
+                        .path()
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    row.child(
+                        Icon::new(IconName::File)
+                            .size_4()
+                            .flex_shrink_0()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(div().min_w_0().truncate().child(if view.is_dirty() {
+                        format!("{name} ●")
+                    } else {
+                        name
+                    }))
+                }
+            })
             .child(
                 div()
                     .id(("close-tab", ix))
@@ -938,8 +1043,10 @@ fn agent_tile(agent: Agent, cx: &App) -> Div {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title_bar = self.title_bar(cx);
-        let tab = &self.tabs[self.active];
-        let panes = self.render_layout(tab, &tab.layout, cx);
+        let content = match &self.tabs[self.active] {
+            Tab::Panes(tab) => self.render_layout(tab, &tab.layout, cx),
+            Tab::File(tab) => tab.view.clone().into_any_element(),
+        };
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -953,7 +1060,10 @@ impl Render for Workspace {
                 this.split_shell(Axis::Vertical, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
-                this.close_pane(this.tabs[this.active].focused, window, cx)
+                match this.tabs[this.active].panes() {
+                    Some(tab) => this.close_pane(tab.focused, window, cx),
+                    None => this.close_tab(this.active, window, cx),
+                }
             }))
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
@@ -968,7 +1078,7 @@ impl Render for Workspace {
                     .min_h_0()
                     .items_stretch()
                     .when(self.sidebar_open, |row| row.child(self.sidebar.clone()))
-                    .child(div().flex_1().min_w_0().child(panes))
+                    .child(div().flex_1().min_w_0().child(content))
                     .when(self.files_open, |row| row.child(self.files.clone())),
             )
             .child(StatusBar::new().right(self.status_usage(cx)))

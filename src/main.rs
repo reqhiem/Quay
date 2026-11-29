@@ -1,5 +1,6 @@
 mod agent;
 mod assets;
+mod editor;
 mod files;
 mod new_tab;
 mod project;
