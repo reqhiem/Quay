@@ -16,6 +16,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             theme::apply_theme(cx);
+            workspace::init(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Quay".into()),

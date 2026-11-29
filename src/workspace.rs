@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -5,6 +6,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    resizable::{ResizableState, h_resizable, resizable_panel},
     status_bar::StatusBar,
     tab::{Tab as TabItem, TabBar},
     v_flex,
@@ -16,9 +18,98 @@ use crate::project::{Host, Location, Project};
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
 use crate::terminal::TerminalView;
 
+actions!(workspace, [NewTab, SplitRight, SplitDown, ClosePane]);
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-shift-t", NewTab, None),
+        KeyBinding::new("ctrl-shift-d", SplitRight, None),
+        KeyBinding::new("ctrl-shift-e", SplitDown, None),
+        KeyBinding::new("ctrl-shift-w", ClosePane, None),
+    ]);
+}
+
+type PaneId = usize;
+
+/// Split tree of one tab. A split's id is the id of the pane that created it,
+/// so ids never repeat and key the resizable group's state.
+#[derive(Clone, Debug)]
+enum Layout {
+    Pane(PaneId),
+    Split {
+        id: PaneId,
+        axis: Axis,
+        a: Box<Layout>,
+        b: Box<Layout>,
+    },
+}
+
+impl Layout {
+    /// Replaces pane `target` with a split of itself and the new pane `new`.
+    fn split(&mut self, target: PaneId, new: PaneId, axis: Axis) {
+        match self {
+            Layout::Pane(id) if *id == target => {
+                *self = Layout::Split {
+                    id: new,
+                    axis,
+                    a: Box::new(Layout::Pane(target)),
+                    b: Box::new(Layout::Pane(new)),
+                }
+            }
+            Layout::Pane(_) => {}
+            Layout::Split { a, b, .. } => {
+                a.split(target, new, axis);
+                b.split(target, new, axis);
+            }
+        }
+    }
+
+    /// Removes pane `target`; a split left with one side becomes that side.
+    fn remove(self, target: PaneId) -> Option<Layout> {
+        match self {
+            Layout::Pane(id) if id == target => None,
+            Layout::Split { id, axis, a, b } => match (a.remove(target), b.remove(target)) {
+                (Some(a), Some(b)) => Some(Layout::Split {
+                    id,
+                    axis,
+                    a: Box::new(a),
+                    b: Box::new(b),
+                }),
+                (a, b) => a.or(b),
+            },
+            pane => Some(pane),
+        }
+    }
+
+    /// Pane ids in visual order.
+    fn panes(&self) -> Vec<PaneId> {
+        match self {
+            Layout::Pane(id) => vec![*id],
+            Layout::Split { a, b, .. } => [a.panes(), b.panes()].concat(),
+        }
+    }
+}
+
+struct Pane {
+    view: Entity<TerminalView>,
+    _focus: Subscription,
+}
+
 struct Tab {
     title: SharedString,
-    pane: Entity<TerminalView>,
+    layout: Layout,
+    panes: HashMap<PaneId, Pane>,
+    /// Divider sizes per split id. Kept here because gpui's keyed state is dropped
+    /// whenever the group is not rendered (another tab showing).
+    splits: HashMap<PaneId, Entity<ResizableState>>,
+    /// The pane that last had focus; what a split or close acts on.
+    focused: PaneId,
+}
+
+impl Tab {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.panes[&self.focused].view.focus_handle(cx)
+    }
 }
 
 pub struct Workspace {
@@ -26,6 +117,7 @@ pub struct Workspace {
     files: Entity<FilesPanel>,
     tabs: Vec<Tab>,
     active: usize,
+    next_pane: PaneId,
     // ponytail: the launch directory stands in for the current project until projects are persisted.
     cwd: PathBuf,
     _subscriptions: Vec<Subscription>,
@@ -57,11 +149,32 @@ impl Workspace {
             files,
             tabs: Vec::new(),
             active: 0,
+            next_pane: 0,
             cwd,
             _subscriptions: vec![retarget],
         };
         this.new_shell_tab(window, cx);
         this
+    }
+
+    fn new_pane(
+        &mut self,
+        cwd: PathBuf,
+        command: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (PaneId, Pane) {
+        let id = self.next_pane;
+        self.next_pane += 1;
+        // The terminal takes focus itself on creation.
+        let view = cx.new(|cx| TerminalView::new(cwd, command, window, cx));
+        let handle = view.focus_handle(cx);
+        let _focus = cx.on_focus_in(&handle, window, move |this, _, _| {
+            if let Some(tab) = this.tabs.iter_mut().find(|t| t.panes.contains_key(&id)) {
+                tab.focused = id;
+            }
+        });
+        (id, Pane { view, _focus })
     }
 
     /// Opens a tab running `command` (`None` = the user's shell) and activates it.
@@ -73,10 +186,33 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The new terminal takes focus itself.
-        let pane = cx.new(|cx| TerminalView::new(cwd, command, window, cx));
-        self.tabs.push(Tab { title, pane });
+        let (id, pane) = self.new_pane(cwd, command, window, cx);
+        self.tabs.push(Tab {
+            title,
+            layout: Layout::Pane(id),
+            panes: HashMap::from([(id, pane)]),
+            splits: HashMap::new(),
+            focused: id,
+        });
         self.active = self.tabs.len() - 1;
+        cx.notify();
+    }
+
+    /// Splits the focused pane of the active tab; `axis` is the direction the panes line up in.
+    pub fn split_pane(
+        &mut self,
+        axis: Axis,
+        cwd: PathBuf,
+        command: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, pane) = self.new_pane(cwd, command, window, cx);
+        let tab = &mut self.tabs[self.active];
+        tab.layout.split(tab.focused, id, axis);
+        tab.panes.insert(id, pane);
+        tab.splits.insert(id, cx.new(|_| ResizableState::default()));
+        tab.focused = id;
         cx.notify();
     }
 
@@ -84,10 +220,13 @@ impl Workspace {
         self.open_tab("Shell".into(), self.cwd.clone(), None, window, cx);
     }
 
+    fn split_shell(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_pane(axis, self.cwd.clone(), None, window, cx);
+    }
+
     fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
         // A hidden terminal that kept focus would keep eating keystrokes.
-        let focus = self.tabs[self.active].pane.focus_handle(cx);
-        window.focus(&focus, cx);
+        window.focus(&self.tabs[self.active].focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -112,6 +251,45 @@ impl Workspace {
         }
         self.active = self.active.min(self.tabs.len() - 1);
         self.focus_active(window, cx);
+    }
+
+    /// Closes the focused pane; the last pane of a tab closes the tab.
+    fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = &mut self.tabs[self.active];
+        let order = tab.layout.panes();
+        let closing = tab.focused;
+        let Some(layout) = tab.layout.clone().remove(closing) else {
+            return self.close_tab(self.active, window, cx);
+        };
+        // Focus falls to the pane before the closed one, or the next if it was first.
+        let ix = order.iter().position(|&p| p == closing).unwrap_or(0);
+        tab.focused = order[if ix == 0 { 1 } else { ix - 1 }];
+        tab.layout = layout;
+        tab.panes.remove(&closing);
+        self.focus_active(window, cx);
+    }
+
+    fn render_layout(&self, tab: &Tab, layout: &Layout, cx: &App) -> AnyElement {
+        match layout {
+            Layout::Pane(id) => {
+                let view = tab.panes[id].view.clone();
+                let handle = view.focus_handle(cx);
+                // The terminal has no click handling of its own, so clicking a pane focuses it here.
+                div()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        window.focus(&handle, cx)
+                    })
+                    .child(view)
+                    .into_any_element()
+            }
+            Layout::Split { id, axis, a, b } => h_resizable(("split", *id))
+                .with_state(&tab.splits[id])
+                .axis(*axis)
+                .child(resizable_panel().child(self.render_layout(tab, a, cx)))
+                .child(resizable_panel().child(self.render_layout(tab, b, cx)))
+                .into_any_element(),
+        }
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -147,11 +325,21 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab_bar = self.tab_bar(cx);
+        let tab = &self.tabs[self.active];
+        let panes = self.render_layout(tab, &tab.layout, cx);
         let theme = cx.theme();
         v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_shell_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                this.split_shell(Axis::Horizontal, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
+                this.split_shell(Axis::Vertical, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| this.close_pane(window, cx)))
             .child(
                 h_flex()
                     .flex_1()
@@ -159,15 +347,37 @@ impl Render for Workspace {
                     .items_stretch()
                     .child(self.sidebar.clone())
                     .child(
-                        v_flex().flex_1().min_w_0().child(tab_bar).child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .child(self.tabs[self.active].pane.clone()),
-                        ),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(tab_bar)
+                            .child(div().flex_1().min_h_0().child(panes)),
                     )
                     .child(self.files.clone()),
             )
             .child(StatusBar::new().left("No agents").right("0 tokens"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
+    use super::Layout;
+    use gpui_kit::Axis;
+
+    #[test]
+    fn split_then_close_collapses() {
+        let mut layout = Layout::Pane(0);
+        layout.split(0, 1, Axis::Horizontal);
+        layout.split(1, 2, Axis::Vertical);
+        assert_eq!(layout.panes(), [0, 1, 2]);
+
+        let layout = layout.remove(1).unwrap();
+        assert_eq!(layout.panes(), [0, 2]);
+        assert!(matches!(&layout, Layout::Split { b, .. } if matches!(**b, Layout::Pane(2))));
+
+        let layout = layout.remove(0).unwrap();
+        assert!(matches!(layout, Layout::Pane(2)));
+        assert!(layout.remove(2).is_none());
     }
 }
