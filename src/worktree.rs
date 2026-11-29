@@ -77,19 +77,13 @@ pub(crate) fn run(location: &Location, args: &[&str]) -> io::Result<String> {
     }
 }
 
+// An unreachable host would otherwise hold "Loading…" for the full TCP timeout.
+pub(crate) const SSH_OPTIONS: [&str; 4] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+
 /// `ssh` running `remote` on `dest`, never prompting and giving up on an unreachable host.
 pub(crate) fn ssh(dest: &str, remote: &str) -> Command {
     let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        // An unreachable host would otherwise hold "Loading…" for the full TCP timeout.
-        "-o",
-        "ConnectTimeout=10",
-        "--",
-        dest,
-        remote,
-    ]);
+    cmd.args(SSH_OPTIONS).args(["--", dest, remote]);
     cmd
 }
 
