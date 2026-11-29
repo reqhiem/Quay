@@ -210,8 +210,16 @@ pub(super) fn codex_limits(event: &Value) -> Option<Vec<Limit>> {
     (!windows.is_empty()).then_some(windows)
 }
 
+pub(super) fn should_poll_local_agy(home: Option<&Path>) -> bool {
+    // Skip when the SSH file token exists so a keyring refresh cannot remove it.
+    home.is_some_and(|h| {
+        !h.join(".gemini/antigravity-cli/antigravity-oauth-token")
+            .exists()
+    })
+}
+
 pub(super) fn antigravity() -> Option<Reading> {
-    if AGY_BILLED.load(Ordering::Relaxed) {
+    if AGY_BILLED.load(Ordering::Relaxed) || !should_poll_local_agy(home().as_deref()) {
         return None;
     }
     let agy = || {

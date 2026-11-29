@@ -1,7 +1,7 @@
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
 use super::fetch::{
     AGY_MIN, agy_version, antigravity_limits, claude_limits, codex_limits, fetch, ran_model_turn,
-    rfc3339,
+    rfc3339, should_poll_local_agy,
 };
 use super::{Level, Limit, PROVIDERS, Reading, STALE_SECS, plan_name, until};
 use serde_json::json;
@@ -144,6 +144,18 @@ fn until_formats_the_largest_units() {
     assert_eq!(until(30), "1m");
     assert_eq!(until(2 * 3600 + 15 * 60), "2h 15m");
     assert_eq!(until(4 * 86_400 + 2 * 3600 + 59), "4d 2h");
+}
+
+#[test]
+fn local_agy_poll_skips_when_ssh_token_file_exists() {
+    let dir = std::env::temp_dir().join(format!("quay-agy-guard-{}", std::process::id()));
+    let agy_dir = dir.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    assert!(should_poll_local_agy(Some(&dir)));
+    std::fs::write(agy_dir.join("antigravity-oauth-token"), "{}").unwrap();
+    assert!(!should_poll_local_agy(Some(&dir)));
+    assert!(!should_poll_local_agy(None));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Live read of this machine's accounts; prints percentages only, never credentials.
