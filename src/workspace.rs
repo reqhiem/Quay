@@ -119,13 +119,12 @@ impl Workspace {
         // Pane headers show the sidebar's branch names.
         let refresh = cx.observe(&sidebar, |_, _, cx| cx.notify());
         let retarget = cx.subscribe(&sidebar, |this, _, event: &WorktreeSelected, cx| {
-            if event.host() == &Host::Local {
-                this.cwd = event.path().to_path_buf();
-            }
-            let worktree = Location {
-                host: event.host().clone(),
-                path: event.path().to_path_buf(),
+            let Some(worktree) = event.0.clone() else {
+                return;
             };
+            if worktree.host == Host::Local {
+                this.cwd = worktree.path.clone();
+            }
             this.files
                 .update(cx, |files, cx| files.set_worktree(worktree, cx));
         });

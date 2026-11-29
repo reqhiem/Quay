@@ -14,7 +14,11 @@ impl Workspace {
         let agent = pane.launch.agent;
         let path = &pane.launch.path;
         // The branch as the sidebar last loaded it; the directory name until then.
-        let worktree = match self.sidebar.read(cx).worktree(path) {
+        let key = Location {
+            host: pane.launch.location.host.clone(),
+            path: path.clone(),
+        };
+        let worktree = match self.sidebar.read(cx).worktree(&key) {
             Some(w) => w
                 .branch
                 .clone()

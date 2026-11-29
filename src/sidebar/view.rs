@@ -172,8 +172,23 @@ impl Render for ProjectsSidebar {
                     host_key(&loc.host),
                     loc.path.display()
                 );
+                // Without worktree rows to pick, the location itself is the worktree.
+                let own = matches!(&state.worktrees, Load::Failed(_))
+                    || matches!(&state.worktrees, Load::Loaded(list) if list.is_empty());
+                let location_row = row(format!("location:{loc_id}"), rems(1.25), cx);
+                let location_row = if own {
+                    let key = loc.clone();
+                    actionable(location_row, self.selected.as_ref() == Some(loc), cx)
+                        .role(Role::Button)
+                        .aria_label(host_name(&loc.host))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.select(Some(key.clone()), cx)),
+                        )
+                } else {
+                    location_row
+                };
                 rows.push(
-                    row(format!("location:{loc_id}"), rems(1.25), cx)
+                    location_row
                         .child(
                             Icon::new(match loc.host {
                                 Host::Local => IconName::Laptop,
@@ -200,6 +215,8 @@ impl Render for ProjectsSidebar {
                                 .icon(IconName::Plus)
                                 .tooltip("New worktree…")
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    // Don't also select the location row underneath.
+                                    cx.stop_propagation();
                                     this.new_worktree(p, l, window, cx)
                                 })),
                         )
@@ -229,47 +246,46 @@ impl Render for ProjectsSidebar {
                     ),
                     Load::Loaded(list) => {
                         for (i, w) in list.iter().enumerate() {
-                            let key = (loc.host.clone(), w.path.clone());
+                            let key = Location {
+                                host: loc.host.clone(),
+                                path: w.path.clone(),
+                            };
                             let selected = self.selected.as_ref() == Some(&key);
                             // The first listed worktree is the main checkout; the location may be another.
                             let removable = i > 0 && w.path != loc.path;
-                            let item = actionable(
-                                row(
-                                    format!(
-                                        "worktree:{}:{}",
-                                        host_key(&loc.host),
-                                        w.path.display()
-                                    ),
-                                    rems(2.),
-                                    cx,
-                                ),
-                                selected,
-                                cx,
-                            )
-                            .role(Role::Button)
-                            .aria_label(worktree_label(w))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected = Some(key.clone());
-                                cx.emit(WorktreeSelected {
-                                    host: key.0.clone(),
-                                    path: key.1.clone(),
-                                });
-                                cx.notify();
-                            }))
-                            .child(Icon::new(IconName::GitBranch).size_4().text_color(muted))
-                            .child(div().flex_1().min_w_0().truncate().child(worktree_label(w)))
-                            .children(
-                                agent_counts(&self.agents, &w.path).into_iter().map(
-                                    |(agent, n)| {
-                                        let id = format!(
-                                            "agent:{}:{}:{agent:?}",
+                            let item =
+                                actionable(
+                                    row(
+                                        format!(
+                                            "worktree:{}:{}",
                                             host_key(&loc.host),
                                             w.path.display()
-                                        );
-                                        agent_badge(id, agent, n, cx)
-                                    },
-                                ),
-                            );
+                                        ),
+                                        rems(2.),
+                                        cx,
+                                    ),
+                                    selected,
+                                    cx,
+                                )
+                                .role(Role::Button)
+                                .aria_label(worktree_label(w))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select(Some(key.clone()), cx)
+                                }))
+                                .child(Icon::new(IconName::GitBranch).size_4().text_color(muted))
+                                .child(div().flex_1().min_w_0().truncate().child(worktree_label(w)))
+                                .children(
+                                    agent_counts(&self.agents, &w.path).into_iter().map(
+                                        |(agent, n)| {
+                                            let id = format!(
+                                                "agent:{}:{}:{agent:?}",
+                                                host_key(&loc.host),
+                                                w.path.display()
+                                            );
+                                            agent_badge(id, agent, n, cx)
+                                        },
+                                    ),
+                                );
                             rows.push(if removable {
                                 let (sidebar, w) = (cx.entity().downgrade(), w.clone());
                                 item.context_menu(move |menu, _, _| {

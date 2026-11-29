@@ -37,22 +37,9 @@ use view::host_name;
 use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
 use remove::{Confirmed, LocationDialog, RemoveDialog, Removed};
 
-/// Emitted when the user picks a worktree. Only local worktrees can be browsed for now,
-/// so subscribers should check [`host`](Self::host).
-pub struct WorktreeSelected {
-    host: Host,
-    path: PathBuf,
-}
-
-impl WorktreeSelected {
-    pub fn host(&self) -> &Host {
-        &self.host
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
+/// Emitted on every change of the selected worktree, `None` when nothing is selected.
+/// A location whose worktrees can't be listed is selectable as its own worktree.
+pub struct WorktreeSelected(pub Option<Location>);
 
 enum Load {
     Loading,
@@ -73,7 +60,7 @@ struct ProjectState {
 
 pub struct ProjectsSidebar {
     projects: Vec<ProjectState>,
-    selected: Option<(Host, PathBuf)>,
+    selected: Option<Location>,
     /// The open "new worktree" form with the (project, location) it belongs to.
     creating: Option<(usize, usize, Entity<NewWorktreeForm>)>,
     /// The open "add SSH location" form with the project it belongs to.
@@ -175,17 +162,27 @@ impl ProjectsSidebar {
         cx.notify();
     }
 
-    /// The loaded worktree at `path`, in any project.
-    pub fn worktree(&self, path: &Path) -> Option<&Worktree> {
+    /// The loaded worktree `key` names, in any project.
+    pub fn worktree(&self, key: &Location) -> Option<&Worktree> {
         self.projects
             .iter()
             .flat_map(|p| &p.locations)
+            .filter(|l| l.location.host == key.host)
             .filter_map(|l| match &l.worktrees {
                 Load::Loaded(list) => Some(list),
                 _ => None,
             })
             .flatten()
-            .find(|w| w.path == path)
+            .find(|w| w.path == key.path)
+    }
+
+    /// The only writer of `selected`, so the workspace hears of every change.
+    fn select(&mut self, selected: Option<Location>, cx: &mut Context<Self>) {
+        if self.selected != selected {
+            self.selected = selected.clone();
+            cx.emit(WorktreeSelected(selected));
+            cx.notify();
+        }
     }
 
     /// The first project's name and its locations with their loaded worktrees.
@@ -235,7 +232,7 @@ impl ProjectsSidebar {
                     && location.host == Host::Local
                     && list.iter().any(|w| w.path == location.path)
                 {
-                    this.selected = Some((Host::Local, location.path.clone()));
+                    this.select(Some(location.clone()), cx);
                 }
                 cx.notify();
             })
@@ -383,10 +380,11 @@ impl ProjectsSidebar {
         } else {
             self.projects[p].locations.remove(l)
         };
-        // Don't leave the files panel on a worktree that is no longer listed.
-        let on_removed = |sel: &(Host, PathBuf)| {
-            sel.0 == state.location.host
-                && matches!(&state.worktrees, Load::Loaded(list) if list.iter().any(|w| w.path == sel.1))
+        // Don't stay on a worktree that is no longer listed, or on the location itself.
+        let on_removed = |sel: &Location| {
+            sel.host == state.location.host
+                && (sel.path == state.location.path
+                    || matches!(&state.worktrees, Load::Loaded(list) if list.iter().any(|w| w.path == sel.path)))
         };
         if self.selected.as_ref().is_some_and(on_removed) {
             let next = self
@@ -394,18 +392,13 @@ impl ProjectsSidebar {
                 .iter()
                 .flat_map(|p| &p.locations)
                 .find_map(|s| match &s.worktrees {
-                    Load::Loaded(list) => list
-                        .first()
-                        .map(|w| (s.location.host.clone(), w.path.clone())),
+                    Load::Loaded(list) => list.first().map(|w| Location {
+                        host: s.location.host.clone(),
+                        path: w.path.clone(),
+                    }),
                     _ => None,
                 });
-            if let Some((host, path)) = &next {
-                cx.emit(WorktreeSelected {
-                    host: host.clone(),
-                    path: path.clone(),
-                });
-            }
-            self.selected = next;
+            self.select(next, cx);
         }
         self.save(cx);
         cx.notify();
@@ -454,7 +447,10 @@ impl ProjectsSidebar {
         let host = host_name(&location.host);
         let name = worktree_label(&worktree);
         let title: SharedString = format!("Remove worktree {name} on {host}?").into();
-        let selected = (location.host.clone(), worktree.path.clone());
+        let selected = Location {
+            host: location.host.clone(),
+            path: worktree.path.clone(),
+        };
         let dialog = cx.new(|cx| RemoveDialog {
             focus: cx.focus_handle(),
             force: changes.unwrap_or(0) > 0,
@@ -473,12 +469,11 @@ impl ProjectsSidebar {
                 && let Load::Loaded(list) = &this.projects[p].locations[l].worktrees
                 && let Some(main) = list.first()
             {
-                let key = (selected.0.clone(), main.path.clone());
-                this.selected = Some(key.clone());
-                cx.emit(WorktreeSelected {
-                    host: key.0,
-                    path: key.1,
-                });
+                let main = Location {
+                    host: selected.host.clone(),
+                    path: main.path.clone(),
+                };
+                this.select(Some(main), cx);
             }
             this.load(p, l, cx);
         })
