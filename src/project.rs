@@ -1,0 +1,300 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Host {
+    Local,
+    /// An `ssh` destination, e.g. `user@box` or a `~/.ssh/config` alias.
+    Ssh(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Location {
+    pub host: Host,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub name: String,
+    pub locations: Vec<Location>,
+}
+
+impl Project {
+    /// A project with one local location at `path`, named after its directory.
+    pub fn local(path: PathBuf) -> Self {
+        Self {
+            name: path
+                .file_name()
+                .map_or("/".into(), |n| n.to_string_lossy().into_owned()),
+            locations: vec![Location {
+                host: Host::Local,
+                path,
+            }],
+        }
+    }
+}
+
+/// Concrete `Host` aliases from `~/.ssh/config` and the files it includes; empty when there is none.
+pub fn ssh_aliases() -> Vec<String> {
+    std::env::var_os("HOME").map_or_else(Vec::new, |home| {
+        let ssh = Path::new(&home).join(".ssh");
+        aliases_in(&ssh.join("config"), &ssh, 1)
+    })
+}
+
+/// Aliases in `file`, then in its `Include`s, `depth` levels deep.
+fn aliases_in(file: &Path, ssh_dir: &Path, depth: u8) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let mut aliases = parse_ssh_aliases(&text);
+    if depth == 0 {
+        return aliases;
+    }
+    for pattern in keyword_values(&text, "include") {
+        for included in expand_include(pattern, ssh_dir) {
+            for alias in aliases_in(&included, ssh_dir, depth - 1) {
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
+            }
+        }
+    }
+    aliases
+}
+
+/// The words after `keyword` on each line that starts with it, ignoring case.
+fn keyword_values<'a>(config: &'a str, keyword: &str) -> Vec<&'a str> {
+    config
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (key, rest) = line.split_once(|c: char| c.is_whitespace() || c == '=')?;
+            key.eq_ignore_ascii_case(keyword).then_some(rest)
+        })
+        .flat_map(|rest| rest.split_whitespace().take_while(|w| !w.starts_with('#')))
+        .collect()
+}
+
+/// The files an `Include` pattern names: `~/` is home, a relative path is under `~/.ssh`.
+// ponytail: globs only in the file name (`config.d/*`), not in directories.
+fn expand_include(pattern: &str, ssh_dir: &Path) -> Vec<PathBuf> {
+    let path = match pattern.strip_prefix("~/") {
+        Some(rest) => ssh_dir.parent().unwrap_or(ssh_dir).join(rest),
+        None => ssh_dir.join(pattern),
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let (Some(dir), Some(name)) = (path.parent(), name) else {
+        return Vec::new();
+    };
+    if !name.contains(['*', '?']) {
+        return vec![path];
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| wildcard(&name, &e.file_name().to_string_lossy()))
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    files
+}
+
+/// `*` and `?` matching, as ssh does for Include file names.
+fn wildcard(pattern: &str, name: &str) -> bool {
+    match (pattern.chars().next(), name.chars().next()) {
+        (None, None) => true,
+        (Some('*'), _) => {
+            wildcard(&pattern[1..], name)
+                || name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| wildcard(pattern, &name[c.len_utf8()..]))
+        }
+        (Some('?'), Some(c)) => wildcard(&pattern[1..], &name[c.len_utf8()..]),
+        (Some(p), Some(c)) if p == c => wildcard(&pattern[p.len_utf8()..], &name[c.len_utf8()..]),
+        _ => false,
+    }
+}
+
+/// The `Host` names in an ssh config, in file order. Wildcard and negated patterns are skipped.
+fn parse_ssh_aliases(config: &str) -> Vec<String> {
+    let mut aliases: Vec<String> = Vec::new();
+    for line in config.lines() {
+        let line = line.trim().replace('=', " ");
+        let mut words = line.split_whitespace();
+        if !words.next().is_some_and(|k| k.eq_ignore_ascii_case("host")) {
+            continue;
+        }
+        for alias in words.take_while(|w| !w.starts_with('#')) {
+            let pattern = alias.contains(['*', '?']) || alias.starts_with('!');
+            if !pattern && !aliases.iter().any(|a| a == alias) {
+                aliases.push(alias.to_owned());
+            }
+        }
+    }
+    aliases
+}
+
+/// The SSH location the form describes, or what to fix. `existing` are the project's locations.
+pub fn ssh_location(host: &str, path: &str, existing: &[Location]) -> Result<Location, String> {
+    let (host, path) = (host.trim(), path.trim());
+    if host.is_empty() || host.contains(char::is_whitespace) || host.starts_with('-') {
+        return Err("Enter a host as user@host or an alias from your SSH config.".into());
+    }
+    // `~` and `~/…` are expanded on the host; `~user` is not.
+    if !(path.starts_with('/') || path == "~" || path.starts_with("~/")) {
+        return Err("Enter the folder's path on the host, starting with / or ~/.".into());
+    }
+    let location = Location {
+        host: Host::Ssh(host.to_owned()),
+        path: path.into(),
+    };
+    if existing.contains(&location) {
+        return Err(format!("This project already has {host}:{path}."));
+    }
+    Ok(location)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    /// `None` when HEAD is detached.
+    pub branch: Option<String>,
+    pub head: String,
+}
+
+/// `$XDG_CONFIG_HOME/quay/projects.json`, defaulting to `~/.config`.
+fn projects_file() -> Option<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
+    Some(config.join("quay/projects.json"))
+}
+
+/// The saved projects; empty when none were saved yet.
+pub fn load() -> Vec<Project> {
+    projects_file().map_or_else(Vec::new, |file| load_from(&file))
+}
+
+pub fn save(projects: &[Project]) -> io::Result<()> {
+    let file = projects_file().ok_or_else(|| io::Error::other("no config directory"))?;
+    save_to(&file, projects)
+}
+
+fn load_from(file: &Path) -> Vec<Project> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_else(|err| {
+        // Keep the unreadable file instead of overwriting it on the next save.
+        let backup = file.with_extension("json.bak");
+        eprintln!(
+            "quay: {} is unreadable ({err}); moved to {}",
+            file.display(),
+            backup.display()
+        );
+        let _ = std::fs::rename(file, backup);
+        Vec::new()
+    })
+}
+
+fn save_to(file: &Path, projects: &[Project]) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Write then rename, so a crash mid-write never leaves a truncated list.
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(projects).map_err(io::Error::other)?,
+    )?;
+    std::fs::rename(tmp, file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_round_trip_and_bad_files_are_kept() {
+        let dir = std::env::temp_dir().join(format!("quay-projects-{}", std::process::id()));
+        let file = dir.join("quay/projects.json");
+        assert!(load_from(&file).is_empty());
+
+        let mut remote = Project::local("/srv/app".into());
+        remote.locations.push(Location {
+            host: Host::Ssh("box".into()),
+            path: "/home/me/app".into(),
+        });
+        save_to(&file, &[remote]).unwrap();
+        let loaded = load_from(&file);
+        assert_eq!(loaded[0].name, "app");
+        assert_eq!(loaded[0].locations[1].host, Host::Ssh("box".into()));
+
+        std::fs::write(&file, "not json").unwrap();
+        assert!(load_from(&file).is_empty());
+        assert!(file.with_extension("json.bak").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ssh_aliases_should_follow_includes_one_level_deep() {
+        let ssh = std::env::temp_dir().join(format!("quay-ssh-{}", std::process::id()));
+        std::fs::create_dir_all(ssh.join("config.d")).unwrap();
+        std::fs::write(
+            ssh.join("config"),
+            "Include config.d/*.conf extra\nHost main\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ssh.join("config.d/work.conf"),
+            "Host work-box\nInclude deeper\n",
+        )
+        .unwrap();
+        std::fs::write(ssh.join("config.d/notes.txt"), "Host skipped\n").unwrap();
+        std::fs::write(ssh.join("extra"), "Host extra-box\n").unwrap();
+        std::fs::write(ssh.join("deeper"), "Host too-deep\n").unwrap();
+        let aliases = aliases_in(&ssh.join("config"), &ssh, 1);
+        assert_eq!(aliases, ["main", "work-box", "extra-box"]);
+        assert!(
+            wildcard("*.conf", "a.conf")
+                && !wildcard("*.conf", "a.txt")
+                && wildcard("h?st", "host")
+        );
+        std::fs::remove_dir_all(ssh).unwrap();
+    }
+
+    #[test]
+    fn ssh_aliases_should_skip_patterns_and_hostname_lines() {
+        let config = "Host *\n  User me\nhost box  dev # note\n\tHostName 1.2.3.4\nHost=eq !not ?x web*\nHost box\n";
+        assert_eq!(parse_ssh_aliases(config), ["box", "dev", "eq"]);
+    }
+
+    #[test]
+    fn ssh_location_should_validate_host_path_and_duplicates() {
+        let at = |host: &str, path: &str| Location {
+            host: Host::Ssh(host.into()),
+            path: path.into(),
+        };
+        assert_eq!(
+            ssh_location(" me@box ", "/srv/app/", &[]),
+            Ok(at("me@box", "/srv/app"))
+        );
+        assert!(ssh_location("", "/srv", &[]).is_err());
+        assert!(ssh_location("a b", "/srv", &[]).is_err());
+        assert!(ssh_location("-oProxyCommand=x", "/srv", &[]).is_err());
+        assert!(ssh_location("box", "", &[]).is_err());
+        assert!(ssh_location("box", "srv/app", &[]).is_err());
+        assert!(ssh_location("box", "~/app", &[]).is_ok());
+        assert!(ssh_location("box", "~bob/app", &[]).is_err());
+        let existing = [at("box", "/srv/app")];
+        assert!(ssh_location("box", "/srv/app/", &existing).is_err());
+        assert!(ssh_location("other", "/srv/app", &existing).is_ok());
+    }
+}

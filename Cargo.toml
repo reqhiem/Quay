@@ -1,0 +1,29 @@
+[package]
+name = "quay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+alacritty_terminal = "0.26"
+gpui-kit = { version = "0.11", features = ["syntect"] }
+notify = "8"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# ponytail: vendored for a Vulkan-first wgpu instance (see vendor/gpui-pre-wgpu/src/wgpu_context.rs);
+# drop once gpui-pre-wgpu stops creating the GL backend eagerly.
+[patch.crates-io]
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
