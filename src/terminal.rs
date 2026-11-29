@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, mpsc},
     task::{Poll, Waker},
     time::{Duration, Instant},
 };
@@ -19,7 +19,7 @@ use alacritty_terminal::{
     grid::Dimensions,
     sync::FairMutex,
     term::{Config, TermMode, cell::Flags, test::TermSize},
-    tty::{self, EventedReadWrite, Options, Pty, Shell},
+    tty::{self, Options, Pty, Shell},
     vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
 };
 use gpui_kit::component::ActiveTheme as _;
@@ -30,6 +30,7 @@ use crate::theme::ANSI;
 pub struct TerminalView {
     emulator: Emulator,
     pty: Option<Pty>,
+    writer: Option<mpsc::Sender<Vec<u8>>>,
     focus: FocusHandle,
     _reader: Option<Task<()>>,
     _keys: Subscription,
@@ -48,16 +49,18 @@ impl TerminalView {
         let command = command.unwrap_or_else(|| vec![shell()]);
         let (program, args) = command.split_first().expect("non-empty command");
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (pty, reader) = match spawn(
+        let started = spawn(
             program,
             &args,
             &cwd,
             window_size(cols, rows, size(px(1.), px(1.))),
-        ) {
-            Ok((pty, reader)) => (Some(pty), Some(pump(reader, cx))),
+        )
+        .and_then(|(pty, reader)| Ok((writer(pty.file().try_clone()?), pty, reader)));
+        let (writer, pty, reader) = match started {
+            Ok((writer, pty, reader)) => (Some(writer), Some(pty), Some(pump(reader, cx))),
             Err(err) => {
                 emulator.feed(format!("quay: cannot start {program}: {err}\r\n").as_bytes());
-                (None, None)
+                (None, None, None)
             }
         };
 
@@ -82,6 +85,7 @@ impl TerminalView {
         Self {
             emulator,
             pty,
+            writer,
             focus,
             _reader: reader,
             _keys: keys,
@@ -105,9 +109,9 @@ impl TerminalView {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        if let Some(pty) = &mut self.pty {
-            // Fails only once the child is gone; there is no one left to tell.
-            let _ = pty.writer().write_all(bytes);
+        if let Some(writer) = &self.writer {
+            // Fails only once the writer thread is gone with the child.
+            let _ = writer.send(bytes.to_vec());
         }
     }
 
@@ -413,11 +417,25 @@ fn spawn(program: &str, args: &[&str], cwd: &Path, size: WindowSize) -> io::Resu
     let pty = tty::new(&options, size, 0)?;
     // tty::new leaves the master non-blocking for alacritty's poll loop. Without libc,
     // UnixStream::set_nonblocking (an fd-generic FIONBIO ioctl) is the std way to undo it.
-    // ponytail: the flag is shared, so writes to the PTY block the UI thread too. Fine for
-    // keystrokes; queue writes off-thread before adding paste.
+    // The flag is shared by every clone, so writes block too: they go through `writer`.
     let reader = UnixStream::from(OwnedFd::from(pty.file().try_clone()?));
     reader.set_nonblocking(false)?;
     Ok((pty, File::from(OwnedFd::from(reader))))
+}
+
+/// Writes to the PTY on its own thread: a child that stops reading fills the kernel buffer,
+/// and the blocking write that follows must not stall the UI.
+fn writer(mut pty: File) -> mpsc::Sender<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for bytes in receiver {
+            // Fails only once the child is gone; there is no one left to tell.
+            if pty.write_all(&bytes).is_err() {
+                break;
+            }
+        }
+    });
+    sender
 }
 
 const INBOX_LIMIT: usize = 1 << 20;
@@ -572,7 +590,7 @@ mod tests {
     use gpui_kit::{AppContext as _, Keystroke, WindowOptions, WindowingRequest, px, size};
 
     // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
-    use super::{Emulator, TerminalView, key_bytes, spawn, window_size};
+    use super::{Emulator, TerminalView, key_bytes, spawn, window_size, writer};
 
     fn screen_text(emulator: &Emulator) -> String {
         let term = &emulator.term;
@@ -610,6 +628,26 @@ mod tests {
             !text.contains("leak"),
             "TMUX leaked into the child: {text:?}"
         );
+    }
+
+    #[test]
+    fn writer_thread_reaches_the_child() {
+        let (pty, mut reader) = spawn(
+            "/bin/sh",
+            &["-c", "read line; echo \"got:$line\""],
+            Path::new("/"),
+            window_size(20, 3, size(px(8.), px(16.))),
+        )
+        .expect("sh starts");
+        let writer = writer(pty.file().try_clone().expect("clone"));
+        writer.send(b"hi\r".to_vec()).expect("writer alive");
+        let mut output = Vec::new();
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
+            output.extend_from_slice(&buf[..n]);
+        }
+        drop(pty);
+        assert!(String::from_utf8_lossy(&output).contains("got:hi"));
     }
 
     #[test]
