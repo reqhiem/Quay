@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::project::{Host, Location};
+use crate::theme;
 
 actions!(files, [OpenSelected]);
 
@@ -328,6 +329,47 @@ fn idle() -> Location {
     }
 }
 
+pub fn icon_for(name: &str, is_folder: bool, expanded: bool) -> IconName {
+    if is_folder {
+        return if expanded {
+            IconName::FolderOpen
+        } else {
+            IconName::Folder
+        };
+    }
+    let path = Path::new(name);
+    let ext = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
+    match (name, ext.as_deref()) {
+        ("Cargo.lock" | "package-lock.json", _) | (_, Some("lock")) => IconName::FileLock,
+        (
+            _,
+            Some(
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "java"
+                | "kt" | "swift" | "rb",
+            ),
+        ) => IconName::FileCode,
+        (_, Some("sh" | "bash" | "zsh" | "fish")) => IconName::FileTerminal,
+        (_, Some("json" | "yaml" | "yml" | "toml")) => IconName::FileBraces,
+        (_, Some("md" | "txt" | "rst")) => IconName::FileText,
+        (_, Some("png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico")) => IconName::FileImage,
+        (_, Some("csv" | "tsv")) => IconName::FileSpreadsheet,
+        (_, Some("zip" | "tar" | "gz")) => IconName::FileArchive,
+        _ if name.starts_with('.') => IconName::FileCog,
+        _ => IconName::File,
+    }
+}
+
+pub fn icon_color(icon: IconName, cx: &App) -> Hsla {
+    match icon {
+        IconName::FileCode => gpui_kit::rgb(theme::ICON_CODE).into(),
+        IconName::FileImage => gpui_kit::rgb(theme::ICON_IMAGE).into(),
+        IconName::FileSpreadsheet => gpui_kit::rgb(theme::ICON_SHEET).into(),
+        _ => cx.theme().muted_foreground,
+    }
+}
+
 fn status_color(status: char, cx: &App) -> Hsla {
     let theme = cx.theme();
     match status {
@@ -372,13 +414,12 @@ impl Render for FilesPanel {
                     let item = entry.item();
                     let letter = letters.get(&*item.id).copied();
                     let (panel, id) = (panel.clone(), item.id.clone());
-                    let icon = if !entry.is_folder() {
-                        IconName::File
-                    } else if entry.is_expanded() {
+                    let chevron = if entry.is_expanded() {
                         IconName::ChevronDown
                     } else {
                         IconName::ChevronRight
                     };
+                    let icon = icon_for(&item.label, entry.is_folder(), entry.is_expanded());
                     ListItem::new(ElementId::from(item.id.clone()))
                         .h(rems(1.625))
                         .py_0()
@@ -396,7 +437,15 @@ impl Render for FilesPanel {
                             h_flex()
                                 .w_full()
                                 .gap_1p5()
-                                .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
+                                .child(if entry.is_folder() {
+                                    Icon::new(chevron)
+                                        .size_4()
+                                        .text_color(theme.muted_foreground)
+                                        .into_any_element()
+                                } else {
+                                    div().size_4().flex_shrink_0().into_any_element()
+                                })
+                                .child(Icon::new(icon).size_4().text_color(icon_color(icon, cx)))
                                 .child(
                                     div()
                                         .flex_1()
