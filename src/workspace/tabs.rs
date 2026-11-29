@@ -226,14 +226,18 @@ impl Workspace {
         let Some(key) = self.current.clone() else {
             return;
         };
-        let (project, choices) = self.sidebar.read(cx).choices();
+        let name = self.worktree_name(&key, cx).into();
+        let host = match &key.host {
+            Host::Local => None,
+            Host::Ssh(dest) => Some(dest.clone().into()),
+        };
         let workspace = cx.weak_entity();
         new_tab::open(
             window,
             cx,
-            &project,
-            choices,
-            &key.path,
+            name,
+            host,
+            key,
             |_, _| None,
             move |launch, window, cx| {
                 workspace
