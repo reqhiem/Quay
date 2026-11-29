@@ -1,4 +1,5 @@
 use std::fs;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -241,6 +242,25 @@ enum Body {
     Notice(SharedString),
 }
 
+/// A text's length and hash: what the buffer is compared to, to tell whether it is still the
+/// loaded or saved text (an undo back to it clears the dirty dot).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Fingerprint {
+    len: usize,
+    hash: u64,
+}
+
+impl Fingerprint {
+    fn of(text: &str) -> Self {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self {
+            len: text.len(),
+            hash: hasher.finish(),
+        }
+    }
+}
+
 pub enum FileEvent {
     Saved,
 }
@@ -254,6 +274,8 @@ pub struct FileView {
     kind: Kind,
     body: Body,
     dirty: bool,
+    /// The text as loaded or last saved.
+    saved: Fingerprint,
     files: Entity<FilesPanel>,
     focus: FocusHandle,
     _load: Task<()>,
@@ -294,6 +316,7 @@ impl FileView {
             kind,
             body,
             dirty: false,
+            saved: Fingerprint::default(),
             files,
             focus: cx.focus_handle(),
             _load: load,
@@ -342,13 +365,23 @@ impl FileView {
                 .language(language)
                 .default_value(text)
         });
-        self._subscriptions
-            .push(cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) && !this.dirty {
-                    this.dirty = true;
+        self.saved = Fingerprint::of(&editor.read(cx).value());
+        self._subscriptions.push(
+            cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                // ponytail: hashes the whole buffer when the length matches; at the 1 MB cap
+                // that is about a millisecond per keystroke, a rope-level diff would avoid it.
+                let state = editor.read(cx);
+                let dirty = state.text().len() != this.saved.len
+                    || Fingerprint::of(&state.value()) != this.saved;
+                if dirty != this.dirty {
+                    this.dirty = dirty;
                     cx.notify();
                 }
-            }));
+            }),
+        );
         // Keep the keyboard where the user left it: on this tab if it had focus.
         if preview.is_none() && self.focus.is_focused(window) {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -404,7 +437,9 @@ impl FileView {
         if !self.dirty {
             return Ok(());
         }
-        write_atomic(&self.file.path, editor.read(cx).value().as_bytes())?;
+        let text = editor.read(cx).value();
+        write_atomic(&self.file.path, text.as_bytes())?;
+        self.saved = Fingerprint::of(&text);
         self.dirty = false;
         cx.emit(FileEvent::Saved);
         cx.notify();
@@ -576,7 +611,7 @@ impl Render for FileView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, decode, kind, parse_csv, remote_read, write_atomic};
+    use super::{Fingerprint, Kind, decode, kind, parse_csv, remote_read, write_atomic};
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
@@ -594,6 +629,15 @@ mod tests {
         assert!(decode(b"a\0b".to_vec()).is_err());
         assert!(decode(vec![0xff, 0xfe]).is_err());
         assert_eq!(decode(b"a\r\nb".to_vec()).unwrap(), "a\r\nb");
+    }
+
+    #[test]
+    fn fingerprint_should_match_only_the_same_text() {
+        let saved = Fingerprint::of("fn main() {}\n");
+        assert_eq!(saved, Fingerprint::of("fn main() {}\n"));
+        assert_ne!(saved, Fingerprint::of("fn main() {}"));
+        assert_ne!(saved, Fingerprint::of("fn main() {}\r\n"));
+        assert_ne!(Fingerprint::of("ab"), Fingerprint::of("ba"));
     }
 
     #[test]
