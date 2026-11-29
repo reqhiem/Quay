@@ -780,6 +780,11 @@ fn pump(mut reader: File, cx: &mut Context<TerminalView>) -> Task<()> {
                 break;
             }
             if closed {
+                // A program that died mid-update never ends it; show what it last drew.
+                let _ = view.update(cx, |view, cx| {
+                    view.emulator.parser.stop_sync(&mut view.emulator.term);
+                    cx.notify();
+                });
                 // The PTY can close a moment before the SIGCHLD that carries the exit status.
                 let mut code = None;
                 for _ in 0..20 {
@@ -1162,6 +1167,14 @@ mod tests {
             "grid: {text:?}"
         );
         assert!(!text.contains("ALT"), "alt screen not restored: {text:?}");
+    }
+
+    #[test]
+    fn output_of_a_program_that_dies_mid_update_is_shown() {
+        let text = headless("printf '\\033[?2026hlast'", Vec::new(), |text| {
+            text.contains("last")
+        });
+        assert!(text.contains("last"), "grid: {text:?}");
     }
 
     #[test]
