@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -38,7 +37,6 @@ mod view;
 use avatar::Avatar;
 use state::{Load, LocationState, ProjectState, first_selection, location_status, tabs_phrase};
 pub use state::{WorktreeSelected, WorktreeStatus};
-use view::host_name;
 
 use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
 
@@ -245,7 +243,7 @@ impl ProjectsSidebar {
             Load::Loaded(list) if !list.is_empty() => list[0].path.clone(),
             _ => state.location.path.clone(),
         };
-        let (host, location) = (host_name(&state.location.host), state.location.clone());
+        let (host, location) = (state.location.host.label(), state.location.clone());
         let (listed, owner) = (location.clone(), location.clone());
         let form = cx.new(|cx| NewWorktreeForm::new(host, location, repo, window, cx));
         cx.subscribe_in(
@@ -302,7 +300,7 @@ impl ProjectsSidebar {
                     (Some(location), None) => {
                         // `~` names no folder; the host does.
                         let name = location.path.file_name().filter(|n| *n != "~").map_or_else(
-                            || host_name(&location.host),
+                            || location.host.label(),
                             |n| n.to_string_lossy().into_owned(),
                         );
                         this.push_project(

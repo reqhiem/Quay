@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,21 @@ pub enum Host {
     /// An `ssh` destination, e.g. `user@box` or a `~/.ssh/config` alias.
     Ssh(String),
 }
+
+impl Host {
+    /// The name shown for the host: this machine's hostname, or the ssh destination.
+    pub fn label(&self) -> String {
+        match self {
+            Host::Local => HOSTNAME.clone(),
+            Host::Ssh(h) => h.clone(),
+        }
+    }
+}
+
+// /etc/hostname exists on Linux only; elsewhere the label is "Local".
+static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
+    std::fs::read_to_string("/etc/hostname").map_or("Local".into(), |h| h.trim().to_owned())
+});
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Location {

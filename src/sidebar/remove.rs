@@ -178,7 +178,7 @@ impl ProjectsSidebar {
         let project = &self.projects[p];
         let location = &project.locations[l].location;
         let (host, path, name) = (
-            host_name(&location.host),
+            location.host.label(),
             location.path.display(),
             &project.name,
         );
@@ -318,7 +318,7 @@ impl ProjectsSidebar {
             return;
         }
         let listed = location.clone();
-        let host = host_name(&location.host);
+        let host = location.host.label();
         let name = worktree_label(&worktree);
         let title: SharedString = format!("Remove worktree {name} on {host}?").into();
         let selected = Location {
