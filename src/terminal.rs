@@ -30,10 +30,13 @@ use gpui_kit::*;
 
 use crate::theme::ANSI;
 
+/// Where a terminal's typed and reported bytes go.
+type Sink = Box<dyn Fn(&[u8])>;
+
 pub struct TerminalView {
     emulator: Emulator,
     pty: Option<Pty>,
-    writer: Option<mpsc::Sender<Vec<u8>>>,
+    writer: Option<Sink>,
     focus: FocusHandle,
     cell: Size<Pixels>,
     /// Window position of the grid's top-left cell, as last painted.
@@ -68,7 +71,13 @@ impl TerminalView {
         )
         .and_then(|(pty, reader)| Ok((writer(pty.file().try_clone()?), pty, reader)));
         let (writer, pty, reader) = match started {
-            Ok((writer, pty, reader)) => (Some(writer), Some(pty), Some(pump(reader, cx))),
+            Ok((writer, pty, reader)) => {
+                let write: Sink = Box::new(move |bytes| {
+                    // Fails only once the writer thread is gone with the child.
+                    let _ = writer.send(bytes.to_vec());
+                });
+                (Some(write), Some(pty), Some(pump(read(reader), cx)))
+            }
             Err(err) => {
                 emulator.feed(format!("quay: cannot start {program}: {err}\r\n").as_bytes());
                 (None, None, None)
@@ -302,9 +311,8 @@ impl TerminalView {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        if let Some(writer) = &self.writer {
-            // Fails only once the writer thread is gone with the child.
-            let _ = writer.send(bytes.to_vec());
+        if let Some(write) = &self.writer {
+            write(bytes);
         }
     }
 
@@ -819,9 +827,8 @@ struct Inbox {
     closed: bool,
 }
 
-/// Reads the PTY on its own thread. Output piles up in one buffer until the view
-/// takes it, so each wake feeds and repaints once per batch, not once per read.
-fn pump(mut reader: File, cx: &mut Context<TerminalView>) -> Task<()> {
+/// Reads the PTY on its own thread into an inbox for `pump`.
+fn read(mut reader: File) -> Arc<FairMutex<Inbox>> {
     let inbox = Arc::new(FairMutex::new(Inbox::default()));
     let sink = Arc::clone(&inbox);
     std::thread::spawn(move || {
@@ -849,6 +856,12 @@ fn pump(mut reader: File, cx: &mut Context<TerminalView>) -> Task<()> {
             }
         }
     });
+    inbox
+}
+
+/// Feeds the view from `inbox`. Output piles up there until the view takes it, so each
+/// wake feeds and repaints once per batch, not once per read.
+fn pump(inbox: Arc<FairMutex<Inbox>>, cx: &mut Context<TerminalView>) -> Task<()> {
     cx.spawn(async move |view, cx| {
         loop {
             let Ok(deadline) = view.read_with(cx, |view, _| view.emulator.sync_deadline()) else {
