@@ -19,7 +19,7 @@ use gpui_kit::*;
 use crate::agent::Agent;
 use crate::files::FilesPanel;
 use crate::new_tab::{self, Launch};
-use crate::project::{Host, Location, Project};
+use crate::project::{self, Host, Location, Project};
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
 use crate::terminal::{TerminalEvent, TerminalView};
 
@@ -154,17 +154,18 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
-        let project = Project {
-            name: cwd
-                .file_name()
-                .map_or("/".into(), |n| n.to_string_lossy().into_owned()),
-            locations: vec![Location {
-                host: Host::Local,
-                path: cwd.clone(),
-            }],
-        };
-        let sidebar = cx.new(|cx| ProjectsSidebar::new(vec![project], window, cx));
+        let launch_dir = std::env::current_dir().unwrap_or_else(|_| "/".into());
+        let mut projects = project::load();
+        if projects.is_empty() {
+            projects.push(Project::local(launch_dir.clone()));
+        }
+        // Start where the sidebar starts: the first project's first local location.
+        let cwd = projects
+            .iter()
+            .flat_map(|p| &p.locations)
+            .find(|l| l.host == Host::Local)
+            .map_or(launch_dir, |l| l.path.clone());
+        let sidebar = cx.new(|cx| ProjectsSidebar::new(projects, window, cx));
         let files = cx.new(|cx| FilesPanel::new(cwd.clone(), window, cx));
         let retarget = cx.subscribe(&sidebar, |this, _, event: &WorktreeSelected, cx| {
             if event.host() == &Host::Local {
