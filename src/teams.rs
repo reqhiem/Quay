@@ -548,6 +548,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::process::Command;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use gpui_kit::{AppContext as _, WindowOptions, WindowingRequest};
@@ -632,22 +633,30 @@ mod tests {
     struct Server {
         name: String,
         socket: Option<String>,
+        pid: Option<String>,
     }
 
     impl Server {
         /// `None` without tmux.
         fn new(name: &str) -> Option<Server> {
+            // A name of its own each time: a server still shutting down would unlink the socket
+            // of a successor with the same name.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let mut server = Server {
-                name: format!("quay-test-{}-{name}", std::process::id()),
+                name: format!("quay-test-{}-{n}-{name}", std::process::id()),
                 socket: None,
+                pid: None,
             };
             server.run(&["-V"]).ok()?;
             // A detached session keeps the server up and tells us its socket.
             let _ = server.run(&["new-session", "-d", "-s", "keep"]);
-            server.socket = server
-                .run(&["display", "-p", "#{socket_path}"])
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+            let show = |format: &str| {
+                let out = server.run(&["display", "-p", format]).ok()?;
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+            let (socket, pid) = (show("#{socket_path}"), show("#{pid}"));
+            (server.socket, server.pid) = (socket, pid);
             Some(server)
         }
 
@@ -673,6 +682,10 @@ mod tests {
     impl Drop for Server {
         fn drop(&mut self) {
             let _ = self.run(&["kill-server"]);
+            // Even a server kill-server couldn't reach must not outlive the test.
+            if let Some(pid) = self.pid.as_deref().filter(|p| !p.is_empty()) {
+                let _ = Command::new("kill").arg(pid).status();
+            }
             if let Some(path) = self.socket.as_deref().filter(|p| !p.is_empty()) {
                 let _ = std::fs::remove_file(path);
             }
@@ -798,6 +811,66 @@ mod tests {
             *seen.borrow(),
             [(None, false), (None, true), (Some(Some(3)), false)]
         );
+    }
+
+    /// A teammate running `script` dies in a team; asserts its screen shows `boom` once.
+    fn assert_dead_teammate_keeps_its_output(script: &str) {
+        let _app = crate::terminal::tests::one_app_at_a_time();
+        let Some(server) = Server::new("dead") else {
+            eprintln!("tmux not installed; skipping");
+            return;
+        };
+        let command = server.client(&format!(
+            "sleep 1; tmux split-window '{script}'; exec sleep 30"
+        ));
+        let seen: Rc<RefCell<Option<String>>> = Rc::default();
+        let shown = Rc::clone(&seen);
+        gpui_kit::application()
+            .with_windowing(WindowingRequest::Headless)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let (_, team) =
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        cx.new(|cx| TeamsView::new(command, window, cx))
+                    })
+                    .expect("headless window");
+                let screen = move |cx: &gpui_kit::App, dead: bool| {
+                    let team = team.read(cx);
+                    let info = team.info.get(1)?;
+                    let pane = team.panes.iter().find(|p| p.id == info.id)?;
+                    (info.exit == Some(Some(3)) || !dead).then(|| pane.view.read(cx).text())
+                };
+                cx.spawn(async move |cx| {
+                    for _ in 0..100 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                        if cx.update(|cx| screen(cx, true)).is_some() {
+                            // Let any late output or repaint arrive.
+                            cx.background_executor()
+                                .timer(Duration::from_millis(500))
+                                .await;
+                            *shown.borrow_mut() = cx.update(|cx| screen(cx, true));
+                            break;
+                        }
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        let text = seen.take().expect("teammate exited with 3");
+        assert_eq!(text.matches("boom").count(), 1, "{text:?}");
+        assert!(!text.contains("Pane is dead"), "{text:?}");
+    }
+
+    #[test]
+    fn dead_teammate_keeps_what_it_printed_after_a_pause() {
+        assert_dead_teammate_keeps_its_output("echo boom; sleep 0.3; exit 3");
+    }
+
+    #[test]
+    fn dead_teammate_keeps_what_it_printed_when_it_exits_at_once() {
+        assert_dead_teammate_keeps_its_output("echo boom; exit 3");
     }
 
     /// The dead lead stays in its pane, and the team reports the exit as a normal pane does.

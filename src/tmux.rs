@@ -331,6 +331,8 @@ enum Ask {
     Panes,
     Capture(PaneId),
     Cursor(PaneId),
+    /// A dead pane's whole history and screen.
+    Recover(PaneId),
 }
 
 /// A pane as `list-panes` shows it.
@@ -354,12 +356,13 @@ pub enum Change {
     Exit,
 }
 
-const LIST_PANES: &str =
-    "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_title}'";
+const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{history_size} #{history_limit} #{pane_title}'";
 
 struct Pane {
     inbox: Arc<FairMutex<Inbox>>,
     paused: bool,
+    /// The dead pane was looked at once: redrawn from tmux's own screen if that was whole.
+    recovered: bool,
     /// The screen captured after a pause, waiting for the cursor position.
     capture: Vec<Vec<u8>>,
 }
@@ -369,6 +372,7 @@ impl Default for Pane {
         Self {
             inbox: Arc::new(FairMutex::new(Inbox::default())),
             paused: false,
+            recovered: false,
             capture: Vec::new(),
         }
     }
@@ -625,28 +629,55 @@ impl Shared {
                 }
             }
             Ask::Panes => {
-                let panes = lines
+                // Whether tmux still holds all of the pane's history: the view may keep more.
+                let (panes, whole): (Vec<PaneInfo>, Vec<bool>) = lines
                     .iter()
                     .filter_map(|line| {
                         let line = text(line);
                         // The status is empty while the pane lives or after a signal.
-                        let mut fields = line.splitn(4, ' ');
+                        let mut fields = line.splitn(6, ' ');
                         let id = fields.next()?.strip_prefix('%')?.parse().ok()?;
                         let dead = fields.next()? == "1";
                         let status = fields.next()?.parse().ok();
+                        let history: usize = fields.next()?.parse().ok()?;
+                        let limit: usize = fields.next()?.parse().ok()?;
                         let title = fields.next().unwrap_or_default().to_owned();
-                        Some(PaneInfo {
+                        let info = PaneInfo {
                             id,
                             title,
                             exit: dead.then_some(status),
-                        })
+                        };
+                        Some((info, history < limit))
                     })
-                    .collect();
-                self.change(&mut self.state.lock(), Change::Panes(panes));
+                    .unzip();
+                let mut state = self.state.lock();
+                // A pane that dies within milliseconds of starting (`echo boom; exit 3`) can lose
+                // its output on the way to a control client, though not from tmux's screen. Only
+                // a pane tmux holds whole is redrawn: the view's own scrollback is longer.
+                // ponytail: a burst right before a crash can also be lost by tmux 3.4 itself, with
+                // a control client attached; nothing to recover then.
+                for (pane, whole) in panes.iter().zip(whole).filter(|(p, _)| p.exit.is_some()) {
+                    if let Some(entry) = state.panes.get_mut(&pane.id)
+                        && !std::mem::replace(&mut entry.recovered, true)
+                        && whole
+                    {
+                        let id = pane.id;
+                        self.ask(
+                            &format!("capture-pane -p -e -S - -t %{id}"),
+                            Ask::Recover(id),
+                        );
+                    }
+                }
+                self.change(&mut state, Change::Panes(panes));
             }
             Ask::Capture(id) => {
                 if let Some(pane) = self.state.lock().panes.get_mut(&id) {
                     pane.capture = lines;
+                }
+            }
+            Ask::Recover(id) => {
+                if let Some(pane) = self.state.lock().panes.get(&id) {
+                    pane.inbox.lock().push(&recovered(lines));
                 }
             }
             Ask::Cursor(id) => {
@@ -660,6 +691,28 @@ impl Shared {
             }
         }
     }
+}
+
+/// Bytes that redraw a dead pane from what `capture-pane -S -` showed of it, history included,
+/// minus the blank rows and the "Pane is dead" line tmux adds below its output.
+fn recovered(mut lines: Vec<Vec<u8>>) -> Vec<u8> {
+    let blank = |line: &Vec<u8>| line.iter().all(u8::is_ascii_whitespace);
+    while lines.last().is_some_and(blank) {
+        lines.pop();
+    }
+    if lines.last().is_some_and(|l| l.starts_with(b"Pane is dead")) {
+        lines.pop();
+    }
+    while lines.last().is_some_and(blank) {
+        lines.pop();
+    }
+    // CAN drops a half sequence; then leave the alternate screen and wipe screen and history.
+    let mut out = b"\x18\x1b[0m\x1b[?1049l\x1b[H\x1b[2J\x1b[3J".to_vec();
+    for line in lines {
+        out.extend_from_slice(&line);
+        out.extend_from_slice(b"\x1b[0m\r\n");
+    }
+    out
 }
 
 /// Bytes that redraw a screen from `capture-pane -e` lines and put the cursor back at `x`, `y`.
@@ -678,6 +731,14 @@ fn repaint(lines: &[Vec<u8>], x: u16, y: u16) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_text_drops_tmuxs_dead_line_and_blank_rows() {
+        let lines = ["boom", "", "Pane is dead (status 3, Sun)", ""];
+        let lines = lines.iter().map(|l| l.as_bytes().to_vec()).collect();
+        let drawn = recovered(lines);
+        assert!(drawn.ends_with(b"boom\x1b[0m\r\n"), "{drawn:?}");
+    }
 
     #[test]
     fn output_is_unescaped_and_replies_are_collected() {

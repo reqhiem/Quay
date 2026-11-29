@@ -345,6 +345,11 @@ impl TerminalView {
         self.waiting |= self.emulator.take_bell();
     }
 
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> String {
+        self.emulator.text()
+    }
+
     /// Whether the program rang the bell and the user hasn't answered since: Claude Code rings
     /// it when it waits for them. ponytail: output after the bell never clears it, as a TUI
     /// redraws constantly; only typing does.
