@@ -12,11 +12,15 @@ use alacritty_terminal::{
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
 };
-use gpui_kit::{AppContext as _, Keystroke, Modifiers, WindowOptions, WindowingRequest, px, size};
+use gpui_kit::{
+    AppContext as _, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    WindowOptions, WindowingRequest, point, px, size,
+};
 
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
 use super::{
-    Emulator, TerminalEvent, TerminalView, key_bytes, paste_bytes, spawn, window_size, writer,
+    Emulator, TerminalEvent, TerminalView, key_bytes, links, paste_bytes, spawn, window_size,
+    writer,
 };
 
 fn screen_text(emulator: &Emulator) -> String {
@@ -115,7 +119,7 @@ fn selection_copies_and_highlights_its_cells() {
         Some("hello")
     );
     let (fg, bg, selected) = (gpui_kit::black(), gpui_kit::white(), gpui_kit::red());
-    let first = &emulator.frame(fg, bg, selected, true).0[0][0];
+    let first = &emulator.frame(fg, bg, selected, true, None).0[0][0];
     assert_eq!(
         (first.text.as_str(), first.style.bg),
         ("hello", Some(selected))
@@ -127,14 +131,14 @@ fn cursor_is_a_block_only_when_focused() {
     let mut emulator = Emulator::new(20, 3);
     emulator.feed(b"ab");
     let (fg, bg, selected) = (gpui_kit::black(), gpui_kit::white(), gpui_kit::red());
-    let (rows, hollow) = emulator.frame(fg, bg, selected, true);
+    let (rows, hollow) = emulator.frame(fg, bg, selected, true, None);
     assert_eq!(hollow, None);
     assert!(
         rows[0]
             .iter()
             .any(|run| run.col == 2 && run.style.bg == Some(fg))
     );
-    let (rows, hollow) = emulator.frame(fg, bg, selected, false);
+    let (rows, hollow) = emulator.frame(fg, bg, selected, false, None);
     assert_eq!(hollow, Some((0, 2)));
     assert!(rows[0].iter().all(|run| run.style.bg.is_none()));
 }
@@ -348,4 +352,274 @@ fn typed_and_composed_text_reaches_the_child_once() {
         |text| text.contains(']'),
     );
     assert!(text.contains("[aáñ]"), "grid: {text:?}");
+}
+
+#[test]
+fn url_extraction_finds_http_and_https_and_skips_word_embedded_schemes() {
+    let line = "open http://localhost:3000/app and https://example.com/a?x=1&r=https://b.co, ignoring foohttps://bad.test";
+    let found: Vec<_> = links::extract_urls(line)
+        .into_iter()
+        .map(|(_, url)| url)
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            "http://localhost:3000/app",
+            "https://example.com/a?x=1&r=https://b.co",
+        ]
+    );
+    let ipv6: Vec<_> = links::extract_urls("listen [http://[::1]:8080/health]")
+        .into_iter()
+        .map(|(_, url)| url)
+        .collect();
+    assert_eq!(ipv6, vec!["http://[::1]:8080/health"]);
+}
+
+#[test]
+fn url_extraction_trims_trailing_punctuation_preserving_balanced_parens() {
+    let cases = [
+        (
+            "See https://example.com/path.",
+            vec!["https://example.com/path"],
+        ),
+        (
+            "See https://example.com/path, ok?",
+            vec!["https://example.com/path"],
+        ),
+        (
+            "URL: https://example.com/path;!",
+            vec!["https://example.com/path"],
+        ),
+        (
+            "Did you open https://example.com/path?",
+            vec!["https://example.com/path"],
+        ),
+        (
+            "'https://example.com/path'",
+            vec!["https://example.com/path"],
+        ),
+        (
+            "\"https://example.com/path\"",
+            vec!["https://example.com/path"],
+        ),
+        (
+            "Look at (https://example.com/a?b=1).",
+            vec!["https://example.com/a?b=1"],
+        ),
+        (
+            "(see https://en.wikipedia.org/wiki/Rust_(programming_language)).",
+            vec!["https://en.wikipedia.org/wiki/Rust_(programming_language)"],
+        ),
+        ("https://example.com/dir/", vec!["https://example.com/dir/"]),
+        ("broken https://. only", vec![]),
+    ];
+    for (input, expected) in cases {
+        let got: Vec<_> = links::extract_urls(input)
+            .into_iter()
+            .map(|(_, url)| url)
+            .collect();
+        assert_eq!(got, expected, "input: {input:?}");
+    }
+}
+
+#[test]
+fn wrapped_urls_join_across_soft_wraps_and_underline_all_rows() {
+    let mut emulator = Emulator::new(24, 5);
+    let oauth = "https://auth.example.com/oauth/authorize?client_id=123456&state=abcdef";
+    emulator.feed(format!("go {oauth}.").as_bytes());
+
+    let hover_row0 = links::link_at(&emulator.term, Point::new(Line(0), Column(5))).expect("row 0");
+    let hover_row1 = links::link_at(&emulator.term, Point::new(Line(1), Column(2))).expect("row 1");
+    let hover_row2 =
+        links::link_at(&emulator.term, Point::new(Line(2), Column(10))).expect("row 2");
+    let hover_row3 = links::link_at(&emulator.term, Point::new(Line(3), Column(0))).expect("row 3");
+    assert_eq!(hover_row0.url, oauth);
+    assert_eq!(hover_row1.url, oauth);
+    assert_eq!(hover_row2.url, oauth);
+    assert_eq!(hover_row3.url, oauth);
+    assert!(links::link_at(&emulator.term, Point::new(Line(0), Column(0))).is_none());
+
+    let (fg, bg, selected) = (gpui_kit::black(), gpui_kit::white(), gpui_kit::red());
+    let (rows, _) = emulator.frame(fg, bg, selected, true, Some(&hover_row1));
+    assert!(
+        rows[0]
+            .iter()
+            .any(|r| r.style.underline && r.text.contains("https://"))
+    );
+    assert!(rows[1].iter().all(|r| r.style.underline));
+    assert!(rows[2].iter().all(|r| r.style.underline));
+    assert!(rows[3].iter().any(|r| r.style.underline && r.text == "f"));
+    assert!(
+        !rows[3]
+            .iter()
+            .any(|r| r.style.underline && r.text.contains('.')),
+        "trailing period must not be underlined"
+    );
+}
+
+#[test]
+fn hard_newlines_do_not_join_separate_lines() {
+    let mut emulator = Emulator::new(20, 4);
+    emulator.feed(b"https://example.com/\r\nnot-part-of-url");
+    let link = links::link_at(&emulator.term, Point::new(Line(0), Column(4))).expect("url");
+    assert_eq!(link.url, "https://example.com/");
+}
+
+#[test]
+fn wide_chars_before_url_keep_column_alignment() {
+    let mut emulator = Emulator::new(30, 3);
+    emulator.feed("🚀 https://example.com/go".as_bytes());
+    let link = links::link_at(&emulator.term, Point::new(Line(0), Column(3))).expect("url");
+    assert_eq!(link.url, "https://example.com/go");
+    assert!(links::link_at(&emulator.term, Point::new(Line(0), Column(0))).is_none());
+}
+
+#[test]
+fn scrollback_wrapped_url_resolves_when_scrolled_up() {
+    use alacritty_terminal::grid::Scroll;
+
+    let mut emulator = Emulator::new(20, 3);
+    let url = "https://example.com/very/long/oauth/token";
+    emulator.feed(format!("{url}\r\nline1\r\nline2\r\n").as_bytes());
+    emulator.term.scroll_display(Scroll::Delta(2));
+    // Line(-3) starts the URL in scrollback; Line(-2) is at the top of the scrolled viewport.
+    let link = links::link_at(&emulator.term, Point::new(Line(-2), Column(2))).expect("wrapped");
+    assert_eq!(link.url, url);
+}
+
+#[test]
+fn osc8_links_resolve_and_filter_schemes() {
+    let mut emulator = Emulator::new(40, 4);
+    emulator.feed(
+        b"\x1b]8;;https://quay.dev/docs\x07docs\x1b]8;;\x07 \
+          \x1b]8;;mailto:hi@quay.dev\x07mail\x1b]8;;\x07 \
+          \x1b]8;;javascript:alert(1)\x07https://evil.test\x1b]8;;\x07",
+    );
+
+    let docs = links::link_at(&emulator.term, Point::new(Line(0), Column(1))).expect("osc8 https");
+    assert_eq!(docs.url, "https://quay.dev/docs");
+    let (fg, bg, selected) = (gpui_kit::black(), gpui_kit::white(), gpui_kit::red());
+    let (rows, _) = emulator.frame(fg, bg, selected, true, Some(&docs));
+    let underlined: String = rows[0]
+        .iter()
+        .filter(|r| r.style.underline)
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(underlined, "docs");
+
+    let mail = links::link_at(&emulator.term, Point::new(Line(0), Column(6))).expect("osc8 mailto");
+    assert_eq!(mail.url, "mailto:hi@quay.dev");
+
+    assert!(
+        links::link_at(&emulator.term, Point::new(Line(0), Column(12))).is_none(),
+        "unsafe OSC 8 scheme must not fall back to plain-text URL"
+    );
+
+    assert!(links::is_allowed_scheme("HTTP://example.com"));
+    assert!(links::is_allowed_scheme("https://example.com"));
+    assert!(links::is_allowed_scheme("MAILTO:user@example.com"));
+    assert!(!links::is_allowed_scheme("file:///etc/passwd"));
+    assert!(!links::is_allowed_scheme("ftp://example.com"));
+    assert!(!links::is_allowed_scheme("javascript:alert(1)"));
+    assert!(!links::is_allowed_scheme("https://"));
+    assert!(!links::is_allowed_scheme("mailto:  "));
+}
+
+#[test]
+fn ctrl_and_cmd_click_on_link_take_precedence_over_mouse_mode() {
+    let _app = one_app_at_a_time();
+    let sent = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+    let sent_log = Rc::clone(&sent);
+    let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+    let opened_log = Rc::clone(&opened);
+    let mode_bytes = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+    let mode_log = Rc::clone(&mode_bytes);
+
+    gpui_kit::application()
+        .with_windowing(WindowingRequest::Headless)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let mut emulator = Emulator::new(40, 5);
+            emulator.feed(b"\x1b[?1000h\x1b[?1006hopen https://example.com/auth");
+
+            let sent_sink = Rc::clone(&sent_log);
+            let (window, view) = gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| {
+                    TerminalView::with(
+                        emulator,
+                        None,
+                        Some(Box::new(move |bytes| {
+                            sent_sink.borrow_mut().push(bytes.to_vec());
+                        })),
+                        None,
+                        false,
+                        cx,
+                    )
+                })
+            })
+            .expect("headless window");
+
+            cx.spawn(async move |cx| {
+                let _ = cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    view.update(cx, |view, cx| {
+                        let link_pos = point(
+                            view.origin.x + view.cell.width * 8.5,
+                            view.origin.y + view.cell.height * 0.5,
+                        );
+                        let text_pos = point(
+                            view.origin.x + view.cell.width * 1.5,
+                            view.origin.y + view.cell.height * 0.5,
+                        );
+                        let mut click_at = |down_pos, up_pos, modifiers| {
+                            view.press_any(
+                                &MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position: down_pos,
+                                    modifiers,
+                                    click_count: 1,
+                                    first_mouse: false,
+                                },
+                                window,
+                                cx,
+                            );
+                            view.release(
+                                &MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position: up_pos,
+                                    modifiers,
+                                    click_count: 1,
+                                },
+                                window,
+                                cx,
+                            );
+                        };
+
+                        // Ctrl+Click and Cmd+Click on link open without forwarding mouse reports.
+                        click_at(link_pos, link_pos, Modifiers::control());
+                        click_at(link_pos, link_pos, Modifiers::command());
+                        // Dragging off the link before release cancels without reporting to PTY.
+                        click_at(link_pos, text_pos, Modifiers::control());
+                        assert!(sent_log.borrow().is_empty());
+
+                        // Plain click on link and Ctrl+Click off link still forward to MOUSE_MODE.
+                        click_at(link_pos, link_pos, Modifiers::none());
+                        click_at(text_pos, text_pos, Modifiers::control());
+                        *opened_log.borrow_mut() = std::mem::take(&mut view.opened_links);
+                        *mode_log.borrow_mut() = sent_log.borrow().clone();
+                    });
+                });
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+    assert_eq!(
+        *opened.borrow(),
+        vec![
+            "https://example.com/auth".to_string(),
+            "https://example.com/auth".to_string(),
+        ]
+    );
+    assert_eq!(mode_bytes.borrow().len(), 4);
 }

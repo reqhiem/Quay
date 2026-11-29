@@ -13,6 +13,7 @@ use alacritty_terminal::{
 };
 use gpui_kit::*;
 
+use super::links::HoveredLink;
 use crate::theme::ANSI;
 
 /// Byte-fed screen, fed from a PTY or a tmux pane.
@@ -46,7 +47,7 @@ pub(super) struct Style {
     pub(super) bg: Option<Hsla>,
     bold: bool,
     italic: bool,
-    underline: bool,
+    pub(super) underline: bool,
 }
 
 pub(super) struct Run {
@@ -129,6 +130,7 @@ impl Emulator {
         bg: Hsla,
         selected: Hsla,
         focused: bool,
+        hovered: Option<&HoveredLink>,
     ) -> (Vec<Vec<Run>>, Option<(usize, usize)>) {
         let content = self.term.renderable_content();
         let selection = content.selection;
@@ -163,7 +165,8 @@ impl Emulator {
                 bg: (ground != bg).then_some(ground),
                 bold: flags.contains(Flags::BOLD),
                 italic: flags.contains(Flags::ITALIC),
-                underline: flags.intersects(Flags::ALL_UNDERLINES),
+                underline: flags.intersects(Flags::ALL_UNDERLINES)
+                    || hovered.is_some_and(|link| link.contains(cell.point, cell.cell)),
             };
             // Spacers keep the cell count, so force_width lands later glyphs on their columns.
             // Tab stops store a literal '\t', which must not reach the shaper.
