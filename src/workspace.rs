@@ -578,7 +578,7 @@ impl Workspace {
         h_flex()
             .id(("tab", ix))
             .h_full()
-            .flex_shrink_0()
+            .min_w_0()
             .gap_2()
             .pl_3()
             .pr_2()
@@ -602,10 +602,16 @@ impl Workspace {
                 this.select_tab(ix, window, cx);
             }))
             .child(agent_tile(self.tabs[ix].agent, cx))
-            .child(self.tabs[ix].agent.label())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.tabs[ix].agent.label()),
+            )
             .child(
                 div()
                     .id(("close-tab", ix))
+                    .flex_shrink_0()
                     .when(!active, |close| {
                         close
                             .invisible()
@@ -639,9 +645,12 @@ impl Workspace {
             .pl_2()
             .bg(theme.title_bar)
             .child(
+                // Absolute so the tabs' width can't push TitleBar's non-shrinking bar, and the
+                // window controls with it, off screen; tabs shrink, then clip.
+                // ponytail: no tab scrolling, so with very many tabs the last ones are cut off.
                 h_flex()
+                    .absolute()
                     .size_full()
-                    .min_w_0()
                     .gap_0p5()
                     .child(
                         div()
