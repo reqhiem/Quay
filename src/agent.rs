@@ -117,7 +117,6 @@ impl Agent {
     /// The argv for a terminal pane, `None` to run the local `$SHELL` in the pane's cwd.
     /// `path` is a path on `location`'s host. Agents run through the login shell so PATH and
     /// version managers apply; the agent exiting ends the pane, which offers Restart.
-    /// ponytail: a remote `~` is not expanded, and the remote login shell must accept `&&`.
     pub fn command(
         self,
         location: &Location,
@@ -133,7 +132,21 @@ impl Agent {
                     remote_path(&path.to_string_lossy()),
                     self.run(session, yolo)
                 );
-                Some(["ssh", "-t", "--", dest, &remote].map(String::from).into())
+                Some(
+                    [
+                        "ssh",
+                        "-t",
+                        "-o",
+                        "ServerAliveInterval=30",
+                        "-o",
+                        "ServerAliveCountMax=3",
+                        "--",
+                        dest,
+                        &remote,
+                    ]
+                    .map(String::from)
+                    .into(),
+                )
             }
         }
     }
@@ -339,15 +352,27 @@ mod tests {
         let argv = Agent::ClaudeCode
             .command(&at(host.clone()), Path::new("/srv/it's here"), None, false)
             .unwrap();
-        assert_eq!(argv[..4], ["ssh", "-t", "--", "me@box"]);
         assert_eq!(
-            argv[4],
+            argv[..8],
+            [
+                "ssh",
+                "-t",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=3",
+                "--",
+                "me@box",
+            ]
+        );
+        assert_eq!(
+            argv[8],
             r#"cd '/srv/it'\''s here' && exec "$SHELL" -lic 'exec claude'"#
         );
         let shell = Agent::Shell
             .command(&at(host), Path::new("/srv"), None, true)
             .unwrap();
-        assert_eq!(shell[4], r#"cd '/srv' && exec "$SHELL" -l"#);
+        assert_eq!(shell[8], r#"cd '/srv' && exec "$SHELL" -l"#);
     }
 
     #[test]
