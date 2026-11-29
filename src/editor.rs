@@ -493,6 +493,7 @@ impl FileView {
             self.stale = Some(disk);
             return cx.notify();
         }
+        let was_dirty = self.dirty;
         self.dirty = false;
         self.stale = None;
         let text = match result {
@@ -503,6 +504,13 @@ impl FileView {
             }
         };
         self.disk = disk;
+        // Rewritten with the same text (a touch, a formatter): keep the cursor, scroll and undo.
+        if !was_dirty
+            && matches!(self.body, Body::Text { .. })
+            && Fingerprint::of(&text) == self.saved
+        {
+            return cx.notify();
+        }
         let crlf = text.contains("\r\n");
         // A reload keeps showing the source, or the rendered view, the user was on.
         let preview = match &self.body {
@@ -517,10 +525,10 @@ impl FileView {
             Some(editor) => {
                 let focused = editor.focus_handle(cx).is_focused(window);
                 editor.update(cx, |editor, cx| {
-                    let cursor = editor.cursor_position();
+                    let (cursor, scroll) = (editor.cursor_position(), editor.scroll_offset());
                     editor.set_value(text, window, cx);
+                    editor.set_scroll_offset(scroll, cx);
                     // Setting the cursor takes focus, so only when the editor already has it.
-                    // ponytail: the scroll offset isn't public, so a reload scrolls to the top.
                     if focused {
                         editor.set_cursor_position(cursor, window, cx);
                     }
