@@ -348,6 +348,14 @@ impl Workspace {
         self.ports.update(cx, |ports, cx| {
             ports.set_host(worktree.as_ref().map(|w| w.host.clone()), cx)
         });
+        self.quota.update(cx, |quota, cx| {
+            quota.set_host(
+                worktree
+                    .as_ref()
+                    .map_or(Host::Local, |loc| loc.host.clone()),
+                cx,
+            )
+        });
         self.current = worktree;
         let saved = self
             .current

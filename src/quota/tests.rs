@@ -1,9 +1,16 @@
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
+use std::process::Command;
+
 use super::fetch::{
-    AGY_MIN, agy_version, antigravity_limits, claude_limits, codex_limits, fetch, ran_model_turn,
-    rfc3339, should_poll_local_agy,
+    AGY_MIN, FetchOutcome, agy_version, antigravity, antigravity_limits, claude_limits,
+    claude_ssh_command, codex_limits, codex_reading_from_line, codex_ssh_command, fetch,
+    login_shell_command, parse_antigravity_output, parse_claude_ssh, ran_model_turn, rfc3339,
+    should_poll_local_agy,
 };
-use super::{Level, Limit, PROVIDERS, Reading, STALE_SECS, plan_name, until};
+use super::{
+    HostSwitch, Level, Limit, PROVIDERS, QuotaCache, Reading, STALE_SECS, plan_name, until,
+};
+use crate::project::Host;
 use serde_json::json;
 
 #[test]
@@ -158,11 +165,196 @@ fn local_agy_poll_skips_when_ssh_token_file_exists() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn host_cache_tracks_readings_staleness_and_agy_billed_per_host() {
+    let mut cache = QuotaCache::new();
+    let local = Host::Local;
+    let box_a = Host::Ssh("me@box-a".into());
+    let box_b = Host::Ssh("me@box-b".into());
+
+    assert_eq!(cache.switch_host(Host::Local, 100), HostSwitch::Unchanged);
+    assert_eq!(
+        cache.switch_host(box_a.clone(), 100),
+        HostSwitch::NeedsFetch
+    );
+    assert_eq!(cache.switch_host(box_a.clone(), 105), HostSwitch::Unchanged);
+
+    let box_a_reading = Reading {
+        limits: vec![Limit {
+            label: "5h".into(),
+            used: 42.0,
+            resets_at: None,
+        }],
+        plan: Some("Max".into()),
+        read_at: 100,
+    };
+    cache.apply(
+        &box_a,
+        FetchOutcome {
+            readings: [Some(box_a_reading.clone()), None, None],
+            agy_billed: true,
+        },
+        100,
+    );
+    assert!(cache.agy_billed(&box_a));
+    assert!(!cache.agy_billed(&local));
+    assert!(!cache.agy_billed(&box_b));
+
+    assert_eq!(
+        cache.switch_host(local.clone(), 110),
+        HostSwitch::NeedsFetch
+    );
+    cache.apply(&local, FetchOutcome::default(), 110);
+
+    // Switching back before STALE_SECS serves cached data immediately.
+    assert_eq!(
+        cache.switch_host(box_a.clone(), 100 + STALE_SECS - 1),
+        HostSwitch::Cached
+    );
+    assert_eq!(
+        cache.active_entry().unwrap().readings[0]
+            .as_ref()
+            .unwrap()
+            .limits,
+        box_a_reading.limits
+    );
+
+    // Failed refresh preserves the last good reading for that host.
+    cache.apply(&box_a, FetchOutcome::default(), 100 + STALE_SECS - 1);
+    assert!(cache.active_entry().unwrap().readings[0].is_some());
+
+    // Once STALE_SECS has elapsed since last fetch, switching triggers a refresh.
+    assert_eq!(cache.switch_host(local.clone(), 200), HostSwitch::Cached);
+    assert_eq!(
+        cache.switch_host(box_a, 100 + STALE_SECS - 1 + STALE_SECS),
+        HostSwitch::NeedsFetch
+    );
+}
+
+#[test]
+fn host_label_formats_local_and_ssh_destinations() {
+    assert!(!Host::Local.label().is_empty());
+    assert_eq!(Host::Ssh("me@box".into()).label(), "me@box");
+}
+
+#[test]
+fn billed_flag_short_circuits_antigravity_for_that_host_only() {
+    let remote = Host::Ssh("unreachable.invalid".into());
+    assert!(antigravity(&remote, true).1);
+    assert!(antigravity(&remote, true).0.is_none());
+
+    let reply = json!({"conversation_id": "c1", "status": "SUCCESS", "num_turns": 1}).to_string();
+    let (reading, billed) = parse_antigravity_output(&reply);
+    assert!(reading.is_none());
+    assert!(billed);
+}
+
+#[test]
+fn claude_ssh_parser_reads_plan_and_usage() {
+    let out = json!({
+        "plan": "max",
+        "usage": {
+            "five_hour": {"utilization": 15.0, "resets_at": "2026-11-29T16:10:00Z"},
+            "seven_day": {"utilization": 30.0, "resets_at": "2026-12-04T02:00:00Z"},
+        }
+    })
+    .to_string();
+    let reading = parse_claude_ssh(&out).unwrap();
+    assert_eq!(reading.plan.as_deref(), Some("Max"));
+    assert_eq!(reading.limits.len(), 2);
+    assert_eq!(reading.limits[0].used, 15.0);
+    assert_eq!(parse_claude_ssh("not-json").map(|r| r.limits), None);
+}
+
+#[test]
+fn claude_ssh_command_passes_syntax_and_keeps_curl_config_on_stdin() {
+    let cmd = claude_ssh_command();
+    assert!(cmd.contains("--config"));
+    assert!(cmd.contains("CLAUDE_CONFIG_DIR:-$HOME/.claude"));
+    let ok = Command::new("sh")
+        .args(["-n", "-c", &cmd])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+}
+
+#[test]
+fn codex_ssh_command_returns_only_latest_valid_token_count_line() {
+    let base = std::env::temp_dir().join(format!("quay-codex-ssh-{}", std::process::id()));
+    let day1 = base.join("sessions/2026/11/28");
+    let day2 = base.join("sessions/2026/11/29");
+    std::fs::create_dir_all(&day1).unwrap();
+    std::fs::create_dir_all(&day2).unwrap();
+
+    let old_file = day1.join("rollout-old.jsonl");
+    let new_file = day2.join("rollout-new.jsonl");
+    let valid_line = json!({
+        "timestamp": "2026-11-29T10:00:00Z",
+        "payload": {
+            "type": "token_count",
+            "rate_limits": {
+                "limit_id": "codex",
+                "plan_type": "pro",
+                "primary": {"used_percent": 33.0, "window_minutes": 300, "resets_at": 1_795_990_000},
+                "secondary": {"used_percent": 12.0, "window_minutes": 10080, "resets_at": 1_796_500_000},
+            }
+        }
+    })
+    .to_string();
+    let other_pool = json!({
+        "timestamp": "2026-11-29T10:05:00Z",
+        "payload": {"type": "token_count", "rate_limits": {"limit_id": "gpt-x", "primary": {"used_percent": 99.0, "window_minutes": 300}}}
+    })
+    .to_string();
+    std::fs::write(&old_file, format!("{valid_line}\n{other_pool}\n")).unwrap();
+    // Ensure new_file is strictly newer on disk, with only null rate_limits.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let null_line = json!({
+        "timestamp": "2026-11-29T11:00:00Z",
+        "payload": {"type": "token_count", "rate_limits": null}
+    })
+    .to_string();
+    std::fs::write(&new_file, format!("{null_line}\n")).unwrap();
+
+    let out = Command::new("sh")
+        .args(["-c", &codex_ssh_command()])
+        .env("CODEX_HOME", &base)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1);
+    let reading = codex_reading_from_line(stdout.trim()).unwrap();
+    assert_eq!(reading.plan.as_deref(), Some("Pro"));
+    assert_eq!(reading.limits[0].used, 33.0);
+    assert_eq!(reading.read_at, rfc3339("2026-11-29T10:00:00Z").unwrap());
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn login_shell_command_passes_env_and_runs_under_shell() {
+    let cmd = login_shell_command(
+        "AGY_CLI_DISABLE_AUTO_UPDATE=true printenv AGY_CLI_DISABLE_AUTO_UPDATE",
+    );
+    let out = Command::new("sh")
+        .args(["-c", &cmd])
+        .env("SHELL", "/bin/sh")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true");
+}
+
 /// Live read of this machine's accounts; prints percentages only, never credentials.
 #[test]
 #[ignore]
 fn live_fetch() {
-    for (name, limits) in PROVIDERS.into_iter().zip(fetch()) {
+    for (name, limits) in PROVIDERS
+        .into_iter()
+        .zip(fetch(&Host::Local, false).readings)
+    {
         match limits {
             Some(limits) => {
                 for l in limits.limits {

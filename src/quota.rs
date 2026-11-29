@@ -1,5 +1,6 @@
 //! Account quotas (5-hour and weekly use) for the agents' accounts, summarised in the status bar.
 
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -10,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
+use crate::project::Host;
 
 const REFRESH: Duration = Duration::from_secs(5 * 60);
 /// Three missed refreshes: the last good reading is no longer current.
@@ -93,38 +95,152 @@ impl Level {
     }
 }
 
-pub struct QuotaSummary {
+#[derive(Clone, Default)]
+struct HostQuota {
     loaded: bool,
     readings: Readings,
+    agy_billed: bool,
+    fetched_at: Option<u64>,
+}
+
+impl HostQuota {
+    fn needs_fetch(&self, at: u64) -> bool {
+        !self.loaded
+            || self
+                .fetched_at
+                .is_none_or(|t| at.saturating_sub(t) >= STALE_SECS)
+    }
+
+    fn apply(&mut self, outcome: FetchOutcome, at: u64) {
+        // A failed read keeps the last good one: a 429 or a slow agy shouldn't blank it.
+        for (old, new) in self.readings.iter_mut().zip(outcome.readings) {
+            if new.is_some() {
+                *old = new;
+            }
+        }
+        self.agy_billed |= outcome.agy_billed;
+        self.loaded = true;
+        self.fetched_at = Some(at);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostSwitch {
+    Unchanged,
+    Cached,
+    NeedsFetch,
+}
+
+struct QuotaCache {
+    active: Host,
+    hosts: HashMap<Host, HostQuota>,
+}
+
+impl QuotaCache {
+    fn new() -> Self {
+        Self {
+            active: Host::Local,
+            hosts: HashMap::new(),
+        }
+    }
+
+    fn switch_host(&mut self, host: Host, at: u64) -> HostSwitch {
+        if self.active == host {
+            return HostSwitch::Unchanged;
+        }
+        self.active = host;
+        if self
+            .hosts
+            .get(&self.active)
+            .is_none_or(|entry| entry.needs_fetch(at))
+        {
+            HostSwitch::NeedsFetch
+        } else {
+            HostSwitch::Cached
+        }
+    }
+
+    fn active_entry(&self) -> Option<&HostQuota> {
+        self.hosts.get(&self.active)
+    }
+
+    fn agy_billed(&self, host: &Host) -> bool {
+        self.hosts.get(host).is_some_and(|entry| entry.agy_billed)
+    }
+
+    fn apply(&mut self, host: &Host, outcome: FetchOutcome, at: u64) {
+        self.hosts
+            .entry(host.clone())
+            .or_default()
+            .apply(outcome, at);
+    }
+}
+
+pub struct QuotaSummary {
+    cache: QuotaCache,
+    pending: HashMap<Host, Task<()>>,
     _refresh: Task<()>,
 }
 
 impl QuotaSummary {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let refresh = cx.spawn(async |this, cx| {
+        let mut this = Self {
+            cache: QuotaCache::new(),
+            pending: HashMap::new(),
+            _refresh: Self::refresh_loop(cx),
+        };
+        this.fetch_host(Host::Local, cx);
+        this
+    }
+
+    pub fn set_host(&mut self, host: Host, cx: &mut Context<Self>) {
+        match self.cache.switch_host(host.clone(), now()) {
+            HostSwitch::Unchanged => return,
+            HostSwitch::Cached => {}
+            HostSwitch::NeedsFetch => {
+                self.fetch_host(host, cx);
+                self._refresh = Self::refresh_loop(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh_loop(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async |this, cx| {
             loop {
-                let fresh = cx.background_executor().spawn(async { fetch() }).await;
-                let applied = this.update(cx, |this, cx| {
-                    // A failed read keeps the last good one: a 429 or a slow agy shouldn't blank it.
-                    for (old, new) in this.readings.iter_mut().zip(fresh) {
-                        if new.is_some() {
-                            *old = new;
-                        }
-                    }
-                    this.loaded = true;
-                    cx.notify();
+                cx.background_executor().timer(REFRESH).await;
+                let ok = this.update(cx, |this, cx| {
+                    let host = this.cache.active.clone();
+                    this.fetch_host(host, cx);
                 });
-                if applied.is_err() {
+                if ok.is_err() {
                     break;
                 }
-                cx.background_executor().timer(REFRESH).await;
             }
-        });
-        Self {
-            loaded: false,
-            readings: Default::default(),
-            _refresh: refresh,
+        })
+    }
+
+    fn fetch_host(&mut self, host: Host, cx: &mut Context<Self>) {
+        if self.pending.contains_key(&host) {
+            return;
         }
+        let agy_billed = self.cache.agy_billed(&host);
+        let key = host.clone();
+        let fetch_host = host.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { fetch(&fetch_host, agy_billed) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending.remove(&host);
+                this.cache.apply(&host, outcome, now());
+                if this.cache.active == host {
+                    cx.notify();
+                }
+            });
+        });
+        self.pending.insert(key, task);
     }
 }
 
@@ -148,10 +264,14 @@ impl Render for QuotaSummary {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let subtle = cx.theme().muted_foreground;
         let text = |t: &'static str| h_flex().h_5().px_2().text_xs().text_color(subtle).child(t);
-        if !self.loaded {
+        let Some(entry) = self.cache.active_entry() else {
+            return text("Reading quotas…").into_any_element();
+        };
+        if !entry.loaded {
             return text("Reading quotas…").into_any_element();
         }
-        let readings = self.readings.clone();
+        let host = self.cache.active.clone();
+        let readings = entry.readings.clone();
         let at = now();
         let mono = cx.theme().mono_font_family.clone();
         let segments = AGENTS
@@ -211,12 +331,12 @@ impl Render for QuotaSummary {
                     .accessibility_label("Quota")
                     .child(chip),
             )
-            .content(move |_, _, cx| card(&readings, cx))
+            .content(move |_, _, cx| card(&host, &readings, cx))
             .into_any_element()
     }
 }
 
-fn card(readings: &Readings, cx: &App) -> Div {
+fn card(host: &Host, readings: &Readings, cx: &App) -> Div {
     let theme = cx.theme();
     let at = now();
     let subtle = theme.muted_foreground;
@@ -331,15 +451,25 @@ fn card(readings: &Readings, cx: &App) -> Div {
         .child(
             h_flex()
                 .justify_between()
+                .gap_2()
                 .child(
-                    div()
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .gap_1()
                         .text_size(rems(0.8125))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child("Quota"),
+                        .child(div().text_color(theme.foreground).child("Quota"))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(subtle)
+                                .child(format!("· {}", host.label())),
+                        ),
                 )
                 .children(newest.map(|t| {
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(subtle)
                         .child(format!("Updated {}", ago(at.saturating_sub(t))))
@@ -372,7 +502,7 @@ fn until(secs: u64) -> String {
 }
 
 mod fetch;
-use fetch::fetch;
+use fetch::{FetchOutcome, fetch};
 
 #[cfg(test)]
 mod tests;

@@ -1,7 +1,6 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, fs, thread};
@@ -9,21 +8,37 @@ use std::{env, fs, thread};
 use serde_json::Value;
 
 use super::{Limit, Reading, Readings, plan_name};
+use crate::project::Host;
+use crate::worktree;
 
 /// Rollouts scanned for a `token_count` event before giving up on Codex.
 pub(super) const CODEX_SCAN: usize = 20;
 /// First `agy` to run print-mode `/usage` as a command; older ones prompt the model, costing quota.
 pub(super) const AGY_MIN: (u64, u64, u64) = (1, 1, 11);
-/// Latched once `agy -p /usage` gets a model turn, which spent quota, so it is never retried.
-pub(super) static AGY_BILLED: AtomicBool = AtomicBool::new(false);
 
-/// Blocking; every source is local or bounded by a timeout.
-pub(super) fn fetch() -> Readings {
+#[derive(Clone, Default)]
+pub(super) struct FetchOutcome {
+    pub readings: Readings,
+    pub agy_billed: bool,
+}
+
+/// Blocking; every source is bounded by a timeout.
+pub(super) fn fetch(host: &Host, agy_billed: bool) -> FetchOutcome {
     let nonempty = |r: Option<Reading>| r.filter(|r| !r.limits.is_empty());
     // In parallel, so a slow agy delays the first paint by its own time, not the sum.
     thread::scope(|s| {
-        let [claude, codex, agy] = [claude, codex, antigravity].map(|f| s.spawn(f));
-        [claude, codex, agy].map(|h| nonempty(h.join().ok().flatten()))
+        let claude = s.spawn(|| claude(host));
+        let codex = s.spawn(|| codex(host));
+        let agy = s.spawn(|| antigravity(host, agy_billed));
+        let (agy_reading, billed) = agy.join().ok().unwrap_or((None, false));
+        FetchOutcome {
+            readings: [
+                nonempty(claude.join().ok().flatten()),
+                nonempty(codex.join().ok().flatten()),
+                nonempty(agy_reading),
+            ],
+            agy_billed: billed,
+        }
     })
 }
 
@@ -74,7 +89,14 @@ pub(super) fn run(command: &mut Command, input: Option<&str>, timeout: Duration)
     }
 }
 
-pub(super) fn claude() -> Option<Reading> {
+pub(super) fn claude(host: &Host) -> Option<Reading> {
+    match host {
+        Host::Local => claude_local(),
+        Host::Ssh(dest) => claude_ssh(dest),
+    }
+}
+
+fn claude_local() -> Option<Reading> {
     let path = config_dir("CLAUDE_CONFIG_DIR", ".claude")?.join(".credentials.json");
     let credentials: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     let token = credentials
@@ -104,6 +126,68 @@ pub(super) fn claude() -> Option<Reading> {
     ))
 }
 
+fn claude_ssh(dest: &str) -> Option<Reading> {
+    let out = run(
+        &mut worktree::ssh(dest, &claude_ssh_command()),
+        None,
+        Duration::from_secs(25),
+    )?;
+    parse_claude_ssh(&out)
+}
+
+pub(super) fn claude_ssh_command() -> String {
+    let py = r#"import json, subprocess, sys
+d = json.load(open(sys.argv[1])).get("claudeAiOauth") or {}
+t = d.get("accessToken") or ""
+if not t or any(c in t for c in '"\\\n\r'):
+    sys.exit(1)
+r = subprocess.run(
+    ["curl", "-q", "-s", "--fail", "--max-time", "10", "--config", "-",
+     "-H", "anthropic-beta: oauth-2025-04-20",
+     "https://api.anthropic.com/api/oauth/usage"],
+    input=f'header = "Authorization: Bearer {t}"\n',
+    text=True,
+    capture_output=True,
+)
+if r.returncode != 0:
+    sys.exit(1)
+print(json.dumps({"plan": d.get("subscriptionType"), "usage": json.loads(r.stdout)}))"#;
+
+    let node = r#"const fs = require("fs"), cp = require("child_process");
+const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).claudeAiOauth || {};
+const t = d.accessToken || "";
+if (!t || /["\\\n\r]/.test(t)) process.exit(1);
+const u = cp.execFileSync(
+    "curl",
+    ["-q", "-s", "--fail", "--max-time", "10", "--config", "-",
+     "-H", "anthropic-beta: oauth-2025-04-20",
+     "https://api.anthropic.com/api/oauth/usage"],
+    { input: `header = "Authorization: Bearer ${t}"\n`, encoding: "utf8" },
+);
+console.log(JSON.stringify({ plan: d.subscriptionType ?? null, usage: JSON.parse(u) }));"#;
+
+    let script = format!(
+        "cred=\"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/.credentials.json\"; \
+         [ -r \"$cred\" ] || exit 1; \
+         if command -v python3 >/dev/null 2>&1; then python3 -c {} \"$cred\"; \
+         elif command -v node >/dev/null 2>&1; then node -e {} \"$cred\"; \
+         else exit 1; fi",
+        worktree::quote(py),
+        worktree::quote(node),
+    );
+    format!("sh -c {}", worktree::quote(&script))
+}
+
+pub(super) fn parse_claude_ssh(out: &str) -> Option<Reading> {
+    let payload: Value = serde_json::from_str(out.trim()).ok()?;
+    let plan = payload
+        .get("plan")
+        .and_then(Value::as_str)
+        .and_then(plan_name);
+    let usage = payload.get("usage")?;
+    Some(Reading::new(claude_limits(usage), plan))
+}
+
 pub(super) fn claude_limits(usage: &Value) -> Vec<Limit> {
     [("five_hour", "5h"), ("seven_day", "Weekly")]
         .into_iter()
@@ -122,7 +206,14 @@ pub(super) fn claude_limits(usage: &Value) -> Vec<Limit> {
 }
 
 /// Codex writes its rate limits into every `token_count` event of its session logs.
-pub(super) fn codex() -> Option<Reading> {
+pub(super) fn codex(host: &Host) -> Option<Reading> {
+    match host {
+        Host::Local => codex_local(),
+        Host::Ssh(dest) => codex_ssh(dest),
+    }
+}
+
+fn codex_local() -> Option<Reading> {
     let sessions = config_dir("CODEX_HOME", ".codex")?.join("sessions");
     newest_rollouts(&sessions)
         .into_iter()
@@ -132,24 +223,80 @@ pub(super) fn codex() -> Option<Reading> {
             log.lines()
                 .rev()
                 .filter(|line| line.contains("\"token_count\""))
-                .find_map(|line| {
-                    let event: Value = serde_json::from_str(line).ok()?;
-                    let plan = event
-                        .pointer("/payload/rate_limits/plan_type")
-                        .and_then(Value::as_str)
-                        .and_then(plan_name);
-                    let mut reading = Reading::new(codex_limits(&event)?, plan);
-                    // The log can be days old; its age is how stale this reading is.
-                    if let Some(t) = event
-                        .get("timestamp")
-                        .and_then(Value::as_str)
-                        .and_then(rfc3339)
-                    {
-                        reading.read_at = t;
-                    }
-                    Some(reading)
-                })
+                .find_map(codex_reading_from_line)
         })
+}
+
+fn codex_ssh(dest: &str) -> Option<Reading> {
+    let out = run(
+        &mut worktree::ssh(dest, &codex_ssh_command()),
+        None,
+        Duration::from_secs(20),
+    )?;
+    out.lines().rev().find_map(codex_reading_from_line)
+}
+
+pub(super) fn codex_ssh_command() -> String {
+    let py = r#"import json, os, sys
+sessions = sys.argv[1]
+files = []
+for root, _, names in os.walk(sessions):
+    for name in names:
+        if name.startswith("rollout-") and name.endswith(".jsonl"):
+            p = os.path.join(root, name)
+            try:
+                files.append((os.stat(p).st_mtime, p))
+            except OSError:
+                pass
+files.sort(reverse=True)
+for _, p in files[:20]:
+    try:
+        lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        continue
+    for line in reversed(lines):
+        if '"token_count"' not in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        rl = (ev.get("payload") or {}).get("rate_limits")
+        if isinstance(rl, dict) and rl.get("limit_id") in (None, "codex") and ("primary" in rl or "secondary" in rl):
+            print(line)
+            sys.exit(0)"#;
+
+    let script = format!(
+        "sessions=\"${{CODEX_HOME:-$HOME/.codex}}/sessions\"; \
+         [ -d \"$sessions\" ] || exit 1; \
+         if command -v python3 >/dev/null 2>&1; then python3 -c {} \"$sessions\"; \
+         else \
+           ls -1t \"$sessions\"/*/*/*/rollout-*.jsonl 2>/dev/null | head -n {CODEX_SCAN} | while IFS= read -r f; do \
+             line=$(grep -F '\"token_count\"' \"$f\" 2>/dev/null | grep -F '\"used_percent\"' | tail -n 1); \
+             if [ -n \"$line\" ]; then printf '%s\\n' \"$line\"; exit 0; fi; \
+           done; \
+         fi",
+        worktree::quote(py),
+    );
+    format!("sh -c {}", worktree::quote(&script))
+}
+
+pub(super) fn codex_reading_from_line(line: &str) -> Option<Reading> {
+    let event: Value = serde_json::from_str(line).ok()?;
+    let plan = event
+        .pointer("/payload/rate_limits/plan_type")
+        .and_then(Value::as_str)
+        .and_then(plan_name);
+    let mut reading = Reading::new(codex_limits(&event)?, plan);
+    // The log can be days old; its age is how stale this reading is.
+    if let Some(t) = event
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(rfc3339)
+    {
+        reading.read_at = t;
+    }
+    Some(reading)
 }
 
 /// `sessions/YYYY/MM/DD/rollout-*.jsonl`, last written first: names sort by session start, and a
@@ -218,45 +365,98 @@ pub(super) fn should_poll_local_agy(home: Option<&Path>) -> bool {
     })
 }
 
-pub(super) fn antigravity() -> Option<Reading> {
-    if AGY_BILLED.load(Ordering::Relaxed) || !should_poll_local_agy(home().as_deref()) {
-        return None;
+pub(super) fn antigravity(host: &Host, billed: bool) -> (Option<Reading>, bool) {
+    if billed {
+        return (None, true);
     }
-    let agy = || {
-        let mut command = Command::new("agy");
-        // A quota read must not start agy's background updater.
-        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-        command
-    };
+    match host {
+        Host::Local => {
+            if !should_poll_local_agy(home().as_deref()) {
+                return (None, false);
+            }
+            antigravity_with(|args, timeout| {
+                let mut command = Command::new("agy");
+                // A quota read must not start agy's background updater.
+                command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+                command.args(args);
+                run(&mut command, None, timeout)
+            })
+        }
+        Host::Ssh(dest) => antigravity_with(|args, timeout| {
+            let cmd = format!(
+                "AGY_CLI_DISABLE_AUTO_UPDATE=true agy {}",
+                args.iter()
+                    .map(|a| worktree::quote(a))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            run(
+                &mut worktree::ssh(dest, &login_shell_command(&cmd)),
+                None,
+                timeout,
+            )
+        }),
+    }
+}
+
+pub(super) fn login_shell_command(cmd: &str) -> String {
+    format!(
+        "sh -c {}",
+        worktree::quote(&format!(
+            "exec \"${{SHELL:-sh}}\" -lic {}",
+            worktree::quote(cmd)
+        ))
+    )
+}
+
+fn antigravity_with(
+    run_cmd: impl Fn(&[&str], Duration) -> Option<String>,
+) -> (Option<Reading>, bool) {
     // Rechecked every read: agy can update while Quay runs, and an old one bills `/usage`.
-    let version = run(agy().arg("--version"), None, Duration::from_secs(5))?;
-    if agy_version(&version).is_none_or(|v| v < AGY_MIN) {
-        return None;
+    let Some(version) = run_cmd(&["--version"], Duration::from_secs(15)) else {
+        return (None, false);
+    };
+    if !version
+        .lines()
+        .rev()
+        .find_map(agy_version)
+        .is_some_and(|v| v >= AGY_MIN)
+    {
+        return (None, false);
     }
-    let out = run(
+    let Some(out) = run_cmd(
         // Never add --disable-slash-commands: it turns `/usage` into a billed prompt.
-        agy().args([
+        &[
             "-p",
             "/usage",
             "--output-format",
             "json",
             "--print-timeout",
             "20s",
-        ]),
-        None,
-        Duration::from_secs(30),
-    )?;
+        ],
+        Duration::from_secs(35),
+    ) else {
+        return (None, false);
+    };
+    parse_antigravity_output(&out)
+}
+
+pub(super) fn parse_antigravity_output(out: &str) -> (Option<Reading>, bool) {
     let replies: Vec<Value> = out
         .lines()
         .filter(|line| line.trim_start().starts_with('{'))
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
     if replies.iter().any(ran_model_turn) {
-        AGY_BILLED.store(true, Ordering::Relaxed);
-        return None;
+        return (None, true);
     }
-    let limits = replies.iter().find_map(antigravity_limits)?;
-    Some(Reading::new(limits, None))
+    (
+        replies
+            .iter()
+            .find_map(antigravity_limits)
+            .map(|limits| Reading::new(limits, None)),
+        false,
+    )
 }
 
 pub(super) fn agy_version(output: &str) -> Option<(u64, u64, u64)> {
