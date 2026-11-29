@@ -11,6 +11,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::DropdownMenu as _,
+    notification::Notification,
     resizable::{ResizableState, h_resizable, resizable_panel},
     status_bar::StatusBar,
     tooltip::{Tooltip, TooltipDefaults},
@@ -545,14 +546,92 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(ix) else {
-            return;
+        let teammates = match self.tabs.get(ix) {
+            None => return,
+            Some(Tab::File(tab)) if tab.view.read(cx).is_dirty() => {
+                return self.save_then_close(tab.view.clone(), window, cx);
+            }
+            Some(tab) => tab
+                .panes()
+                .map_or(0, |tab| tab.panes.values().map(|p| p.teammates(cx)).sum()),
         };
-        let teammates = tab
-            .panes()
-            .map_or(0, |tab| tab.panes.values().map(|p| p.teammates(cx)).sum());
         self.end_team_then(teammates, window, cx, move |this, window, cx| {
             this.close_tab_now(ix, window, cx)
+        });
+    }
+
+    /// Asks whether to save a file tab's changes before closing it; Enter never discards.
+    fn save_then_close(
+        &mut self,
+        view: Entity<FileView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = view
+            .read(cx)
+            .path()
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let title: SharedString = format!("Save changes to \"{name}\"?").into();
+        let workspace = cx.weak_entity();
+        let close = Rc::new(move |save: bool, window: &mut Window, cx: &mut App| {
+            if save && let Err(e) = view.update(cx, |view, cx| view.write(cx)) {
+                // Keep the tab, and the changes, when they couldn't be written.
+                let message = format!("Couldn't save {name}: {e}");
+                return window.push_notification(Notification::error(message), cx);
+            }
+            window.close_dialog(cx);
+            workspace
+                .update(cx, |this, cx| {
+                    let ix = this
+                        .tabs
+                        .iter()
+                        .position(|tab| matches!(tab, Tab::File(file) if file.view == view));
+                    if let Some(ix) = ix {
+                        this.close_tab_now(ix, window, cx);
+                    }
+                })
+                .ok();
+        });
+        let focus = cx.focus_handle();
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |modal, window, cx| {
+            if initial_focus.replace(false) {
+                focus.focus(window, cx);
+            }
+            let (discard, save) = (Rc::clone(&close), Rc::clone(&close));
+            modal
+                .title(title.clone())
+                .close_button(false)
+                .w(rems(26.).to_pixels(window.rem_size()))
+                .child(
+                    div()
+                        .track_focus(&focus)
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Your changes will be lost if you don't save them."),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("discard")
+                                .danger()
+                                .label("Discard")
+                                .on_click(move |_, window, cx| discard(false, window, cx)),
+                        )
+                        .child(
+                            Button::new("save")
+                                .primary()
+                                .label("Save")
+                                .on_click(move |_, window, cx| save(true, window, cx)),
+                        ),
+                )
         });
     }
 
