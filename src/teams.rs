@@ -13,7 +13,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, Session};
 use crate::new_tab::Launch;
 use crate::terminal::{PADDING, TerminalEvent, TerminalView, cell_size};
 use crate::tmux::{Change, ControlClient, Layout, PaneId, PaneInfo};
@@ -23,8 +23,7 @@ use crate::workspace::{HEADER_HEIGHT, header_bar};
 const SETTLE: Duration = Duration::from_millis(150);
 
 /// The control client for `launch`: a new session, unique to this tab, on Quay's tmux server.
-/// `session_id` starts the lead under that Claude Code session id.
-pub fn command(launch: &Launch, session_id: Option<&str>) -> Command {
+pub fn command(launch: &Launch, claude: Option<Session>) -> Command {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let session = format!("quay-{}-{n}", std::process::id());
@@ -32,7 +31,7 @@ pub fn command(launch: &Launch, session_id: Option<&str>) -> Command {
         &launch.location,
         &launch.path,
         &session,
-        session_id,
+        claude,
         launch.yolo,
     );
     let mut command = Command::new(&argv[0]);

@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+
 use super::*;
 
 pub(super) struct PaneTab {
@@ -12,9 +15,38 @@ pub(super) struct PaneTab {
     pub(super) splits: HashMap<PaneId, Entity<ResizableState>>,
     /// The pane that last had focus; what a split or close acts on.
     pub(super) focused: PaneId,
+    pub(super) ratios: RefCell<HashMap<PaneId, f32>>,
 }
 
 impl PaneTab {
+    fn ratio(&self, id: PaneId, cx: &App) -> f32 {
+        if let Some(ratio) = self.ratios.borrow().get(&id) {
+            return *ratio;
+        }
+        let sizes = self.splits[&id].read(cx).sizes();
+        let total: f32 = sizes.iter().map(|size| size.as_f32()).sum();
+        if total > 0. {
+            sizes[0].as_f32() / total
+        } else {
+            0.5
+        }
+    }
+
+    fn saved(&self, cx: &App) -> SavedTab {
+        SavedTab::Panes {
+            agent: self.agent,
+            layout: SavedLayout::of(&self.layout, &|id| self.panes[&id].saved(), &|id| {
+                self.ratio(id, cx)
+            }),
+            focused: self
+                .layout
+                .panes()
+                .iter()
+                .position(|id| *id == self.focused)
+                .unwrap_or(0),
+        }
+    }
+
     pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.panes[&self.focused].view.focus_handle(cx)
     }
@@ -136,7 +168,7 @@ impl Workspace {
         };
         let agent = launch.agent;
         let id = self.next_pane_id();
-        let pane = self.new_pane(id, launch, window, cx);
+        let pane = self.new_pane(id, launch, None, window, cx);
         let tab_id = self.next_pane_id();
         let set = self.sets.entry(key).or_default();
         set.tabs.push(Tab::Panes(PaneTab {
@@ -146,9 +178,11 @@ impl Workspace {
             panes: HashMap::from([(id, pane)]),
             splits: HashMap::new(),
             focused: id,
+            ratios: RefCell::default(),
         }));
         set.activate(set.tabs.len() - 1);
         self.sync_sidebar(cx);
+        self.save_tabs(cx);
         // The new view takes focus itself; a hidden one would keep eating keystrokes.
         self.focus_active(window, cx);
     }
@@ -166,7 +200,7 @@ impl Workspace {
             return;
         }
         let id = self.next_pane_id();
-        let pane = self.new_pane(id, launch, window, cx);
+        let pane = self.new_pane(id, launch, None, window, cx);
         let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) else {
             return;
         };
@@ -175,6 +209,7 @@ impl Workspace {
         tab.splits.insert(id, cx.new(|_| ResizableState::default()));
         tab.focused = id;
         self.sync_sidebar(cx);
+        self.save_tabs(cx);
         cx.notify();
     }
 
@@ -202,8 +237,23 @@ impl Workspace {
         if let Some(ix) = open {
             return self.select_tab(ix, window, cx);
         }
+        let root = self.files.read(cx).worktree().path.clone();
+        self.add_file_tab(key, file, root, window, cx);
+        self.focus_active(window, cx);
+        // File tabs count too: they block removing the worktree under an unsaved editor.
+        self.sync_sidebar(cx);
+        self.save_tabs(cx);
+    }
+
+    fn add_file_tab(
+        &mut self,
+        key: Location,
+        file: Location,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let files = self.files.clone();
-        let root = files.read(cx).worktree().path.clone();
         let view = cx.new(|cx| FileView::new(file, root, files, window, cx));
         // The tab shows the file's unsaved state.
         let dirty = cx.observe(&view, |_, _, cx| cx.notify());
@@ -218,9 +268,6 @@ impl Workspace {
             _subscriptions: vec![dirty, saved],
         }));
         set.activate(set.tabs.len() - 1);
-        self.focus_active(window, cx);
-        // File tabs count too: they block removing the worktree under an unsaved editor.
-        self.sync_sidebar(cx);
     }
 
     pub(super) fn new_tab_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -299,6 +346,13 @@ impl Workspace {
         self.files
             .update(cx, |files, cx| files.set_worktree(worktree.clone(), cx));
         self.current = worktree;
+        let saved = self
+            .current
+            .as_ref()
+            .and_then(|key| self.pending.remove(key));
+        if let Some(saved) = saved {
+            self.restore(saved, window, cx);
+        }
         self.focus_active(window, cx);
         self.sync_sidebar(cx);
     }
@@ -323,6 +377,7 @@ impl Workspace {
         {
             set.activate(ix);
             self.focus_active(window, cx);
+            self.save_tabs(cx);
         }
     }
 
@@ -339,6 +394,7 @@ impl Workspace {
         if let Some(ix) = id.and_then(|id| set.tabs.iter().position(|t| t.id() == id)) {
             set.activate(ix);
             self.focus_active(window, cx);
+            self.save_tabs(cx);
         }
     }
 
@@ -370,6 +426,7 @@ impl Workspace {
             set.remove(ix);
         }
         self.sync_sidebar(cx);
+        self.save_tabs(cx);
         if self.current.as_ref() == Some(&key) {
             self.focus_active(window, cx);
         }
@@ -434,10 +491,116 @@ impl Workspace {
         tab.layout = layout;
         tab.panes.remove(&closing);
         self.sync_sidebar(cx);
+        self.save_tabs(cx);
         if self.current.as_ref() == Some(&key) {
             self.focus_active(window, cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn apply_ratios(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab().and_then(Tab::panes) else {
+            return;
+        };
+        let pending: Vec<_> = tab
+            .ratios
+            .borrow()
+            .iter()
+            .map(|(id, r)| (*id, *r))
+            .collect();
+        for (id, ratio) in pending {
+            let state = tab.splits[&id].clone();
+            if state.read(cx).container_size() > px(0.) {
+                tab.ratios.borrow_mut().remove(&id);
+                window.defer(cx, move |window, cx| {
+                    state.update(cx, |state, cx| {
+                        let size = state.container_size() * ratio;
+                        state.resize_panel(0, size, window, cx)
+                    })
+                });
+            } else {
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+            }
+        }
+    }
+
+    fn restore(&mut self, saved: SavedSet, window: &mut Window, cx: &mut Context<Self>) {
+        let key = saved.worktree;
+        for tab in saved.tabs {
+            match tab {
+                SavedTab::File { file } => {
+                    self.add_file_tab(key.clone(), file, key.path.clone(), window, cx)
+                }
+                SavedTab::Panes {
+                    agent,
+                    layout,
+                    focused,
+                } => {
+                    let (mut ids, mut ratios) = (Vec::new(), Vec::new());
+                    let layout = layout.build(&mut self.next_pane, &mut ids, &mut ratios);
+                    let mut panes = HashMap::new();
+                    for (id, saved) in ids {
+                        let launch = Launch {
+                            location: key.clone(),
+                            path: key.path.clone(),
+                            agent: saved.agent,
+                            yolo: saved.yolo,
+                        };
+                        panes.insert(id, self.new_pane(id, launch, saved.session, window, cx));
+                    }
+                    let order = layout.panes();
+                    let tab_id = self.next_pane_id();
+                    let set = self.sets.entry(key.clone()).or_default();
+                    set.tabs.push(Tab::Panes(PaneTab {
+                        id: tab_id,
+                        agent,
+                        focused: order[focused.min(order.len() - 1)],
+                        layout,
+                        panes,
+                        splits: ratios
+                            .iter()
+                            .map(|(id, _)| (*id, cx.new(|_| ResizableState::default())))
+                            .collect(),
+                        ratios: RefCell::new(ratios.into_iter().collect()),
+                    }));
+                    set.activate(set.tabs.len() - 1);
+                }
+            }
+        }
+        if let Some(set) = self.sets.get_mut(&key)
+            && !set.tabs.is_empty()
+        {
+            set.activate(saved.active.min(set.tabs.len() - 1));
+        }
+        self.sync_sidebar(cx);
+    }
+
+    pub(super) fn save_tabs(&mut self, cx: &App) {
+        let live = self
+            .sets
+            .iter()
+            .map(|(key, set)| SavedSet {
+                worktree: key.clone(),
+                active: set.active,
+                tabs: set
+                    .tabs
+                    .iter()
+                    .map(|tab| match tab {
+                        Tab::Panes(tab) => tab.saved(cx),
+                        Tab::File(tab) => SavedTab::File {
+                            file: tab.view.read(cx).file().clone(),
+                        },
+                    })
+                    .collect(),
+            })
+            .collect();
+        let sets = saved::merge(live, self.pending.values());
+        if sets != self.written {
+            if let Err(err) = saved::save(&sets) {
+                eprintln!("quay: can't save tabs: {err}");
+            }
+            self.written = sets;
+        }
     }
 }
 
@@ -454,6 +617,7 @@ mod tests {
             panes: HashMap::new(),
             splits: HashMap::new(),
             focused: id,
+            ratios: Default::default(),
         })
     }
 
