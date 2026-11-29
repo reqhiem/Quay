@@ -1,4 +1,6 @@
+mod project;
 mod theme;
+mod worktree;
 
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
