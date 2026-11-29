@@ -1,0 +1,575 @@
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fs::File,
+    future::poll_fn,
+    io::{self, Read, Write},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    task::{Poll, Waker},
+    time::Duration,
+};
+
+use alacritty_terminal::{
+    Term,
+    event::{Event as TermEvent, EventListener, OnResize, WindowSize},
+    grid::Dimensions,
+    sync::FairMutex,
+    term::{Config, TermMode, cell::Flags, test::TermSize},
+    tty::{self, EventedReadWrite, Options, Pty, Shell},
+    vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
+};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::*;
+
+use crate::theme::ANSI;
+
+pub struct TerminalView {
+    emulator: Emulator,
+    pty: Option<Pty>,
+    focus: FocusHandle,
+    _reader: Option<Task<()>>,
+    _keys: Subscription,
+}
+
+impl TerminalView {
+    pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (cols, rows) = (80, 24);
+        let mut emulator = Emulator::new(cols, rows);
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let (pty, reader) = match spawn(
+            &shell,
+            &[],
+            &cwd,
+            window_size(cols, rows, size(px(1.), px(1.))),
+        ) {
+            Ok((pty, reader)) => (Some(pty), Some(pump(reader, cx))),
+            Err(err) => {
+                emulator.feed(format!("quay: cannot start {shell}: {err}\r\n").as_bytes());
+                (None, None)
+            }
+        };
+
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        // An interceptor runs before key bindings, so Tab and Ctrl+C reach the shell
+        // instead of gpui-base Root's focus-cycling and Copy bindings.
+        let view = cx.weak_entity();
+        let focused = focus.clone();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if !focused.is_focused(window) {
+                return;
+            }
+            if view
+                .update(cx, |view, _| view.key(&event.keystroke))
+                .unwrap_or(false)
+            {
+                cx.stop_propagation();
+            }
+        });
+
+        Self {
+            emulator,
+            pty,
+            focus,
+            _reader: reader,
+            _keys: keys,
+        }
+    }
+
+    fn key(&mut self, keystroke: &Keystroke) -> bool {
+        let app_cursor = self.emulator.term.mode().contains(TermMode::APP_CURSOR);
+        let Some(bytes) = key_bytes(keystroke, app_cursor) else {
+            return false;
+        };
+        self.write(&bytes);
+        true
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        let replies = self.emulator.feed(bytes);
+        if !replies.is_empty() {
+            self.write(&replies);
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(pty) = &mut self.pty {
+            // Fails only once the child is gone; there is no one left to tell.
+            let _ = pty.writer().write_all(bytes);
+        }
+    }
+
+    fn resize(&mut self, cols: usize, rows: usize, cell: Size<Pixels>) {
+        let term = &mut self.emulator.term;
+        if (term.columns(), term.screen_lines()) == (cols, rows) {
+            return;
+        }
+        term.resize(TermSize::new(cols, rows));
+        if let Some(pty) = &mut self.pty {
+            pty.on_resize(window_size(cols, rows, cell));
+        }
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (fg, bg, font_size) = (theme.foreground, theme.background, theme.mono_font_size);
+        let font = Font {
+            features: FontFeatures::disable_ligatures(),
+            ..font(theme.mono_font_family.clone())
+        };
+        let text = window.text_system();
+        let cell_width = text
+            .advance(text.resolve_font(&font), font_size, 'm')
+            .map_or(font_size * 0.6, |advance| advance.width);
+        // ponytail: fixed 1.3 leading; derive from font ascent/descent if box-drawing shows gaps.
+        let cell = size(cell_width, (font_size * 1.3).round());
+        let view = cx.entity();
+
+        div().size_full().bg(bg).track_focus(&self.focus).child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, (), window, cx| {
+                    let cols = ((bounds.size.width / cell.width) as usize).max(2);
+                    let rows = ((bounds.size.height / cell.height) as usize).max(1);
+                    let frame = view.update(cx, |view, _| {
+                        view.resize(cols, rows, cell);
+                        view.emulator.frame(fg, bg)
+                    });
+                    paint(frame, bounds.origin, cell, &font, font_size, window, cx);
+                },
+            )
+            .size_full(),
+        )
+    }
+}
+
+/// Byte-fed screen. The PTY is one byte source; tmux control mode will be another.
+struct Emulator {
+    term: Term<Replies>,
+    parser: Processor,
+    replies: Rc<RefCell<Vec<u8>>>,
+}
+
+/// Collects what the terminal answers to queries (DA, DSR), to send back to the source.
+struct Replies(Rc<RefCell<Vec<u8>>>);
+
+impl EventListener for Replies {
+    fn send_event(&self, event: TermEvent) {
+        if let TermEvent::PtyWrite(text) = event {
+            self.0.borrow_mut().extend_from_slice(text.as_bytes());
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Style {
+    fg: Hsla,
+    bg: Option<Hsla>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+struct Run {
+    col: usize,
+    cells: usize,
+    text: String,
+    style: Style,
+}
+
+impl Emulator {
+    fn new(cols: usize, rows: usize) -> Self {
+        let replies = Rc::default();
+        Self {
+            term: Term::new(
+                Config::default(),
+                &TermSize::new(cols, rows),
+                Replies(Rc::clone(&replies)),
+            ),
+            parser: Processor::new(),
+            replies,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.parser.advance(&mut self.term, bytes);
+        self.replies.take()
+    }
+
+    fn frame(&self, fg: Hsla, bg: Hsla) -> Vec<Vec<Run>> {
+        let content = self.term.renderable_content();
+        let cursor = (content.cursor.shape != CursorShape::Hidden).then_some(content.cursor.point);
+        let offset = content.display_offset as i32;
+        let mut rows: Vec<Vec<Run>> = std::iter::repeat_with(Vec::new)
+            .take(self.term.screen_lines())
+            .collect();
+        for cell in content.display_iter {
+            let Some(row) = rows.get_mut((cell.point.line.0 + offset) as usize) else {
+                continue;
+            };
+            let flags = cell.flags;
+            let (mut ink, mut ground) = (color(cell.fg, fg, bg), color(cell.bg, fg, bg));
+            if flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut ink, &mut ground);
+            }
+            if Some(cell.point) == cursor {
+                (ink, ground) = (bg, fg);
+            }
+            let style = Style {
+                fg: ink,
+                bg: (ground != bg).then_some(ground),
+                bold: flags.contains(Flags::BOLD),
+                italic: flags.contains(Flags::ITALIC),
+                underline: flags.intersects(Flags::ALL_UNDERLINES),
+            };
+            // Spacers keep the cell count, so force_width lands later glyphs on their columns.
+            // Tab stops store a literal '\t', which must not reach the shaper.
+            let spacer =
+                flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            let c = if spacer || cell.c == '\t' {
+                ' '
+            } else {
+                cell.c
+            };
+            match row.last_mut() {
+                Some(run) if run.style == style => {
+                    run.text.push(c);
+                    run.cells += 1;
+                }
+                _ => row.push(Run {
+                    col: cell.point.column.0,
+                    cells: 1,
+                    text: c.to_string(),
+                    style,
+                }),
+            }
+        }
+        rows
+    }
+}
+
+fn paint(
+    frame: Vec<Vec<Run>>,
+    origin: Point<Pixels>,
+    cell: Size<Pixels>,
+    font: &Font,
+    font_size: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let at =
+        |row: usize, col: usize| origin + point(cell.width * col as f32, cell.height * row as f32);
+    for (y, row) in frame.iter().enumerate() {
+        for run in row {
+            if let Some(bg) = run.style.bg {
+                let extent = size(cell.width * run.cells as f32, cell.height);
+                window.paint_quad(fill(Bounds::new(at(y, run.col), extent), bg));
+            }
+        }
+    }
+    for (y, row) in frame.into_iter().enumerate() {
+        for run in row {
+            let style = run.style;
+            if run.text.trim().is_empty() && !style.underline {
+                continue;
+            }
+            let text_run = TextRun {
+                len: run.text.len(),
+                font: Font {
+                    weight: if style.bold {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    },
+                    style: if style.italic {
+                        FontStyle::Italic
+                    } else {
+                        FontStyle::Normal
+                    },
+                    ..font.clone()
+                },
+                color: style.fg,
+                background_color: None,
+                underline: style.underline.then_some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(style.fg),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            };
+            // force_width pins each glyph to its cell, so fallback and CJK glyphs can't drift.
+            let line = window.text_system().shape_line(
+                run.text.into(),
+                font_size,
+                &[text_run],
+                Some(cell.width),
+            );
+            let _ = line.paint(
+                at(y, run.col),
+                cell.height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+}
+
+fn color(color: Color, fg: Hsla, bg: Hsla) -> Hsla {
+    match color {
+        Color::Spec(Rgb { r, g, b }) => rgb(u32::from_be_bytes([0, r, g, b])).into(),
+        Color::Indexed(index) => indexed(index),
+        Color::Named(NamedColor::Background) => bg,
+        Color::Named(name) => ANSI.get(name as usize).map_or(fg, |&hex| rgb(hex).into()),
+    }
+}
+
+fn indexed(index: u8) -> Hsla {
+    let hex = match index {
+        0..16 => ANSI[usize::from(index)],
+        16..232 => {
+            let cube = index - 16;
+            let level = |step: u8| if step == 0 { 0 } else { 55 + 40 * step };
+            u32::from_be_bytes([0, level(cube / 36), level(cube / 6 % 6), level(cube % 6)])
+        }
+        _ => {
+            let gray = 8 + 10 * (index - 232);
+            u32::from_be_bytes([0, gray, gray, gray])
+        }
+    };
+    rgb(hex).into()
+}
+
+fn window_size(cols: usize, rows: usize, cell: Size<Pixels>) -> WindowSize {
+    let clamp = |n: usize| n.min(usize::from(u16::MAX)) as u16;
+    WindowSize {
+        num_lines: clamp(rows),
+        num_cols: clamp(cols),
+        cell_width: f32::from(cell.width) as u16,
+        cell_height: f32::from(cell.height) as u16,
+    }
+}
+
+fn spawn(program: &str, args: &[&str], cwd: &Path, size: WindowSize) -> io::Result<(Pty, File)> {
+    // Quay runs inside the team's tmux session: a stray tmux command in this shell must not reach it.
+    // tty::Options can only add variables, so `env -u` removes them in the child.
+    let argv = ["-u", "TMUX", "-u", "TMUX_PANE", program]
+        .iter()
+        .chain(args)
+        .map(|arg| arg.to_string())
+        .collect();
+    let options = Options {
+        shell: Some(Shell::new("/usr/bin/env".into(), argv)),
+        working_directory: Some(cwd.to_owned()),
+        env: HashMap::from([
+            ("TERM".into(), "xterm-256color".into()),
+            ("COLORTERM".into(), "truecolor".into()),
+        ]),
+        ..Options::default()
+    };
+    let pty = tty::new(&options, size, 0)?;
+    // tty::new leaves the master non-blocking for alacritty's poll loop. Without libc,
+    // UnixStream::set_nonblocking (an fd-generic FIONBIO ioctl) is the std way to undo it.
+    // ponytail: the flag is shared, so writes to the PTY block the UI thread too. Fine for
+    // keystrokes; queue writes off-thread before adding paste.
+    let reader = UnixStream::from(OwnedFd::from(pty.file().try_clone()?));
+    reader.set_nonblocking(false)?;
+    Ok((pty, File::from(OwnedFd::from(reader))))
+}
+
+const INBOX_LIMIT: usize = 1 << 20;
+const BATCH_GAP: Duration = Duration::from_millis(4);
+
+#[derive(Default)]
+struct Inbox {
+    bytes: Vec<u8>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+/// Reads the PTY on its own thread. Output piles up in one buffer until the view
+/// takes it, so each wake feeds and repaints once per batch, not once per read.
+fn pump(mut reader: File, cx: &mut Context<TerminalView>) -> Task<()> {
+    let inbox = Arc::new(FairMutex::new(Inbox::default()));
+    let sink = Arc::clone(&inbox);
+    std::thread::spawn(move || {
+        let mut buf = vec![0; 1 << 16];
+        loop {
+            // Backpressure: leave output in the kernel buffer so a flooding child (`yes`) stalls
+            // instead of growing the inbox without bound.
+            // ponytail: sleep-polls while full; a condvar if this ever shows up in a profile.
+            while sink.lock().bytes.len() > INBOX_LIMIT {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let read = reader.read(&mut buf);
+            let mut inbox = sink.lock();
+            match read {
+                Ok(n) if n > 0 => inbox.bytes.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                // EIO (or EOF) once the child and everything it spawned closed the PTY.
+                _ => inbox.closed = true,
+            }
+            if let Some(waker) = inbox.waker.take() {
+                waker.wake();
+            }
+            if inbox.closed {
+                break;
+            }
+        }
+    });
+    cx.spawn(async move |view, cx| {
+        loop {
+            let (bytes, closed) = poll_fn(|task| {
+                let mut inbox = inbox.lock();
+                if inbox.bytes.is_empty() && !inbox.closed {
+                    inbox.waker = Some(task.waker().clone());
+                    Poll::Pending
+                } else {
+                    Poll::Ready((std::mem::take(&mut inbox.bytes), inbox.closed))
+                }
+            })
+            .await;
+            let fed = view.update(cx, |view, cx| {
+                view.feed(&bytes);
+                cx.notify();
+            });
+            if fed.is_err() || closed {
+                break;
+            }
+            // The poll above never pends under sustained output; yield so frames and keys get through.
+            cx.background_executor().timer(BATCH_GAP).await;
+        }
+    })
+}
+
+fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
+    let held = &keystroke.modifiers;
+    if held.platform {
+        return None;
+    }
+    let code = 1 + u8::from(held.shift) + 2 * u8::from(held.alt) + 4 * u8::from(held.control);
+    let cursor = |end: char| match (code, app_cursor) {
+        (1, true) => format!("\x1bO{end}"),
+        (1, false) => format!("\x1b[{end}"),
+        _ => format!("\x1b[1;{code}{end}"),
+    };
+    let tilde = |number: u8| match code {
+        1 => format!("\x1b[{number}~"),
+        _ => format!("\x1b[{number};{code}~"),
+    };
+    let key = keystroke.key.as_str();
+    let modified = match key {
+        "up" => Some(cursor('A')),
+        "down" => Some(cursor('B')),
+        "right" => Some(cursor('C')),
+        "left" => Some(cursor('D')),
+        "home" => Some(cursor('H')),
+        "end" => Some(cursor('F')),
+        "insert" => Some(tilde(2)),
+        "delete" => Some(tilde(3)),
+        "pageup" => Some(tilde(5)),
+        "pagedown" => Some(tilde(6)),
+        _ => None,
+    };
+    if let Some(sequence) = modified {
+        return Some(sequence.into_bytes());
+    }
+    let mut bytes = match key {
+        "enter" => vec![b'\r'],
+        "backspace" => vec![0x7f],
+        "tab" if held.shift => b"\x1b[Z".to_vec(),
+        "tab" => vec![b'\t'],
+        "escape" => vec![0x1b],
+        _ if held.control => vec![control(key)?],
+        _ => keystroke.key_char.clone()?.into_bytes(),
+    };
+    // Alt as Meta: xterm's ESC prefix.
+    if held.alt {
+        bytes.insert(0, 0x1b);
+    }
+    Some(bytes)
+}
+
+fn control(key: &str) -> Option<u8> {
+    match key {
+        "space" | "@" => Some(0),
+        "[" => Some(0x1b),
+        "\\" => Some(0x1c),
+        "]" => Some(0x1d),
+        "^" => Some(0x1e),
+        "_" | "-" => Some(0x1f),
+        _ => match key.as_bytes() {
+            [letter @ b'a'..=b'z'] => Some(letter - b'a' + 1),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Read, path::Path};
+
+    use alacritty_terminal::{
+        grid::Dimensions,
+        index::{Column, Line},
+    };
+    use gpui_kit::{Keystroke, px, size};
+
+    // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
+    use super::{Emulator, key_bytes, spawn, window_size};
+
+    fn screen_text(emulator: &Emulator) -> String {
+        let term = &emulator.term;
+        (0..term.screen_lines() as i32)
+            .map(|line| {
+                let row = &term.grid()[Line(line)];
+                (0..term.columns())
+                    .map(|col| row[Column(col)].c)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn pty_output_reaches_the_grid_without_tmux_env() {
+        let (pty, mut reader) = spawn(
+            "/bin/sh",
+            &["-c", "printf 'hi%s' \"${TMUX+leak}${TMUX_PANE+leak}\""],
+            Path::new("/"),
+            window_size(20, 3, size(px(8.), px(16.))),
+        )
+        .expect("sh starts");
+        let mut output = Vec::new();
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
+            output.extend_from_slice(&buf[..n]);
+        }
+        drop(pty);
+        let mut emulator = Emulator::new(20, 3);
+        emulator.feed(&output);
+        let text = screen_text(&emulator);
+        assert!(text.starts_with("hi"), "grid: {text:?}");
+        assert!(
+            !text.contains("leak"),
+            "TMUX leaked into the child: {text:?}"
+        );
+    }
+
+    #[test]
+    fn keys_send_xterm_bytes() {
+        let sent = |keys: &'static str, app_cursor| {
+            key_bytes(&Keystroke::parse(keys).expect("keystroke"), app_cursor)
+        };
+        assert_eq!(sent("enter", false), Some(b"\r".to_vec()));
+        assert_eq!(sent("ctrl-c", false), Some(vec![3]));
+        assert_eq!(sent("up", false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(sent("up", true), Some(b"\x1bOA".to_vec()));
+    }
+}

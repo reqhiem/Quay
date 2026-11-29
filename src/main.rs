@@ -1,6 +1,7 @@
 mod files;
 mod project;
 mod sidebar;
+mod terminal;
 mod theme;
 mod worktree;
 
@@ -15,9 +16,11 @@ use gpui_kit::*;
 use files::FilesPanel;
 use project::{Host, Location, Project};
 use sidebar::{ProjectsSidebar, WorktreeSelected};
+use terminal::TerminalView;
 
 struct Workspace {
     sidebar: Entity<ProjectsSidebar>,
+    terminal: Entity<TerminalView>,
     files: Entity<FilesPanel>,
     _subscriptions: Vec<Subscription>,
 }
@@ -36,7 +39,7 @@ impl Workspace {
             }],
         };
         let sidebar = cx.new(|cx| ProjectsSidebar::new(vec![project], window, cx));
-        let files = cx.new(|cx| FilesPanel::new(cwd, window, cx));
+        let files = cx.new(|cx| FilesPanel::new(cwd.clone(), window, cx));
         let retarget = cx.subscribe(&sidebar, |this, _, event: &WorktreeSelected, cx| {
             if event.host() == &Host::Local {
                 let path = event.path().to_path_buf();
@@ -46,6 +49,7 @@ impl Workspace {
         });
         Self {
             sidebar,
+            terminal: cx.new(|cx| TerminalView::new(cwd, window, cx)),
             files,
             _subscriptions: vec![retarget],
         }
@@ -70,7 +74,7 @@ impl Render for Workspace {
                             .flex_1()
                             .min_w_0()
                             .child(TabBar::new("tabs").child(Tab::new().label("Shell")))
-                            .child(div().flex_1().p_4().child("Tabs")),
+                            .child(div().flex_1().min_h_0().child(self.terminal.clone())),
                     )
                     .child(self.files.clone()),
             )
