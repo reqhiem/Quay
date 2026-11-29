@@ -331,6 +331,9 @@ impl ProjectsSidebar {
             this.drop_location(p, l, cx)
         })
         .detach();
+        // The dialog hands focus back to whatever held it when it opened; the menu that opened
+        // it is gone by then, so hold it on the sidebar or shortcuts go dead after Cancel.
+        self.focus.focus(window, cx);
         // Enter must never remove: it cancels, and only the button or Ctrl+Enter removes.
         let initial_focus = Cell::new(true);
         window.open_dialog(cx, move |modal, window, cx| {
