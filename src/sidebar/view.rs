@@ -187,6 +187,7 @@ impl Render for ProjectsSidebar {
                     .size_4()
                     .text_color(muted),
                 )
+                .child(Avatar::new(project.name.clone()))
                 .child(
                     div()
                         .flex_1()
