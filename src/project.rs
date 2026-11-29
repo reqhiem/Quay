@@ -37,15 +37,91 @@ impl Project {
     }
 }
 
-/// Concrete `Host` aliases from `~/.ssh/config`; empty when there is none.
+/// Concrete `Host` aliases from `~/.ssh/config` and the files it includes; empty when there is none.
 pub fn ssh_aliases() -> Vec<String> {
-    std::env::var_os("HOME")
-        .and_then(|home| std::fs::read_to_string(Path::new(&home).join(".ssh/config")).ok())
-        .map_or_else(Vec::new, |text| parse_ssh_aliases(&text))
+    std::env::var_os("HOME").map_or_else(Vec::new, |home| {
+        let ssh = Path::new(&home).join(".ssh");
+        aliases_in(&ssh.join("config"), &ssh, 1)
+    })
+}
+
+/// Aliases in `file`, then in its `Include`s, `depth` levels deep.
+fn aliases_in(file: &Path, ssh_dir: &Path, depth: u8) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let mut aliases = parse_ssh_aliases(&text);
+    if depth == 0 {
+        return aliases;
+    }
+    for pattern in keyword_values(&text, "include") {
+        for included in expand_include(pattern, ssh_dir) {
+            for alias in aliases_in(&included, ssh_dir, depth - 1) {
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
+            }
+        }
+    }
+    aliases
+}
+
+/// The words after `keyword` on each line that starts with it, ignoring case.
+fn keyword_values<'a>(config: &'a str, keyword: &str) -> Vec<&'a str> {
+    config
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (key, rest) = line.split_once(|c: char| c.is_whitespace() || c == '=')?;
+            key.eq_ignore_ascii_case(keyword).then_some(rest)
+        })
+        .flat_map(|rest| rest.split_whitespace().take_while(|w| !w.starts_with('#')))
+        .collect()
+}
+
+/// The files an `Include` pattern names: `~/` is home, a relative path is under `~/.ssh`.
+// ponytail: globs only in the file name (`config.d/*`), not in directories.
+fn expand_include(pattern: &str, ssh_dir: &Path) -> Vec<PathBuf> {
+    let path = match pattern.strip_prefix("~/") {
+        Some(rest) => ssh_dir.parent().unwrap_or(ssh_dir).join(rest),
+        None => ssh_dir.join(pattern),
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let (Some(dir), Some(name)) = (path.parent(), name) else {
+        return Vec::new();
+    };
+    if !name.contains(['*', '?']) {
+        return vec![path];
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| wildcard(&name, &e.file_name().to_string_lossy()))
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    files
+}
+
+/// `*` and `?` matching, as ssh does for Include file names.
+fn wildcard(pattern: &str, name: &str) -> bool {
+    match (pattern.chars().next(), name.chars().next()) {
+        (None, None) => true,
+        (Some('*'), _) => {
+            wildcard(&pattern[1..], name)
+                || name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| wildcard(pattern, &name[c.len_utf8()..]))
+        }
+        (Some('?'), Some(c)) => wildcard(&pattern[1..], &name[c.len_utf8()..]),
+        (Some(p), Some(c)) if p == c => wildcard(&pattern[p.len_utf8()..], &name[c.len_utf8()..]),
+        _ => false,
+    }
 }
 
 /// The `Host` names in an ssh config, in file order. Wildcard and negated patterns are skipped.
-// ponytail: `Include`d files are not followed.
 fn parse_ssh_aliases(config: &str) -> Vec<String> {
     let mut aliases: Vec<String> = Vec::new();
     for line in config.lines() {
@@ -165,6 +241,33 @@ mod tests {
         assert!(load_from(&file).is_empty());
         assert!(file.with_extension("json.bak").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ssh_aliases_should_follow_includes_one_level_deep() {
+        let ssh = std::env::temp_dir().join(format!("quay-ssh-{}", std::process::id()));
+        std::fs::create_dir_all(ssh.join("config.d")).unwrap();
+        std::fs::write(
+            ssh.join("config"),
+            "Include config.d/*.conf extra\nHost main\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ssh.join("config.d/work.conf"),
+            "Host work-box\nInclude deeper\n",
+        )
+        .unwrap();
+        std::fs::write(ssh.join("config.d/notes.txt"), "Host skipped\n").unwrap();
+        std::fs::write(ssh.join("extra"), "Host extra-box\n").unwrap();
+        std::fs::write(ssh.join("deeper"), "Host too-deep\n").unwrap();
+        let aliases = aliases_in(&ssh.join("config"), &ssh, 1);
+        assert_eq!(aliases, ["main", "work-box", "extra-box"]);
+        assert!(
+            wildcard("*.conf", "a.conf")
+                && !wildcard("*.conf", "a.txt")
+                && wildcard("h?st", "host")
+        );
+        std::fs::remove_dir_all(ssh).unwrap();
     }
 
     #[test]
