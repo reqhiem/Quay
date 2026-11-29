@@ -3,14 +3,15 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _,
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
+    menu::DropdownMenu as _,
     resizable::{ResizableState, h_resizable, resizable_panel},
     status_bar::StatusBar,
-    tab::{Tab as TabItem, TabBar},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
@@ -20,7 +21,17 @@ use crate::project::{Host, Location, Project};
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected};
 use crate::terminal::TerminalView;
 
-actions!(workspace, [NewTab, SplitRight, SplitDown, ClosePane]);
+actions!(
+    workspace,
+    [
+        NewTab,
+        SplitRight,
+        SplitDown,
+        ClosePane,
+        ToggleSidebar,
+        ToggleFiles
+    ]
+);
 
 pub fn init(cx: &mut App) {
     crate::sidebar::init(cx);
@@ -29,6 +40,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", SplitRight, None),
         KeyBinding::new("ctrl-shift-e", SplitDown, None),
         KeyBinding::new("ctrl-shift-w", ClosePane, None),
+        KeyBinding::new("ctrl-shift-b", ToggleSidebar, None),
+        KeyBinding::new("ctrl-shift-f", ToggleFiles, None),
     ]);
 }
 
@@ -126,6 +139,8 @@ pub struct Workspace {
     /// The worktree selected in the sidebar; new tabs and splits open here.
     // ponytail: local worktrees only; a remote selection keeps the last local one.
     cwd: PathBuf,
+    sidebar_open: bool,
+    files_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -158,6 +173,8 @@ impl Workspace {
             active: 0,
             next_pane: 0,
             cwd,
+            sidebar_open: true,
+            files_open: true,
             _subscriptions: vec![retarget],
         };
         this.new_shell_tab(window, cx);
@@ -282,6 +299,16 @@ impl Workspace {
         cx.notify();
     }
 
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        self.focus_active(window, cx);
+    }
+
+    fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.files_open = !self.files_open;
+        self.focus_active(window, cx);
+    }
+
     fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             self.active = ix;
@@ -355,39 +382,132 @@ impl Workspace {
         }
     }
 
-    fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
-        TabBar::new("tabs")
-            .selected_index(self.active)
-            .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
-                TabItem::new()
-                    .label(tab.title.clone())
-                    .suffix(
-                        div()
-                            .id(("close-tab", ix))
-                            .child(Icon::new(IconName::Close).size_3().text_color(muted))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(ix, window, cx);
-                            })),
+    fn tab(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let active = ix == self.active;
+        h_flex()
+            .id(("tab", ix))
+            .h_full()
+            .flex_shrink_0()
+            .gap_2()
+            .pl_3()
+            .pr_2()
+            .border_r_1()
+            .border_color(theme.border)
+            .text_size(rems(0.8125))
+            .map(|tab| {
+                if active {
+                    tab.bg(theme.background).font_medium()
+                } else {
+                    let hover = theme.list_hover;
+                    tab.text_color(theme.muted_foreground)
+                        .hover(move |tab| tab.bg(hover))
+                }
+            })
+            // Keeps the title bar from turning a click into a window move.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.select_tab(ix, window, cx);
+            }))
+            .child(self.tabs[ix].title.clone())
+            .child(
+                div()
+                    .id(("close-tab", ix))
+                    .child(
+                        Icon::new(IconName::Close)
+                            .size_3p5()
+                            .text_color(theme.muted_foreground),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_tab(ix, window, cx);
-                    }))
-            }))
-            .suffix(
-                Button::new("new-tab")
-                    .icon(IconName::Plus)
-                    .ghost()
-                    .xsmall()
-                    .on_click(cx.listener(|this, _, window, cx| this.new_tab_dialog(window, cx))),
+                        cx.stop_propagation();
+                        this.close_tab(ix, window, cx);
+                    })),
+            )
+    }
+
+    /// One 32px row per Figma: logo, menu, sidebar toggle, tabs, new tab, drag space,
+    /// files toggle, then the window controls TitleBar adds.
+    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let pane = self.tabs[self.active].focus_handle(cx);
+        let tabs: Vec<_> = (0..self.tabs.len()).map(|ix| self.tab(ix, cx)).collect();
+        let theme = cx.theme();
+        // Figma's toggled fill is the selection colour, not gpui-kit's pressed grey.
+        let toggled = theme.list_active;
+        let icon_button =
+            |id: &'static str, icon: IconName| Button::new(id).icon(icon).ghost().small().size_7();
+        TitleBar::new()
+            // gpui-kit's bar is 34px with a gradient and 12px inset; Figma's is a flat 32px with 8px.
+            .h_8()
+            .pl_2()
+            .bg(theme.title_bar)
+            .child(
+                h_flex()
+                    .size_full()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .size(rems(1.125))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.radius)
+                            .bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .text_xs()
+                            .font_medium()
+                            .child("Q"),
+                    )
+                    .child(
+                        icon_button("menu", IconName::Ellipsis)
+                            .ml_2()
+                            .dropdown_menu(move |menu, _, _| {
+                                menu.action_context(pane.clone())
+                                    .menu("New tab", Box::new(NewTab))
+                                    .menu("Split right", Box::new(SplitRight))
+                                    .menu("Split down", Box::new(SplitDown))
+                                    .separator()
+                                    .menu("Close pane", Box::new(ClosePane))
+                            }),
+                    )
+                    .child(
+                        icon_button("toggle-sidebar", IconName::PanelLeft)
+                            .selected(self.sidebar_open)
+                            .when(self.sidebar_open, |button| button.bg(toggled))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .ml_2()
+                            .h_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .children(tabs),
+                    )
+                    .child(icon_button("new-tab", IconName::Plus).on_click(
+                        cx.listener(|this, _, window, cx| this.new_tab_dialog(window, cx)),
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        icon_button("toggle-files", IconName::PanelRight)
+                            .mr_2()
+                            .selected(self.files_open)
+                            .when(self.files_open, |button| button.bg(toggled))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_files(window, cx)),
+                            ),
+                    ),
             )
     }
 }
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab_bar = self.tab_bar(cx);
+        let title_bar = self.title_bar(cx);
         let tab = &self.tabs[self.active];
         let panes = self.render_layout(tab, &tab.layout, cx);
         let theme = cx.theme();
@@ -403,20 +523,21 @@ impl Render for Workspace {
                 this.split_shell(Axis::Vertical, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ClosePane, window, cx| this.close_pane(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleFiles, window, cx| this.toggle_files(window, cx)),
+            )
+            .child(title_bar)
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .items_stretch()
-                    .child(self.sidebar.clone())
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(tab_bar)
-                            .child(div().flex_1().min_h_0().child(panes)),
-                    )
-                    .child(self.files.clone()),
+                    .when(self.sidebar_open, |row| row.child(self.sidebar.clone()))
+                    .child(div().flex_1().min_w_0().child(panes))
+                    .when(self.files_open, |row| row.child(self.files.clone())),
             )
             .child(StatusBar::new().left("No agents").right("0 tokens"))
     }

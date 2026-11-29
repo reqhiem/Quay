@@ -9,6 +9,7 @@ mod theme;
 mod workspace;
 mod worktree;
 
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use workspace::Workspace;
@@ -21,9 +22,11 @@ fn main() {
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("Quay".into()),
-                ..Default::default()
+                ..TitleBar::title_bar_options()
             }),
-            ..Default::default()
+            // Quay draws its own title bar; gpui asks the compositor for server ones by default.
+            window_decorations: Some(WindowDecorations::Client),
+            ..TitleBar::window_options()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| Workspace::new(window, cx))
