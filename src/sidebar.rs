@@ -29,11 +29,13 @@ pub fn init(cx: &mut App) {
 }
 use crate::worktree;
 
+mod avatar;
 mod forms;
 mod remove;
 mod state;
 mod view;
 
+use avatar::Avatar;
 use state::{Load, LocationState, ProjectState, first_selection, location_status, tabs_phrase};
 pub use state::{WorktreeSelected, WorktreeStatus};
 use view::host_name;
