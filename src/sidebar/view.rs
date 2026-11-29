@@ -1,17 +1,5 @@
 use super::*;
 
-pub(super) fn host_name(host: &Host) -> String {
-    match host {
-        Host::Local => HOSTNAME.clone(),
-        Host::Ssh(h) => h.clone(),
-    }
-}
-
-// ponytail: /etc/hostname is Linux-only; other platforms show "Local".
-static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
-    std::fs::read_to_string("/etc/hostname").map_or("Local".into(), |h| h.trim().to_owned())
-});
-
 fn host_key(host: &Host) -> String {
     match host {
         Host::Local => "local".into(),
@@ -250,7 +238,7 @@ impl Render for ProjectsSidebar {
                     let key = loc.clone();
                     actionable(location_row, self.selected.as_ref() == Some(loc), cx)
                         .role(Role::Button)
-                        .aria_label(host_name(&loc.host))
+                        .aria_label(loc.host.label())
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.select(Some(key.clone()), cx)),
                         )
@@ -267,7 +255,7 @@ impl Render for ProjectsSidebar {
                             .size_4()
                             .text_color(muted),
                         )
-                        .child(div().flex_shrink_0().child(host_name(&loc.host)))
+                        .child(div().flex_shrink_0().child(loc.host.label()))
                         .child(
                             div()
                                 .flex_1()
