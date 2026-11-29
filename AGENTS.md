@@ -1,0 +1,38 @@
+# Quay
+
+Rust-native ADE for running CLI coding agents side by side. Spec: [PRODUCT.md](PRODUCT.md). Figma: "Quay".
+
+## Stack
+
+- Rust, GPUI via gpui-kit. No Electron, no webview.
+- UI font Geist, terminal and code Geist Mono. Palette based on Warp's Adeberry theme.
+
+## Skills
+
+Use the skills in `.agents/skills/` before writing code in their area:
+
+- `gpui-kit`, `gpui-kit-design-guides`: any UI work.
+- `rust-best-practices`: all Rust code.
+- `rust-async-patterns`: async, PTYs, SSH, I/O.
+- `find-skills`: when a task needs a skill we don't have.
+
+## Workflow
+
+- Use the `ponytail:ponytail` skill on every coding task.
+- Call the advisor before committing to an approach and before declaring done.
+- Subagents: `opus` for complex or judgement-heavy work, `sonnet` for well-scoped tasks. Brief them with these rules; they start with no context.
+- Test the running app with `agent-desktop` (start with `agent-desktop skills get desktop`).
+
+## Code
+
+- Keep it brief and direct. Smallest change that works; no speculative abstractions.
+- No over-commenting. Comment only the non-obvious why, never the what.
+- `cargo fmt`, `cargo clippy` and `cargo check` pass before a PR.
+
+## Git
+
+- Branch off `main`; never commit to it directly.
+- Atomic commits: one logical change each, building and passing checks on its own.
+- Conventional Commits: `type(scope): subject` (`feat`, `fix`, `refactor`, `docs`, `test`, `chore`, …), imperative, short subject, body only when the why isn't obvious.
+- PRs use `.github/pull_request_template.md`; issues use `.github/ISSUE_TEMPLATE/`.
+- No AI attribution in commits, PRs or issues: no `Co-Authored-By` trailers, no "Generated with" lines.

@@ -1,0 +1,50 @@
+# Quay
+
+A lightweight, Rust-native Agent Development Environment (ADE) for running CLI coding agents side by side across projects and hosts.
+
+## Problem
+
+Orca's workflow is the right one, but the app is heavy and ships features that go unused. Quay keeps the workflow and drops the rest.
+
+## Goals
+
+- Fast startup and low memory use.
+- One window for all projects, across the laptop and remote hosts.
+- First-class support for Claude Code, Codex, and Antigravity CLI.
+- Token consumption visible at a glance.
+
+## Non-goals
+
+- No built-in model or AI: Quay runs each agent's own CLI.
+- No IDE features beyond viewing and editing files (no debugger, no extension system).
+- No mobile companion or cloud sync in v1.
+
+## Features
+
+| Feature | Description |
+|---|---|
+| Projects | A project is a named workspace with one or more locations. A location is a host (local or SSH) plus a path, so a project can live on the laptop and on a remote host at the same time. The sidebar lists projects with their locations, worktrees, and agent status. |
+| Worktrees | Each git repository in a location can have several git worktrees. Quay lists, creates, and removes them, and a tab opens in the chosen worktree. Files and git changes follow the active worktree. |
+| Tabs | Terminal tabs per project, with file tabs alongside. Any tab can be split into resizable panes, each an independent terminal with its own agent, location, and worktree. A new tab asks which agent to launch (Claude Code, Claude Code Teams, Codex, Antigravity CLI) or a plain shell, and on which location and worktree. |
+| Agents | Claude Code, Codex, and Antigravity CLI run as terminal sessions. Claude Code has two launch options: standard, and Teams, which launches it inside tmux with the agent-teams feature flag and teammate mode set to tmux. Quay attaches to that tmux session in control mode and shows each teammate in its own Quay split: the lead in a full-height column on the left, teammates in a grid on the right. Requires tmux on the host. |
+| Token usage | Tokens and context use per tab and in total, shown in the status bar. |
+| Files | File tree and git changes per worktree. Viewer and editor for standard formats: source code, Markdown, JSON/YAML/TOML, CSV, images. Remote locations are read-only in v1, except creating and removing worktrees. |
+
+## Layout
+
+Projects sidebar (left) · terminal and file tabs (center) · files panel (right) · status bar (bottom). Prototype: Figma file "Quay".
+
+## Constraints
+
+- Native Rust UI built with GPUI (via gpui-kit): no Electron or webview.
+- Token usage is read from each agent's local session logs. These formats are unofficial and may change.
+
+## Decisions
+
+- Teammate panes use tmux control mode (real tmux, as iTerm2 does), not a tmux shim: Claude Code already drives real tmux, a shim would need installing on every remote host, and it breaks whenever Claude Code changes the commands it sends.
+- Worktrees can be created and removed over SSH.
+
+## Open decisions
+
+- Token usage: the design follows the Trayci project (context to be supplied). Antigravity has no documented log format.
+- Locations: each is an independent checkout and Quay does not sync them (assumed).
