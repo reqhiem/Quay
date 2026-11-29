@@ -41,6 +41,8 @@ pub struct TerminalView {
     /// Wheel travel not yet worth a whole line.
     scroll_rest: Pixels,
     selecting: bool,
+    /// The last cell a motion report went out for, so moving within a cell sends nothing.
+    mouse_cell: Option<(usize, usize)>,
     _reader: Option<Task<()>>,
     _keys: Subscription,
 }
@@ -99,6 +101,7 @@ impl TerminalView {
             cell: size(px(8.), px(16.)),
             origin: Point::default(),
             scroll_rest: px(0.),
+            mouse_cell: None,
             selecting: false,
             _reader: reader,
             _keys: keys,
@@ -168,6 +171,53 @@ impl TerminalView {
         (GridPoint::new(Line(line), Column(col)), side)
     }
 
+    /// The 0-based viewport cell under a window position, clamped to the screen.
+    fn viewport_cell(&self, position: Point<Pixels>) -> (usize, usize) {
+        let term = &self.emulator.term;
+        let x = ((position.x - self.origin.x) / self.cell.width).max(0.) as usize;
+        let y = ((position.y - self.origin.y) / self.cell.height).max(0.) as usize;
+        (x.min(term.columns() - 1), y.min(term.screen_lines() - 1))
+    }
+
+    /// Whether mouse events go to the program; Shift keeps them for local selection.
+    fn reports_mouse(&self, modifiers: &Modifiers) -> bool {
+        self.emulator.term.mode().intersects(TermMode::MOUSE_MODE) && !modifiers.shift
+    }
+
+    fn report(
+        &mut self,
+        button: u8,
+        position: Point<Pixels>,
+        modifiers: &Modifiers,
+        pressed: bool,
+    ) {
+        let (col, row) = self.viewport_cell(position);
+        let sgr = self.emulator.term.mode().contains(TermMode::SGR_MOUSE);
+        if let Some(bytes) = mouse_report(button | modifier_bits(modifiers), col, row, pressed, sgr)
+        {
+            self.write(&bytes);
+        }
+    }
+
+    fn press_any(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reports_mouse(&event.modifiers) {
+            if let Some(button) = button_code(event.button) {
+                self.mouse_cell = Some(self.viewport_cell(event.position));
+                self.report(button, event.position, &event.modifiers, true);
+            }
+        } else if event.button == MouseButton::Left {
+            self.press(event, window, cx);
+        }
+    }
+
+    fn release(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if self.reports_mouse(&event.modifiers)
+            && let Some(button) = button_code(event.button)
+        {
+            self.report(button, event.position, &event.modifiers, false);
+        }
+    }
+
     fn press(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let (point, side) = self.cell_at(event.position);
         let kind = match event.click_count {
@@ -181,6 +231,24 @@ impl TerminalView {
     }
 
     fn drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.reports_mouse(&event.modifiers) {
+            let mode = *self.emulator.term.mode();
+            let held = event.pressed_button.and_then(button_code);
+            // 1002 reports motion while a button is held, 1003 any motion (3 = no button).
+            let button = match held {
+                Some(button) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {
+                    button
+                }
+                None if mode.contains(TermMode::MOUSE_MOTION) => 3,
+                _ => return,
+            };
+            let cell = self.viewport_cell(event.position);
+            if self.mouse_cell != Some(cell) {
+                self.mouse_cell = Some(cell);
+                self.report(button + 32, event.position, &event.modifiers, true);
+            }
+            return;
+        }
         if event.pressed_button != Some(MouseButton::Left) {
             self.selecting = false;
             return;
@@ -197,10 +265,6 @@ impl TerminalView {
 
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mode = *self.emulator.term.mode();
-        // ponytail: no mouse reporting, so the wheel does nothing in programs that asked for it.
-        if mode.intersects(TermMode::MOUSE_MODE) {
-            return;
-        }
         let line = self.cell.height;
         self.scroll_rest += event.delta.pixel_delta(line).y;
         let lines = (self.scroll_rest / line) as i32;
@@ -208,6 +272,13 @@ impl TerminalView {
             return;
         }
         self.scroll_rest -= line * lines as f32;
+        if self.reports_mouse(&event.modifiers) {
+            let button = if lines > 0 { 64 } else { 65 };
+            for _ in 0..lines.unsigned_abs() {
+                self.report(button, event.position, &event.modifiers, true);
+            }
+            return;
+        }
         // Full-screen programs have no scrollback: like xterm, scroll them with arrow keys.
         if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
             let arrow: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
@@ -383,7 +454,10 @@ impl Render for TerminalView {
             .bg(bg)
             .track_focus(&self.focus)
             .on_scroll(cx.listener(Self::wheel))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+            .on_any_mouse_down(cx.listener(Self::press_any))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::release))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::release))
             .on_mouse_move(cx.listener(Self::drag))
             .child(
                 canvas(
@@ -810,6 +884,42 @@ fn pump(mut reader: File, cx: &mut Context<TerminalView>) -> Task<()> {
     })
 }
 
+fn button_code(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        _ => None,
+    }
+}
+
+fn modifier_bits(modifiers: &Modifiers) -> u8 {
+    4 * u8::from(modifiers.shift) + 8 * u8::from(modifiers.alt) + 16 * u8::from(modifiers.control)
+}
+
+/// An xterm mouse report for 0-based `col`/`row`: SGR (1006) when `sgr`, else the X10 encoding,
+/// which can't address cells past 222 and marks every release as button 3.
+fn mouse_report(button: u8, col: usize, row: usize, pressed: bool, sgr: bool) -> Option<Vec<u8>> {
+    if sgr {
+        let end = if pressed { 'M' } else { 'm' };
+        return Some(format!("\x1b[<{button};{};{}{end}", col + 1, row + 1).into_bytes());
+    }
+    let button = if pressed {
+        button
+    } else {
+        3 | (button & !3 & !64)
+    };
+    let coord = |n: usize| u8::try_from(n + 33).ok().filter(|&b| b < 255);
+    Some(vec![
+        0x1b,
+        b'[',
+        b'M',
+        32 + button,
+        coord(col)?,
+        coord(row)?,
+    ])
+}
+
 fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     let held = &keystroke.modifiers;
     if held.platform {
@@ -1167,6 +1277,32 @@ mod tests {
             "grid: {text:?}"
         );
         assert!(!text.contains("ALT"), "alt screen not restored: {text:?}");
+    }
+
+    #[test]
+    fn mouse_reports_use_sgr_or_x10() {
+        use super::mouse_report;
+        assert_eq!(
+            mouse_report(0, 4, 2, true, true),
+            Some(b"\x1b[<0;5;3M".to_vec())
+        );
+        assert_eq!(
+            mouse_report(0, 4, 2, false, true),
+            Some(b"\x1b[<0;5;3m".to_vec())
+        );
+        assert_eq!(
+            mouse_report(65, 0, 0, true, true),
+            Some(b"\x1b[<65;1;1M".to_vec())
+        );
+        assert_eq!(
+            mouse_report(0, 4, 2, true, false),
+            Some(vec![0x1b, b'[', b'M', 32, 37, 35])
+        );
+        assert_eq!(
+            mouse_report(2, 4, 2, false, false),
+            Some(vec![0x1b, b'[', b'M', 35, 37, 35])
+        );
+        assert_eq!(mouse_report(0, 300, 0, true, false), None);
     }
 
     #[test]
