@@ -9,6 +9,10 @@ pub const ANSI: [u32; 16] = [
     0x292929, 0xD22D1E, 0x1CA05A, 0xE5A01A, 0x1458B8, 0xA43787, 0x4D9989, 0xFFFFFF,
 ];
 
+pub const ICON_CODE: u32 = 0x7B95B6;
+pub const ICON_IMAGE: u32 = 0xA882AA;
+pub const ICON_SHEET: u32 = 0x7BB0B4;
+
 const BG: u32 = 0x1D2022;
 const FG: u32 = 0xE4EEF5;
 const ACCENT: u32 = 0x6C96B4;
