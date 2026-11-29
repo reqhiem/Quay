@@ -170,7 +170,7 @@ pub(super) struct SshFormClosed {
 
 /// Inline "add SSH location" form, shown at the end of its project.
 pub(super) struct AddSshForm {
-    project: String,
+    title: String,
     existing: Vec<Location>,
     aliases: Vec<String>,
     host: Entity<InputState>,
@@ -183,7 +183,7 @@ impl EventEmitter<SshFormClosed> for AddSshForm {}
 
 impl AddSshForm {
     pub(super) fn new(
-        project: String,
+        title: String,
         existing: Vec<Location>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -209,7 +209,7 @@ impl AddSshForm {
             _ => {}
         });
         Self {
-            project,
+            title,
             existing,
             aliases: crate::project::ssh_aliases(),
             host,
@@ -279,7 +279,7 @@ impl Render for AddSshForm {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .truncate()
-                    .child(format!("Add SSH location to {}", self.project)),
+                    .child(self.title.clone()),
             )
             .child(
                 v_flex()

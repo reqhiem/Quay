@@ -42,7 +42,8 @@ actions!(
         ClosePane,
         ToggleSidebar,
         ToggleFiles,
-        EndTeam
+        EndTeam,
+        AddLocalFolder
     ]
 );
 
@@ -61,6 +62,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-f", ToggleFiles, None),
         KeyBinding::new("ctrl-enter", EndTeam, None),
+        // Only with no projects: elsewhere ^O belongs to the terminal and the editor.
+        KeyBinding::new("ctrl-o", AddLocalFolder, Some("NoProjects")),
     ]);
 }
 
@@ -152,11 +155,13 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title_bar = self.title_bar(window, cx);
+        let has_projects = self.sidebar.read(cx).has_projects();
         let content = match (self.active_tab(), &self.current) {
             (Some(Tab::Panes(tab)), _) => self.render_layout(tab, &tab.layout, window, cx),
             (Some(Tab::File(tab)), _) => tab.view.clone().into_any_element(),
             (None, Some(worktree)) => self.no_tabs(worktree, cx).into_any_element(),
-            (None, None) => self.no_selection(cx).into_any_element(),
+            (None, None) if has_projects => self.no_selection(cx).into_any_element(),
+            (None, None) => self.no_projects(cx).into_any_element(),
         };
         let no_tab = self.active_tab().is_none();
         let theme = cx.theme();
@@ -164,6 +169,7 @@ impl Render for Workspace {
             // Only while no tab can hold focus: a tracked root would take every click that
             // lands outside a focusable child, a pane's header included.
             .when(no_tab, |root| root.track_focus(&self.focus))
+            .when(!has_projects, |root| root.key_context("NoProjects"))
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -183,6 +189,10 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ToggleFiles, window, cx| this.toggle_files(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &AddLocalFolder, _, cx| {
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.add_project(cx))
+            }))
             .child(title_bar)
             .child(
                 h_flex()

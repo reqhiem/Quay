@@ -156,7 +156,7 @@ impl Render for ProjectsSidebar {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             // Don't also toggle the project row underneath.
                             cx.stop_propagation();
-                            this.add_ssh_location(p, window, cx)
+                            this.add_ssh_location(Some(p), window, cx)
                         })),
                 )
                 .into_any_element(),
@@ -315,9 +315,23 @@ impl Render for ProjectsSidebar {
                     rows.push(form.clone().into_any_element());
                 }
             }
-            if let Some((_, form)) = self.adding_ssh.as_ref().filter(|c| c.0 == p) {
+            if let Some((_, form)) = self.adding_ssh.as_ref().filter(|c| c.0 == Some(p)) {
                 rows.push(form.clone().into_any_element());
             }
+        }
+        if self.projects.is_empty() {
+            rows.push(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("No projects yet")
+                    .into_any_element(),
+            );
+        }
+        if let Some((_, form)) = self.adding_ssh.as_ref().filter(|c| c.0.is_none()) {
+            rows.push(form.clone().into_any_element());
         }
 
         v_flex()

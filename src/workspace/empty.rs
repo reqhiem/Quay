@@ -33,6 +33,59 @@ impl Workspace {
             )
     }
 
+    /// Figma 05: the first launch, before any project.
+    pub(super) fn no_projects(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        centred().child(
+            v_flex()
+                .w(rems(27.5))
+                .gap_3()
+                .child(
+                    Icon::new(IconName::FolderPlus)
+                        .size_7()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_xl()
+                        .font_semibold()
+                        .child("Add your first project"),
+                )
+                .child(div().text_sm().text_color(theme.muted_foreground).child(
+                    "A project groups one or more locations: a folder on this machine or a \
+                         path on an SSH host. Each location lists its git worktrees and the \
+                         agents running in them.",
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("add-local-folder")
+                                .primary()
+                                .label("Add local folder")
+                                .children(shortcut("ctrl-o"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sidebar
+                                        .update(cx, |sidebar, cx| sidebar.add_project(cx))
+                                })),
+                        )
+                        .child(
+                            Button::new("add-ssh-location")
+                                .outline()
+                                .label("Add SSH location")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    // The form opens in the sidebar.
+                                    this.sidebar_open = true;
+                                    this.sidebar.update(cx, |sidebar, cx| {
+                                        sidebar.add_ssh_location(None, window, cx)
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+    }
+
     /// Figma 10: projects exist, but no worktree is selected.
     pub(super) fn no_selection(&self, cx: &Context<Self>) -> Div {
         centred()

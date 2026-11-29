@@ -63,8 +63,8 @@ pub struct ProjectsSidebar {
     selected: Option<Location>,
     /// The open "new worktree" form with the (project, location) it belongs to.
     creating: Option<(usize, usize, Entity<NewWorktreeForm>)>,
-    /// The open "add SSH location" form with the project it belongs to.
-    adding_ssh: Option<(usize, Entity<AddSshForm>)>,
+    /// The open "add SSH location" form with the project it belongs to; `None` makes a new one.
+    adding_ssh: Option<(Option<usize>, Entity<AddSshForm>)>,
     agents: Vec<(PathBuf, Agent)>,
     /// Takes focus when a form closes, so app shortcuts keep working.
     focus: FocusHandle,
@@ -107,8 +107,12 @@ impl ProjectsSidebar {
         }
     }
 
+    pub fn has_projects(&self) -> bool {
+        !self.projects.is_empty()
+    }
+
     /// Asks for a folder and adds it as a project with one local location.
-    fn add_project(&mut self, cx: &mut Context<Self>) {
+    pub fn add_project(&mut self, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -271,15 +275,26 @@ impl ProjectsSidebar {
         cx.notify();
     }
 
-    fn add_ssh_location(&mut self, p: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let project = &mut self.projects[p];
-        project.expanded = true;
-        let existing = project
-            .locations
-            .iter()
-            .map(|l| l.location.clone())
-            .collect();
-        let form = cx.new(|cx| AddSshForm::new(project.name.clone(), existing, window, cx));
+    /// Opens the SSH form for project `p`, or for a new project named after the remote folder.
+    pub fn add_ssh_location(
+        &mut self,
+        p: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (title, existing) = match p.map(|p| &mut self.projects[p]) {
+            Some(project) => {
+                project.expanded = true;
+                let existing = project
+                    .locations
+                    .iter()
+                    .map(|l| l.location.clone())
+                    .collect();
+                (format!("Add SSH location to {}", project.name), existing)
+            }
+            None => ("Add SSH location".to_owned(), Vec::new()),
+        };
+        let form = cx.new(|cx| AddSshForm::new(title, existing, window, cx));
         cx.subscribe_in(
             &form,
             window,
@@ -287,14 +302,30 @@ impl ProjectsSidebar {
                 this.adding_ssh = None;
                 // The form's input is gone; without this nothing holds focus and shortcuts go dead.
                 this.focus.focus(window, cx);
-                if let Some(location) = event.added.clone() {
-                    let project = &mut this.projects[p];
-                    project.locations.push(LocationState {
-                        location,
-                        worktrees: Load::Loading,
-                    });
-                    this.load(p, this.projects[p].locations.len() - 1, cx);
-                    this.save(cx);
+                match (event.added.clone(), p) {
+                    (Some(location), Some(p)) => {
+                        this.projects[p].locations.push(LocationState {
+                            location,
+                            worktrees: Load::Loading,
+                        });
+                        this.load(p, this.projects[p].locations.len() - 1, cx);
+                        this.save(cx);
+                    }
+                    (Some(location), None) => {
+                        let name = location.path.file_name().map_or_else(
+                            || host_name(&location.host),
+                            |n| n.to_string_lossy().into_owned(),
+                        );
+                        this.push_project(
+                            Project {
+                                name,
+                                locations: vec![location],
+                            },
+                            cx,
+                        );
+                        this.save(cx);
+                    }
+                    (None, _) => {}
                 }
                 cx.notify();
             },
