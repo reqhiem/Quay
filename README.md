@@ -10,6 +10,15 @@ Download the `.deb` from [Releases](https://github.com/reqhiem/Quoy/releases) (x
 sudo apt install ./quay-*-x86_64-linux.deb
 ```
 
+From the tarball, put `quay` on your `PATH` and install the launcher and icon so docks and alt-tab show the Quay icon (Wayland reads it only from an installed `.desktop` file; X11 shows it either way):
+
+```sh
+install -Dm755 quay ~/.local/bin/quay
+install -Dm644 quay.desktop ~/.local/share/applications/quay.desktop
+install -Dm644 quay.svg ~/.local/share/icons/hicolor/scalable/apps/quay.svg
+install -Dm644 quay-512.png ~/.local/share/icons/hicolor/512x512/apps/quay.png
+```
+
 Optional: `tmux` for Claude Code Teams.
 
 ## Build
