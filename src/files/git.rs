@@ -4,7 +4,7 @@ use std::path::Path;
 use gpui_kit::component::tree::TreeItem;
 use gpui_kit::*;
 
-use super::{Change, Snapshot};
+use super::{Change, Kind, Snapshot};
 use crate::project::{Host, Location};
 use crate::worktree;
 
@@ -283,6 +283,33 @@ pub(super) fn parse_branch(line: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// One side of a porcelain `XY` pair: its letter and what it means there.
+fn side(letter: char, index: bool) -> Option<(char, Kind)> {
+    let kind = match letter {
+        ' ' => return None,
+        'A' => Kind::Added,
+        'R' | 'C' => Kind::Renamed,
+        'D' => Kind::Deleted,
+        _ if index => Kind::Staged,
+        _ => Kind::Modified,
+    };
+    Some((letter, kind))
+}
+
+/// The change shown on every changed file, and on each folder above it: the strongest below.
+pub(super) fn marks(changes: &[Change]) -> HashMap<String, Kind> {
+    let mut marks: HashMap<String, Kind> = HashMap::new();
+    for change in changes {
+        let mut at = Some(change.path.as_str());
+        while let Some(path) = at {
+            let kind = marks.entry(path.to_owned()).or_insert(change.kind);
+            *kind = (*kind).max(change.kind);
+            at = path.rsplit_once('/').map(|(dir, _)| dir);
+        }
+    }
+    marks
+}
+
 /// Parses `git status --porcelain=v1 -z -b`.
 pub(super) fn parse_status(out: &str) -> (Option<String>, Vec<Change>) {
     let mut branch = None;
@@ -297,20 +324,24 @@ pub(super) fn parse_status(out: &str) -> (Option<String>, Vec<Change>) {
             continue;
         };
         let (x, y) = (xy.as_bytes()[0] as char, xy.as_bytes()[1] as char);
-        let status = if xy == "??" {
-            '?'
+        let (status, kind) = if xy == "??" {
+            ('?', Kind::Untracked)
         } else if xy.contains('U') || matches!(xy, "AA" | "DD") {
-            'U'
-        } else if y != ' ' {
-            y
+            ('U', Kind::Conflict)
         } else {
-            x
+            // Changed on both sides, the stronger one shows (`MM` is a worktree `M`).
+            [side(x, true), side(y, false)]
+                .into_iter()
+                .flatten()
+                .max_by_key(|&(_, kind)| kind)
+                .unwrap_or(('M', Kind::Modified))
         };
         if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
             fields.next(); // the original path of a rename or copy
         }
         changes.push(Change {
             status,
+            kind,
             path: path.to_owned(),
         });
     }

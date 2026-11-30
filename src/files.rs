@@ -53,10 +53,24 @@ pub struct FileRequest {
 /// activated, whichever worktree is selected: open files check themselves against the disk.
 pub struct Tick;
 
+/// What a file's change looks like, weakest first: a folder shows the strongest below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Untracked,
+    Added,
+    Renamed,
+    /// A modification in the index only.
+    Staged,
+    Modified,
+    Deleted,
+    Conflict,
+}
+
 #[derive(Debug, PartialEq)]
 struct Change {
     /// M modified, A added, D deleted, R renamed, ? untracked, U unmerged.
     status: char,
+    kind: Kind,
     path: String,
 }
 
@@ -101,6 +115,8 @@ pub struct FilesPanel {
     show_ignored: bool,
     changes: Vec<Change>,
     letters: Rc<HashMap<String, char>>,
+    /// Tree id (file or folder) to the change shown on it.
+    marks: Rc<HashMap<String, Kind>>,
     /// Open folders, kept across reloads since a reload rebuilds the tree.
     expanded: HashSet<SharedString>,
     changes_open: bool,
@@ -164,6 +180,7 @@ impl FilesPanel {
             show_ignored: false,
             changes: Vec::new(),
             letters: Rc::default(),
+            marks: Rc::default(),
             expanded: HashSet::new(),
             changes_open: true,
             revealed: None,
@@ -477,6 +494,7 @@ impl FilesPanel {
                     self.ignored_dirs = s.ignored_dirs;
                     self.rebuild_tree(cx);
                 }
+                self.marks = Rc::new(marks(&s.changes));
                 self.letters = Rc::new(
                     s.changes
                         .iter()
@@ -546,12 +564,16 @@ pub fn icon_color(icon: IconName, cx: &App) -> Hsla {
     }
 }
 
-fn status_color(status: char, cx: &App) -> Hsla {
+/// Worktree-side changes are warm, index-side ones cool, so staged and unstaged `M` differ.
+fn status_color(kind: Kind, cx: &App) -> Hsla {
     let theme = cx.theme();
-    match status {
-        'A' | '?' => theme.success,
-        'D' | 'U' => theme.danger,
-        _ => theme.warning,
+    match kind {
+        Kind::Untracked => theme.success,
+        Kind::Added => gpui_kit::rgb(theme::ANSI[10]).into(),
+        Kind::Renamed => theme.info,
+        Kind::Staged => gpui_kit::rgb(theme::ANSI[6]).into(),
+        Kind::Modified => theme.warning,
+        Kind::Deleted | Kind::Conflict => theme.danger,
     }
 }
 impl Render for FilesPanel {
@@ -583,6 +605,7 @@ impl Render for FilesPanel {
                 .into_any_element(),
             Load::Loaded => {
                 let letters = self.letters.clone();
+                let marks = self.marks.clone();
                 let dimmed = self.dimmed.clone();
                 let mono = mono.clone();
                 let panel = cx.weak_entity();
@@ -606,10 +629,21 @@ impl Render for FilesPanel {
                         IconName::ChevronRight
                     };
                     let icon = icon_for(&item.label, entry.is_folder(), entry.is_expanded());
+                    let kind = marks
+                        .get(&*item.id)
+                        .copied()
+                        .filter(|_| !is_dimmed && !is_placeholder);
+                    let conflict = kind == Some(Kind::Conflict);
                     let text_color = if is_dimmed || is_placeholder {
                         theme.muted_foreground
                     } else {
-                        theme.sidebar_foreground
+                        kind.map_or(theme.sidebar_foreground, |k| status_color(k, cx))
+                    };
+                    // Files keep their letter; a folder's status is aggregated, so it gets a dot.
+                    let marker = if entry.is_folder() {
+                        kind.map(|_| '\u{25CF}')
+                    } else {
+                        letter
                     };
                     let icon_fg = if is_dimmed {
                         theme.muted_foreground
@@ -655,14 +689,18 @@ impl Render for FilesPanel {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
+                                        .when(conflict, |name| {
+                                            name.font_weight(FontWeight::SEMIBOLD)
+                                        })
                                         .child(item.label.clone()),
                                 )
-                                .when_some(letter, |row, c| {
+                                .when_some(marker.zip(kind), |row, (c, kind)| {
                                     row.child(
                                         div()
                                             .text_xs()
                                             .font_family(mono.clone())
-                                            .text_color(status_color(c, cx))
+                                            .text_color(status_color(kind, cx))
+                                            .when(conflict, |m| m.font_weight(FontWeight::BOLD))
                                             .child(c.to_string()),
                                     )
                                 }),
@@ -732,7 +770,10 @@ impl Render for FilesPanel {
                     div()
                         .text_xs()
                         .font_family(mono.clone())
-                        .text_color(status_color(c.status, cx))
+                        .text_color(status_color(c.kind, cx))
+                        .when(c.kind == Kind::Conflict, |m| {
+                            m.font_weight(FontWeight::BOLD)
+                        })
                         .child(c.status.to_string()),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(c.path.clone()))
@@ -860,7 +901,7 @@ mod git;
 mod menu;
 pub mod ops;
 mod watch;
-use git::{DirEntries, list_dir, snapshot, tree_items};
+use git::{DirEntries, list_dir, marks, snapshot, tree_items};
 use watch::{Inbox, pending, poke, rewatch, start_watching};
 
 #[cfg(test)]
