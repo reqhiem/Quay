@@ -24,9 +24,8 @@ use gpui_kit::*;
 use workspace::Workspace;
 
 fn main() {
-    // Before gpui starts: it strips XDG_ACTIVATION_TOKEN from the environment.
     let path = instance::socket_path();
-    let listener = match instance::claim(&path, &instance::focus_line()) {
+    let listener = match instance::claim(&path) {
         Ok(Some(listener)) => Some(listener),
         Ok(None) => return,
         Err(e) => {

@@ -1,5 +1,5 @@
 //! Single instance: the first Quay listens on a Unix socket, later ones hand it a request and exit.
-//! One request per line, `command [token]`; unknown commands are ignored.
+//! One request per line, the command name; unknown commands are ignored.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt as _;
@@ -12,9 +12,8 @@ pub enum Command {
 }
 
 impl Command {
-    /// A token after the command is not read: gpui can't use one for a window that is open.
     fn parse(line: &str) -> Option<Self> {
-        match line.split_whitespace().next()? {
+        match line.trim() {
             "focus" => Some(Self::Focus),
             _ => None,
         }
@@ -31,17 +30,9 @@ pub fn socket_path() -> PathBuf {
     }
 }
 
-/// The request line this process sends to a running instance.
-pub fn focus_line() -> String {
-    match std::env::var("XDG_ACTIVATION_TOKEN") {
-        Ok(token) if !token.is_empty() => format!("focus {token}\n"),
-        _ => "focus\n".into(),
-    }
-}
-
-/// Becomes the primary by returning the listener, or sends `line` to the running primary
-/// and returns `None`. A socket nobody listens on is left over from a crash and is replaced.
-pub fn claim(path: &Path, line: &str) -> io::Result<Option<UnixListener>> {
+/// Becomes the primary by returning the listener, or asks the running primary to focus and
+/// returns `None`. A socket nobody listens on is left over from a crash and is replaced.
+pub fn claim(path: &Path) -> io::Result<Option<UnixListener>> {
     match UnixListener::bind(path) {
         Ok(listener) => return Ok(Some(listener)),
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
@@ -50,7 +41,7 @@ pub fn claim(path: &Path, line: &str) -> io::Result<Option<UnixListener>> {
     match UnixStream::connect(path) {
         Ok(mut stream) => {
             stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-            stream.write_all(line.as_bytes())?;
+            stream.write_all(b"focus\n")?;
             Ok(None)
         }
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
@@ -105,7 +96,7 @@ mod tests {
         let replaced = (0..50).any(|_| {
             let _ = std::fs::remove_file(&path);
             drop(UnixListener::bind(&path).unwrap());
-            let replaced = claim(&path, "focus\n").unwrap().is_some();
+            let replaced = claim(&path).unwrap().is_some();
             std::thread::sleep(Duration::from_millis(10));
             replaced
         });
@@ -116,8 +107,8 @@ mod tests {
     #[test]
     fn second_instance_reaches_the_first() {
         let path = socket("live");
-        let listener = claim(&path, "focus\n").unwrap().unwrap();
-        assert!(claim(&path, "focus abc\n").unwrap().is_none());
+        let listener = claim(&path).unwrap().unwrap();
+        assert!(claim(&path).unwrap().is_none());
         let received = serve(listener).recv_blocking();
         assert!(matches!(received, Ok(Command::Focus)));
         std::fs::remove_file(&path).unwrap();
