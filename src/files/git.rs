@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 use gpui_kit::component::tree::TreeItem;
 use gpui_kit::*;
@@ -15,14 +16,17 @@ pub(super) struct DirEntries {
 
 pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapshot, String> {
     let git = |args: &[&str]| worktree::run(location, args).map_err(|e| e.to_string());
-    let status = git(&[
+    let status = match git(&[
         "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "-z",
         "-b",
         "--untracked-files=all",
-    ])?;
+    ]) {
+        Err(e) if e == worktree::NOT_A_REPO => return plain_snapshot(location, show_ignored),
+        status => status?,
+    };
     let (branch, changes) = parse_status(&status);
     let listed = git(&[
         "--no-optional-locks",
@@ -73,6 +77,7 @@ pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapsh
         (Vec::new(), Vec::new())
     };
     Ok(Snapshot {
+        git: true,
         branch,
         files,
         ignored_files,
@@ -80,6 +85,98 @@ pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapsh
         changes,
         skip,
     })
+}
+
+/// Most files a plain folder lists, so a stray home directory can't stall the panel.
+/// ponytail: truncated silently (the remote listing at 4 MB); list folders lazily if that bites.
+const PLAIN_LIMIT: usize = 20_000;
+
+/// Directories a plain folder's listing skips, so the cut-off at [`PLAIN_LIMIT`] isn't arbitrary.
+const HEAVY_DIRS: [&str; 5] = [".git", "node_modules", "target", ".venv", "__pycache__"];
+
+/// A folder that isn't a checkout: every file, no git state. `hidden` includes dotfiles.
+fn plain_snapshot(location: &Location, hidden: bool) -> Result<Snapshot, String> {
+    let mut files = match &location.host {
+        Host::Local => {
+            let mut files = Vec::new();
+            walk(&location.path, "", hidden, &mut files).map_err(|e| e.to_string())?;
+            files
+        }
+        Host::Ssh(dest) => {
+            let path = worktree::remote_path(&location.path.to_string_lossy());
+            let out = worktree::ssh(dest, &find_command(&path, hidden))
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+            }
+            parse_find(&String::from_utf8_lossy(&out.stdout))
+        }
+    };
+    files.sort();
+    Ok(Snapshot {
+        git: false,
+        branch: None,
+        files,
+        ignored_files: Vec::new(),
+        ignored_dirs: Vec::new(),
+        changes: Vec::new(),
+        skip: Vec::new(),
+    })
+}
+
+/// The shell command listing a remote plain folder's files, NUL-separated.
+pub(super) fn find_command(path: &str, hidden: bool) -> String {
+    let heavy = HEAVY_DIRS.map(|d| format!("-name '{d}'")).join(" -o ");
+    let dotfiles = if hidden {
+        ""
+    } else {
+        "! -name . -name '.*' -prune -o"
+    };
+    format!(
+        r"cd {path} && find . {dotfiles} -type d \( {heavy} \) -prune -o \( -type f -o -type l \) -print0 | head -c 4000000"
+    )
+}
+
+pub(super) fn parse_find(out: &str) -> Vec<String> {
+    let mut paths: Vec<String> = out
+        .split('\0')
+        .map(|p| p.strip_prefix("./").unwrap_or(p).to_owned())
+        .collect();
+    // The last field is empty, or a path `head` cut short.
+    paths.pop();
+    paths
+}
+
+fn walk(root: &Path, rel: &str, hidden: bool, files: &mut Vec<String>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root.join(rel))? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if files.len() >= PLAIN_LIMIT {
+            break;
+        }
+        if !hidden && name.starts_with('.') {
+            continue;
+        }
+        let is_dir = entry.file_type()?.is_dir();
+        if is_dir && HEAVY_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        if is_dir {
+            // An unreadable subfolder shouldn't hide the rest.
+            let _ = walk(root, &path, hidden, files);
+        } else {
+            files.push(path);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn parse_ignored(out: &str) -> (Vec<String>, Vec<String>) {

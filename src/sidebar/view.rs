@@ -233,6 +233,8 @@ impl Render for ProjectsSidebar {
                     self.selected.as_ref() == Some(loc),
                     self.status.get(loc).map_or(0, |s| s.tabs),
                 );
+                // A folder that isn't a checkout has no worktrees to add.
+                let plain = matches!(&state.worktrees, Load::Loaded(list) if list.is_empty());
                 let location_row = row(format!("location:{loc_id}"), rems(1.25), cx);
                 let location_row = if own {
                     let key = loc.clone();
@@ -267,21 +269,23 @@ impl Render for ProjectsSidebar {
                                 .child(display_path(loc)),
                         )
                         .when(own, |row| row.children(self.status_badges(loc, cx)))
-                        .child(
-                            Button::new(ElementId::from(format!("new-worktree:{loc_id}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .tooltip("New worktree…")
-                                // Until listed, a remote `~/…` location has no real path to
-                                // put the new worktree next to.
-                                .disabled(matches!(state.worktrees, Load::Loading))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    // Don't also select the location row underneath.
-                                    cx.stop_propagation();
-                                    this.new_worktree(p, l, window, cx)
-                                })),
-                        )
+                        .when(!plain, |row| {
+                            row.child(
+                                Button::new(ElementId::from(format!("new-worktree:{loc_id}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .tooltip("New worktree…")
+                                    // Until listed, a remote `~/…` location has no real path to
+                                    // put the new worktree next to.
+                                    .disabled(matches!(state.worktrees, Load::Loading))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        // Don't also select the location row underneath.
+                                        cx.stop_propagation();
+                                        this.new_worktree(p, l, window, cx)
+                                    })),
+                            )
+                        })
                         .context_menu({
                             let sidebar = cx.entity().downgrade();
                             move |menu, _, _| {

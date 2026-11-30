@@ -4,8 +4,13 @@ use std::process::Command;
 
 use crate::project::{Host, Location, Worktree};
 
+/// A folder that isn't a checkout lists as no worktrees: it is its own single worktree.
 pub fn list(location: &Location) -> io::Result<Vec<Worktree>> {
-    run(location, &["worktree", "list", "--porcelain"]).map(|out| parse(&out))
+    match run(location, &["worktree", "list", "--porcelain"]) {
+        Ok(out) => Ok(parse(&out)),
+        Err(e) if e.to_string() == NOT_A_REPO => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Checks out `branch` into `path` if the branch exists, otherwise creates it from HEAD.
@@ -61,7 +66,10 @@ pub(crate) fn run(location: &Location, args: &[&str]) -> io::Result<String> {
     match &location.host {
         Host::Local => {
             cmd = Command::new("git");
-            cmd.arg("-C").arg(&location.path).args(args);
+            cmd.env("LC_ALL", "C")
+                .arg("-C")
+                .arg(&location.path)
+                .args(args);
         }
         Host::Ssh(dest) => {
             cmd = ssh(dest, &remote_command(location, args));
@@ -87,10 +95,12 @@ pub(crate) fn ssh(dest: &str, remote: &str) -> Command {
     cmd
 }
 
+pub(crate) const NOT_A_REPO: &str = "Not a git repository";
+
 /// git's `fatal: not a git repository …` is noise for a plain folder.
 fn friendly(stderr: &str) -> String {
     if stderr.contains("not a git repository") {
-        "Not a git repository".into()
+        NOT_A_REPO.into()
     } else {
         stderr.trim().into()
     }
@@ -99,7 +109,7 @@ fn friendly(stderr: &str) -> String {
 /// The shell command the remote side runs.
 fn remote_command(location: &Location, args: &[&str]) -> String {
     let path = remote_path(&location.path.to_string_lossy());
-    let mut words = vec![quote("git"), quote("-C"), path];
+    let mut words = vec!["LC_ALL=C".to_owned(), quote("git"), quote("-C"), path];
     words.extend(args.iter().map(|a| quote(a)));
     words.join(" ")
 }
@@ -170,6 +180,21 @@ mod tests {
             ("aaa", Some("/r"))
         );
         assert_eq!(wts[1].branch, None);
+    }
+
+    #[test]
+    fn list_should_return_no_worktrees_for_a_folder_that_isnt_a_checkout() {
+        let dir = std::env::temp_dir().join(format!("quay-plain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |path: &Path| Location {
+            host: Host::Local,
+            path: path.to_owned(),
+        };
+        let listed = list(&at(&dir));
+        let missing = list(&at(&dir.join("missing")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(listed.unwrap().is_empty());
+        assert!(missing.is_err());
     }
 
     #[test]
