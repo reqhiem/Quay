@@ -1,6 +1,6 @@
 [package]
 name = "quay"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Rust-native ADE for running CLI coding agents side by side"
