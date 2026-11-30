@@ -66,7 +66,10 @@ pub(crate) fn run(location: &Location, args: &[&str]) -> io::Result<String> {
     match &location.host {
         Host::Local => {
             cmd = Command::new("git");
-            cmd.arg("-C").arg(&location.path).args(args);
+            cmd.env("LC_ALL", "C")
+                .arg("-C")
+                .arg(&location.path)
+                .args(args);
         }
         Host::Ssh(dest) => {
             cmd = ssh(dest, &remote_command(location, args));
@@ -106,7 +109,7 @@ fn friendly(stderr: &str) -> String {
 /// The shell command the remote side runs.
 fn remote_command(location: &Location, args: &[&str]) -> String {
     let path = remote_path(&location.path.to_string_lossy());
-    let mut words = vec![quote("git"), quote("-C"), path];
+    let mut words = vec!["LC_ALL=C".to_owned(), quote("git"), quote("-C"), path];
     words.extend(args.iter().map(|a| quote(a)));
     words.join(" ")
 }
