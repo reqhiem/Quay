@@ -120,11 +120,17 @@ impl Workspace {
             // ponytail: a remote team needs tmux 3.2+ on the host and isn't checked for it.
             Agent::ClaudeTeams => {
                 let command = teams::command(&launch, session);
-                PaneView::Team(cx.new(|cx| TeamsView::new(command, window, cx)))
+                let host = launch.location.host.clone();
+                PaneView::Team(
+                    cx.new(|cx| TeamsView::new(command, window, cx).with_image_host(host)),
+                )
             }
-            _ => PaneView::Terminal(
-                cx.new(|cx| TerminalView::new(launch.cwd(), launch.command(session), window, cx)),
-            ),
+            _ => PaneView::Terminal(cx.new(|cx| {
+                // A shell's Ctrl+V is its own (quoted insert), so images go to agents only.
+                let host = (launch.agent != Agent::Shell).then(|| launch.location.host.clone());
+                TerminalView::new(launch.cwd(), launch.command(session), window, cx)
+                    .with_image_host(host)
+            })),
         };
         let handle = view.focus_handle(cx);
         let focus = cx.on_focus_in(&handle, window, move |this, window, cx| {
