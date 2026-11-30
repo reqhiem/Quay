@@ -7,7 +7,8 @@ use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
 
 use super::git::{
-    DirEntries, list_dir, parse_branch, parse_ignored, parse_ls, parse_status, snapshot, tree_items,
+    DirEntries, find_command, list_dir, parse_branch, parse_find, parse_ignored, parse_ls,
+    parse_status, snapshot, tree_items,
 };
 use super::watch::relevant;
 use crate::project::{Host, Location};
@@ -242,6 +243,18 @@ fn snapshot_lists_a_folder_that_isnt_a_checkout() {
         snapshot(&loc, true).unwrap().files,
         [".env", "a.md", "notes/.drafts/c.md", "notes/b.md"]
     );
+
+    // the command ssh would send, run through a local shell
+    for hidden in [false, true] {
+        let cmd = find_command(
+            &crate::worktree::remote_path(&dir.to_string_lossy()),
+            hidden,
+        );
+        let out = Command::new("sh").args(["-c", &cmd]).output().unwrap();
+        let mut remote = parse_find(&String::from_utf8_lossy(&out.stdout));
+        remote.sort();
+        assert_eq!(remote, snapshot(&loc, hidden).unwrap().files);
+    }
 
     // `git init` later turns it into a checkout on the next read.
     let mut init = Command::new("git");

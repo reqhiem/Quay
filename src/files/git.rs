@@ -88,6 +88,7 @@ pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapsh
 }
 
 /// Most files a plain folder lists, so a stray home directory can't stall the panel.
+/// ponytail: truncated silently (the remote listing at 4 MB); list folders lazily if that bites.
 const PLAIN_LIMIT: usize = 20_000;
 
 /// A folder that isn't a checkout: every file, no git state. `hidden` includes dotfiles.
@@ -99,27 +100,14 @@ fn plain_snapshot(location: &Location, hidden: bool) -> Result<Snapshot, String>
             files
         }
         Host::Ssh(dest) => {
-            let find = if hidden {
-                r"\( -type f -o -type l \) -print0"
-            } else {
-                r"! -name . -name '.*' -prune -o \( -type f -o -type l \) -print0"
-            };
             let path = worktree::remote_path(&location.path.to_string_lossy());
-            let cmd = format!("cd {path} && find . {find} | head -c 4000000");
-            let out = worktree::ssh(dest, &cmd)
+            let out = worktree::ssh(dest, &find_command(&path, hidden))
                 .output()
                 .map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
             }
-            // `head` may have cut the last path short.
-            let mut paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                .split('\0')
-                .map(|p| p.strip_prefix("./").unwrap_or(p).to_owned())
-                .collect();
-            paths.pop();
-            paths.retain(|p| !p.is_empty());
-            paths
+            parse_find(&String::from_utf8_lossy(&out.stdout))
         }
     };
     files.sort();
@@ -132,6 +120,26 @@ fn plain_snapshot(location: &Location, hidden: bool) -> Result<Snapshot, String>
         changes: Vec::new(),
         skip: Vec::new(),
     })
+}
+
+/// The shell command listing a remote plain folder's files, NUL-separated.
+pub(super) fn find_command(path: &str, hidden: bool) -> String {
+    let find = if hidden {
+        r"\( -type f -o -type l \) -print0"
+    } else {
+        r"! -name . -name '.*' -prune -o \( -type f -o -type l \) -print0"
+    };
+    format!("cd {path} && find . {find} | head -c 4000000")
+}
+
+pub(super) fn parse_find(out: &str) -> Vec<String> {
+    let mut paths: Vec<String> = out
+        .split('\0')
+        .map(|p| p.strip_prefix("./").unwrap_or(p).to_owned())
+        .collect();
+    // The last field is empty, or a path `head` cut short.
+    paths.pop();
+    paths
 }
 
 fn walk(root: &Path, rel: &str, hidden: bool, files: &mut Vec<String>) -> std::io::Result<()> {
