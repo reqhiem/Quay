@@ -87,6 +87,24 @@ pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapsh
     })
 }
 
+/// Repo-relative directories whose changes the watcher ignores and doesn't watch: ignored ones
+/// and nested repos. Empty outside a checkout.
+pub(super) fn skip_dirs(location: &Location) -> Vec<String> {
+    let ls = |args: &[&str]| {
+        let mut all = vec!["--no-optional-locks", "ls-files", "-z"];
+        all.extend(args);
+        worktree::run(location, &all).unwrap_or_default()
+    };
+    let nested = ls(&["--cached", "--others", "--exclude-standard"]);
+    let ignored = ls(&["--others", "--ignored", "--exclude-standard", "--directory"]);
+    nested
+        .split('\0')
+        .chain(ignored.split('\0'))
+        .filter(|p| p.ends_with('/'))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Most files a plain folder lists, so a stray home directory can't stall the panel.
 /// ponytail: truncated silently (the remote listing at 4 MB); list folders lazily if that bites.
 const PLAIN_LIMIT: usize = 20_000;

@@ -10,7 +10,7 @@ use super::git::{
     DirEntries, find_command, list_dir, parse_branch, parse_find, parse_ignored, parse_ls,
     parse_status, snapshot, tree_items,
 };
-use super::watch::relevant;
+use super::watch::{Inbox, on_event, relevant, rewatch, start_watching, watch_tree};
 use crate::project::{Host, Location};
 
 #[test]
@@ -264,5 +264,110 @@ fn snapshot_lists_a_folder_that_isnt_a_checkout() {
     assert!(init.status().unwrap().success());
     assert!(snapshot(&loc, false).unwrap().git);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn event(kind: notify::EventKind, path: &str) -> notify::Result<notify::Event> {
+    Ok(notify::Event::new(kind).add_path(path.into()))
+}
+
+fn inbox_after(
+    event: notify::Result<notify::Event>,
+    skip: &[PathBuf],
+) -> std::sync::Arc<std::sync::Mutex<Inbox>> {
+    let inbox = std::sync::Arc::default();
+    on_event(
+        event,
+        Path::new("/w/app"),
+        &std::sync::Mutex::new(skip.to_vec()),
+        &inbox,
+    );
+    inbox
+}
+
+#[test]
+fn events_in_skipped_dirs_and_reads_wake_nothing() {
+    let skip = [PathBuf::from("/w/app/target")];
+    let write = notify::EventKind::Modify(notify::event::ModifyKind::Any);
+    assert!(
+        !inbox_after(event(write, "/w/app/target/debug/quay"), &skip)
+            .lock()
+            .unwrap()
+            .pending
+    );
+    let read = notify::EventKind::Access(notify::event::AccessKind::Any);
+    assert!(
+        !inbox_after(event(read, "/w/app/src/main.rs"), &skip)
+            .lock()
+            .unwrap()
+            .pending
+    );
+    assert!(
+        inbox_after(event(write, "/w/app/src/main.rs"), &skip)
+            .lock()
+            .unwrap()
+            .pending
+    );
+}
+
+#[test]
+fn lost_events_ask_for_a_rescan() {
+    let flagged =
+        notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+    for lost in [Ok(flagged), Err(notify::Error::generic("overflow"))] {
+        let inbox = inbox_after(lost, &[]);
+        let inbox = inbox.lock().unwrap();
+        assert!(inbox.pending && inbox.rescan);
+    }
+}
+
+#[test]
+fn watch_tree_skips_ignored_dirs_and_git_objects() {
+    let dir = std::env::temp_dir().join(format!("quay-watch-tree-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for sub in [
+        "src/a",
+        "target/debug/deps",
+        ".git/objects/ab",
+        ".git/refs/heads",
+    ] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let mut seen = Vec::new();
+    watch_tree(&dir, &[dir.join("target")], &mut |d| {
+        seen.push(d.strip_prefix(&dir).unwrap().to_owned());
+        Ok(())
+    })
+    .unwrap();
+    seen.sort();
+    let want = ["", ".git", ".git/refs", ".git/refs/heads", "src", "src/a"];
+    assert_eq!(seen, want.map(PathBuf::from));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_folder_created_later_is_watched_and_its_files_noticed() {
+    let dir = std::env::temp_dir().join(format!("quay-watch-live-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let inbox = std::sync::Arc::<std::sync::Mutex<Inbox>>::default();
+    let skip = std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default();
+    let watcher = start_watching(&dir, inbox.clone(), skip.clone()).unwrap();
+    let wait = |until: &dyn Fn(&Inbox) -> bool| {
+        for _ in 0..40 {
+            if until(&inbox.lock().unwrap()) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    };
+
+    fs::create_dir_all(dir.join("new/nested")).unwrap();
+    assert!(wait(&|i| i.new_dirs.iter().any(|d| d.ends_with("new"))));
+    rewatch(&watcher, &dir, &inbox, &skip).unwrap();
+    inbox.lock().unwrap().pending = false;
+    fs::write(dir.join("new/nested/f.txt"), "x").unwrap();
+    assert!(wait(&|i| i.pending));
     let _ = fs::remove_dir_all(&dir);
 }
