@@ -582,7 +582,7 @@ impl Render for ProjectsSidebar {
         v_flex()
             .id("projects")
             .track_focus(&self.focus)
-            .w(rems(17.5))
+            .w(WIDTH)
             .h_full()
             .flex_shrink_0()
             .p_2()

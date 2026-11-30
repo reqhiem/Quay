@@ -1,5 +1,9 @@
 use super::*;
 use crate::files::{icon_color, icon_for};
+use crate::sidebar;
+
+/// TitleBar's start padding; the controls take it off the sidebar width to end at its edge.
+const INSET: Rems = rems(0.5);
 
 impl Workspace {
     /// Tab `ix` of the selected worktree.
@@ -136,7 +140,7 @@ impl Workspace {
             }))
             // gpui-kit's bar is 34px with a gradient and 12px inset; Figma's is a flat 32px with 8px.
             .h_8()
-            .pl_2()
+            .pl(INSET)
             .bg(theme.title_bar)
             .child(
                 // Absolute so the tabs' width can't push TitleBar's non-shrinking bar, and the
@@ -144,60 +148,67 @@ impl Workspace {
                 // ponytail: no tab scrolling, so with very many tabs the last ones are cut off.
                 h_flex()
                     .absolute()
+                    .top_0()
+                    .left_0()
                     .size_full()
-                    .gap_0p5()
-                    // Full-colour mark: Icon would tint it as a mask.
-                    .child(img("icons/app/quay.svg").size(rems(1.125)).flex_shrink_0())
                     .child(
-                        icon_button("menu", IconName::Ellipsis)
-                            .ml_2()
-                            .tooltip("More actions")
-                            .dropdown_menu(move |menu, _, _| {
-                                menu.action_context(pane.clone())
-                                    .menu("New tab", Box::new(NewTab))
-                                    .menu("Split right", Box::new(SplitRight))
-                                    .menu("Split down", Box::new(SplitDown))
-                                    .separator()
-                                    .menu("Close pane", Box::new(ClosePane))
-                            }),
-                    )
-                    .child(
-                        icon_button("toggle-sidebar", IconName::PanelLeft)
-                            .tooltip_with_action(
-                                if self.sidebar_open {
-                                    "Hide sidebar"
-                                } else {
-                                    "Show sidebar"
-                                },
-                                &ToggleSidebar,
-                                None,
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_0p5()
+                            .when(self.sidebar_open, |group| group.w(sidebar::WIDTH - INSET))
+                            // Full-colour mark: Icon would tint it as a mask.
+                            .child(img("icons/app/quay.svg").size(rems(1.125)).flex_shrink_0())
+                            .child(
+                                icon_button("menu", IconName::Ellipsis)
+                                    .ml_2()
+                                    .tooltip("More actions")
+                                    .dropdown_menu(move |menu, _, _| {
+                                        menu.action_context(pane.clone())
+                                            .menu("New tab", Box::new(NewTab))
+                                            .menu("Split right", Box::new(SplitRight))
+                                            .menu("Split down", Box::new(SplitDown))
+                                            .separator()
+                                            .menu("Close pane", Box::new(ClosePane))
+                                    }),
                             )
-                            .selected(self.sidebar_open)
-                            .when(self.sidebar_open, |button| button.bg(toggled))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
-                            ),
-                    )
-                    .child(
-                        icon_button("go-back", IconName::ArrowLeft)
-                            .ml_2()
-                            .tooltip("Back")
-                            .disabled(!can_back)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.navigate(true, window, cx)),
-                            ),
-                    )
-                    .child(
-                        icon_button("go-forward", IconName::ArrowRight)
-                            .tooltip("Forward")
-                            .disabled(!can_forward)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.navigate(false, window, cx)),
+                            .child(
+                                icon_button("toggle-sidebar", IconName::PanelLeft)
+                                    .tooltip_with_action(
+                                        if self.sidebar_open {
+                                            "Hide sidebar"
+                                        } else {
+                                            "Show sidebar"
+                                        },
+                                        &ToggleSidebar,
+                                        None,
+                                    )
+                                    .selected(self.sidebar_open)
+                                    .when(self.sidebar_open, |button| button.bg(toggled))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_sidebar(window, cx)
+                                    })),
+                            )
+                            .child(
+                                icon_button("go-back", IconName::ArrowLeft)
+                                    .ml_2()
+                                    .tooltip("Back")
+                                    .disabled(!can_back)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate(true, window, cx)
+                                    })),
+                            )
+                            .child(
+                                icon_button("go-forward", IconName::ArrowRight)
+                                    .tooltip("Forward")
+                                    .disabled(!can_forward)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate(false, window, cx)
+                                    })),
                             ),
                     )
                     .child(
                         h_flex()
-                            .ml_2()
+                            .when(!self.sidebar_open, |tabs| tabs.ml_2p5())
                             .h_full()
                             .min_w_0()
                             .overflow_hidden()
@@ -205,6 +216,7 @@ impl Workspace {
                     )
                     .child(
                         icon_button("new-tab", IconName::Plus)
+                            .ml_0p5()
                             .tooltip_with_action("New tab", &NewTab, None)
                             .disabled(no_worktree)
                             .on_click(
