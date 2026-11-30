@@ -60,10 +60,11 @@ pub(super) fn relevant(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
         || path.file_name().is_some_and(|n| n == "FETCH_HEAD"))
 }
 
-/// Watches the worktree (a folder that isn't a checkout has no git dirs), plus the git dirs of
-/// a linked worktree that live outside it. Events
-/// under `skip` are dropped, not their watches; every snapshot refreshes that list, so a
-/// `target/` created later is skipped after the first refresh it causes.
+/// Watches the worktree, plus the git dirs of a linked worktree that live outside it. A folder
+/// that isn't a checkout (a home folder, say) only has its top level watched: a recursive watch
+/// would be unbounded and every event rewalks it. Events under `skip` are dropped, not their
+/// watches; every snapshot refreshes that list, so a `target/` created later is skipped after
+/// the first refresh it causes.
 pub(super) fn start_watching(
     root: &Path,
     inbox: Arc<Mutex<Inbox>>,
@@ -106,7 +107,12 @@ pub(super) fn start_watching(
             .watch(path, mode)
             .map_err(|e| format!("{}: {e}", path.display()))
     };
-    watch(&mut watcher, root, RecursiveMode::Recursive)?;
+    let mode = if git_dir.is_some() {
+        RecursiveMode::Recursive
+    } else {
+        RecursiveMode::NonRecursive
+    };
+    watch(&mut watcher, root, mode)?;
     for (dir, mode) in [
         (git_dir, RecursiveMode::NonRecursive),
         (common_dir.map(|d| d.join("refs")), RecursiveMode::Recursive),

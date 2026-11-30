@@ -231,6 +231,8 @@ fn snapshot_lists_a_folder_that_isnt_a_checkout() {
     fs::write(dir.join(".env"), "").unwrap();
     fs::write(dir.join("notes/b.md"), "").unwrap();
     fs::write(dir.join("notes/.drafts/c.md"), "").unwrap();
+    fs::create_dir_all(dir.join("notes/node_modules")).unwrap();
+    fs::write(dir.join("notes/node_modules/x.js"), "").unwrap();
     let loc = Location {
         host: Host::Local,
         path: dir.clone(),

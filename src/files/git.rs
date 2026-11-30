@@ -91,6 +91,9 @@ pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapsh
 /// ponytail: truncated silently (the remote listing at 4 MB); list folders lazily if that bites.
 const PLAIN_LIMIT: usize = 20_000;
 
+/// Directories a plain folder's listing skips, so the cut-off at [`PLAIN_LIMIT`] isn't arbitrary.
+const HEAVY_DIRS: [&str; 5] = [".git", "node_modules", "target", ".venv", "__pycache__"];
+
 /// A folder that isn't a checkout: every file, no git state. `hidden` includes dotfiles.
 fn plain_snapshot(location: &Location, hidden: bool) -> Result<Snapshot, String> {
     let mut files = match &location.host {
@@ -124,12 +127,15 @@ fn plain_snapshot(location: &Location, hidden: bool) -> Result<Snapshot, String>
 
 /// The shell command listing a remote plain folder's files, NUL-separated.
 pub(super) fn find_command(path: &str, hidden: bool) -> String {
-    let find = if hidden {
-        r"\( -type f -o -type l \) -print0"
+    let heavy = HEAVY_DIRS.map(|d| format!("-name '{d}'")).join(" -o ");
+    let dotfiles = if hidden {
+        ""
     } else {
-        r"! -name . -name '.*' -prune -o \( -type f -o -type l \) -print0"
+        "! -name . -name '.*' -prune -o"
     };
-    format!("cd {path} && find . {find} | head -c 4000000")
+    format!(
+        r"cd {path} && find . {dotfiles} -type d \( {heavy} \) -prune -o \( -type f -o -type l \) -print0 | head -c 4000000"
+    )
 }
 
 pub(super) fn parse_find(out: &str) -> Vec<String> {
@@ -154,12 +160,16 @@ fn walk(root: &Path, rel: &str, hidden: bool, files: &mut Vec<String>) -> std::i
         if !hidden && name.starts_with('.') {
             continue;
         }
+        let is_dir = entry.file_type()?.is_dir();
+        if is_dir && HEAVY_DIRS.contains(&name.as_str()) {
+            continue;
+        }
         let path = if rel.is_empty() {
             name
         } else {
             format!("{rel}/{name}")
         };
-        if entry.file_type()?.is_dir() {
+        if is_dir {
             // An unreadable subfolder shouldn't hide the rest.
             let _ = walk(root, &path, hidden, files);
         } else {
