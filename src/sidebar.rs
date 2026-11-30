@@ -31,6 +31,7 @@ use crate::worktree;
 mod avatar;
 mod forms;
 mod remove;
+mod rename;
 mod state;
 mod view;
 
@@ -41,6 +42,7 @@ use state::{
 pub use state::{WorktreeSelected, WorktreeStatus};
 
 use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
+use rename::{Rename, Renaming};
 
 pub struct ProjectsSidebar {
     projects: Vec<ProjectState>,
@@ -50,6 +52,8 @@ pub struct ProjectsSidebar {
     /// The open "add SSH location" form with the project it belongs to; `None` makes a new one.
     adding_ssh: Option<(Option<usize>, Entity<AddSshForm>)>,
     status: HashMap<Location, WorktreeStatus>,
+    /// The open inline name editor.
+    renaming: Option<Renaming>,
     /// Takes focus when a form closes, so app shortcuts keep working.
     focus: FocusHandle,
 }
@@ -64,6 +68,7 @@ impl ProjectsSidebar {
             selected: None,
             creating: None,
             adding_ssh: None,
+            renaming: None,
             status: HashMap::new(),
         };
         for project in projects {
@@ -186,6 +191,7 @@ impl ProjectsSidebar {
     /// The only writer of `selected`, so the workspace hears of every change.
     fn select(&mut self, selected: Option<Location>, cx: &mut Context<Self>) {
         if self.selected != selected {
+            self.renaming = None;
             self.selected = selected.clone();
             cx.emit(WorktreeSelected(selected));
             cx.notify();

@@ -92,6 +92,23 @@ pub fn display_name(aliases: &[(Location, String)], folder: &Location) -> String
         .map_or_else(|| folder.folder_name(), |(_, alias)| alias.clone())
 }
 
+/// Gives `folder` the alias `entered`; an empty one, or its folder name, clears the alias.
+pub fn set_alias(aliases: &mut Vec<(Location, String)>, folder: &Location, entered: &str) {
+    let entered = entered.trim();
+    aliases.retain(|(key, _)| key != folder);
+    if !entered.is_empty() && entered != folder.folder_name() {
+        aliases.push((folder.clone(), entered.to_owned()));
+    }
+}
+
+/// A project's name after renaming: `entered`, or the first folder's name when cleared.
+pub fn project_name(entered: &str, first: &Location) -> String {
+    match entered.trim() {
+        "" => first.folder_name(),
+        name => name.to_owned(),
+    }
+}
+
 impl Project {
     /// A project with one local location at `path`, named after its directory.
     pub fn local(path: PathBuf) -> Self {
@@ -329,8 +346,14 @@ mod tests {
         let folder = project.locations[0].clone();
         project.aliases.push((folder.clone(), "prod app".into()));
         save_to(&file, &[project]).unwrap();
-        let loaded: Vec<Project> = load_from(&file);
+        let mut loaded: Vec<Project> = load_from(&file);
         assert_eq!(display_name(&loaded[0].aliases, &folder), "prod app");
+
+        set_alias(&mut loaded[0].aliases, &folder, "");
+        save_to(&file, &loaded).unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("aliases"));
+        let cleared: Vec<Project> = load_from(&file);
+        assert_eq!(display_name(&cleared[0].aliases, &folder), "app");
 
         std::fs::write(
             &file,
@@ -342,6 +365,37 @@ mod tests {
         assert_eq!(display_name(&old[0].aliases, &folder), "app");
         assert!(!file.with_extension("json.bak").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_an_alias_should_restore_the_folder_name() {
+        let folder = at(Host::Local, "/srv/app");
+        let other = at(Host::Ssh("box".into()), "/srv/app");
+        let mut aliases = Vec::new();
+        set_alias(&mut aliases, &folder, "  prod  ");
+        set_alias(&mut aliases, &other, "staging");
+        assert_eq!(display_name(&aliases, &folder), "prod");
+        set_alias(&mut aliases, &folder, "prod 2");
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(display_name(&aliases, &folder), "prod 2");
+        set_alias(&mut aliases, &folder, " ");
+        assert_eq!(display_name(&aliases, &folder), "app");
+        assert_eq!(display_name(&aliases, &other), "staging");
+    }
+
+    #[test]
+    fn an_alias_equal_to_the_folder_name_should_not_be_kept() {
+        let folder = at(Host::Local, "/srv/app");
+        let mut aliases = vec![(folder.clone(), "prod".into())];
+        set_alias(&mut aliases, &folder, "app");
+        assert!(aliases.is_empty());
+    }
+
+    #[test]
+    fn project_name_should_default_to_the_first_folder_when_cleared() {
+        let first = at(Host::Local, "/srv/app");
+        assert_eq!(project_name(" Work ", &first), "Work");
+        assert_eq!(project_name("", &first), "app");
     }
 
     #[test]

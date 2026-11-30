@@ -1,4 +1,5 @@
 use super::*;
+use crate::project::set_alias;
 
 pub(super) struct Removed;
 
@@ -254,20 +255,19 @@ impl ProjectsSidebar {
         if self.creating.as_ref().is_some_and(|c| c.0 == *location) {
             self.creating = None;
         }
-        // The SSH form addresses its project by position, which this may shift.
+        // The SSH form and the name editor address their project by position, which this may shift.
         self.adding_ssh = None;
+        self.renaming = None;
         let state = if self.projects[p].locations.len() == 1 {
             self.projects.remove(p).locations.remove(l)
         } else {
-            self.projects[p].locations.remove(l)
+            let project = &mut self.projects[p];
+            let state = project.locations.remove(l);
+            project.aliases.retain(|(key, _)| !state.owns(key));
+            state
         };
         // Don't stay on a worktree that is no longer listed, or on the location itself.
-        let on_removed = |sel: &Location| {
-            sel.host == state.location.host
-                && (sel.path == state.location.path
-                    || state.known.iter().any(|w| w.path == sel.path))
-        };
-        if self.selected.as_ref().is_some_and(on_removed) {
+        if self.selected.as_ref().is_some_and(|sel| state.owns(sel)) {
             let next = self
                 .projects
                 .iter()
@@ -341,6 +341,8 @@ impl ProjectsSidebar {
         });
         cx.subscribe(&dialog, move |this, _, _: &Removed, cx| {
             if let Some((p, l)) = this.find_location(&listed) {
+                set_alias(&mut this.projects[p].aliases, &selected, "");
+                this.save(cx);
                 let known = &mut this.projects[p].locations[l].known;
                 // A failed reload must not bring the deleted worktree back.
                 known.retain(|w| w.path != selected.path);

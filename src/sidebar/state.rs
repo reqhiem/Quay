@@ -88,6 +88,12 @@ impl LocationState {
         }
     }
 
+    /// Whether `key` is this location or one of its listed worktrees.
+    pub(super) fn owns(&self, key: &Location) -> bool {
+        key.host == self.location.host
+            && (key.path == self.location.path || self.known.iter().any(|w| w.path == key.path))
+    }
+
     /// The worktree rows to show; a failed reload keeps the last listing's.
     pub(super) fn rows(&self) -> &[Worktree] {
         match &self.worktrees {

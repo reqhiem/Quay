@@ -151,6 +151,8 @@ impl ProjectsSidebar {
         let theme = cx.theme();
         let (muted, project) = (theme.muted_foreground, &self.projects[p]);
         let key = project.key();
+        let editor = self.editing(&Rename::Project(p));
+        let sidebar = cx.entity().downgrade();
         let group = SharedString::from(format!("project:{key}"));
         let meta =
             (!project.expanded)
@@ -175,10 +177,25 @@ impl ProjectsSidebar {
         actionable(row, false, cx)
             .role(Role::Button)
             .aria_label(project.name.clone())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.projects[p].expanded ^= true;
-                cx.notify();
-            }))
+            .when(editor.is_none(), |card| {
+                card.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.renaming = None;
+                    this.projects[p].expanded ^= true;
+                    // The first click of a double click already toggled it.
+                    if event.click_count() >= 2 {
+                        this.projects[p].expanded ^= true;
+                        this.start_rename(Rename::Project(p), window, cx);
+                    }
+                    cx.notify();
+                }))
+            })
+            .when(editor.is_some(), |card| {
+                card.on_action(
+                    cx.listener(|this, _: &Escape, window, cx| {
+                        this.finish_rename(false, window, cx)
+                    }),
+                )
+            })
             .child(
                 Icon::new(if project.expanded {
                     IconName::ChevronDown
@@ -189,8 +206,9 @@ impl ProjectsSidebar {
                 .text_color(muted),
             )
             .child(Avatar::new(project.name.clone()))
-            .child(
-                div()
+            .child(match &editor {
+                Some(input) => div().flex_1().min_w_0().child(Input::new(input).small()),
+                None => div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
@@ -198,7 +216,7 @@ impl ProjectsSidebar {
                     .line_height(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(project.name.clone()),
-            )
+            })
             .when_some(meta, |row, (meta, waiting)| {
                 row.child(
                     div()
@@ -226,6 +244,14 @@ impl ProjectsSidebar {
                             })),
                     ),
             )
+            .context_menu(move |menu, _, _| {
+                menu.item(menu_item(
+                    "Rename",
+                    IconName::Pencil,
+                    &sidebar,
+                    move |this, window, cx| this.start_rename(Rename::Project(p), window, cx),
+                ))
+            })
             .into_any_element()
     }
 
@@ -287,9 +313,11 @@ impl ProjectsSidebar {
     ) -> AnyElement {
         let theme = cx.theme();
         let (muted, subtle, danger) = (theme.muted_foreground, rgb(TEXT_SUBTLE), theme.danger);
+        let ring = theme.ring;
         let (project, state) = (&self.projects[p], &self.projects[p].locations[l]);
         let (key, loc) = (folder.key, &state.location);
         let name = display_name(&project.aliases, &key);
+        let editor = self.editing(&Rename::Folder(p, key.clone()));
         let id = format!(
             "{}:{}:{}",
             project.key(),
@@ -353,8 +381,16 @@ impl ProjectsSidebar {
                 .child(div().text_color(subtle).child(tabs.to_string())),
         };
 
+        let hint = h_flex().h(px(18.)).text_xs().text_color(subtle).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child("Enter saves · Esc cancels · empty = folder name"),
+        );
         let selected = self.selected.as_ref() == Some(&key);
         let select = folder.selectable.then(|| key.clone());
+        let (click_key, menu_key) = (key.clone(), key.clone());
         let sidebar = cx.entity().downgrade();
         let plain = matches!(&state.worktrees, Load::Loaded(list) if list.is_empty());
         let loading = matches!(state.worktrees, Load::Loading);
@@ -363,17 +399,30 @@ impl ProjectsSidebar {
         card(id.clone(), selected, cx)
             .role(Role::Button)
             .aria_label(name.clone())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(key) = &select {
-                    this.select(Some(key.clone()), cx);
-                }
-            }))
+            .when(editor.is_none(), |card| {
+                card.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.click_count() >= 2 {
+                        let target = Rename::Folder(p, click_key.clone());
+                        this.start_rename(target, window, cx);
+                    } else if let Some(key) = &select {
+                        this.select(Some(key.clone()), cx);
+                    }
+                }))
+            })
+            .when(editor.is_some(), |card| {
+                card.border_color(ring).on_action(
+                    cx.listener(|this, _: &Escape, window, cx| {
+                        this.finish_rename(false, window, cx)
+                    }),
+                )
+            })
             .child(
                 h_flex()
                     .gap_1p5()
                     .overflow_hidden()
-                    .child(
-                        div()
+                    .child(match &editor {
+                        Some(input) => div().flex_1().min_w_0().child(Input::new(input).small()),
+                        None => div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -382,8 +431,8 @@ impl ProjectsSidebar {
                             .font_weight(FontWeight::MEDIUM)
                             .when(unreachable, |name| name.text_color(muted))
                             .child(name),
-                    )
-                    .children(if unreachable {
+                    })
+                    .children(if unreachable || editor.is_some() {
                         Vec::new()
                     } else {
                         self.status_badges(&key, cx)
@@ -403,9 +452,17 @@ impl ProjectsSidebar {
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
                     ),
             )
-            .child(meta)
+            .child(if editor.is_some() { hint } else { meta })
             .context_menu(move |menu, _, _| {
-                let mut menu = menu;
+                let rename = menu_key.clone();
+                let mut menu = menu.item(menu_item(
+                    "Rename",
+                    IconName::Pencil,
+                    &sidebar,
+                    move |this, window, cx| {
+                        this.start_rename(Rename::Folder(p, rename.clone()), window, cx)
+                    },
+                ));
                 if !plain {
                     menu = menu.item(
                         menu_item(
