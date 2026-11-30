@@ -569,13 +569,24 @@ fn status_color(kind: Kind, cx: &App) -> Hsla {
     let theme = cx.theme();
     match kind {
         Kind::Untracked => theme.success,
-        Kind::Added => gpui_kit::rgb(theme::ANSI[10]).into(),
+        Kind::Added => gpui_kit::rgb(theme::STATUS_ADDED).into(),
         Kind::Renamed => theme.info,
-        Kind::Staged => gpui_kit::rgb(theme::ANSI[6]).into(),
+        Kind::Staged => gpui_kit::rgb(theme::STATUS_STAGED).into(),
         Kind::Modified => theme.warning,
         Kind::Deleted | Kind::Conflict => theme.danger,
     }
 }
+
+/// The letter (or folder dot) closing a row, in the change's colour; a conflict is bold.
+fn status_mark(mark: char, kind: Kind, mono: SharedString, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .font_family(mono)
+        .text_color(status_color(kind, cx))
+        .when(kind == Kind::Conflict, |m| m.font_weight(FontWeight::BOLD))
+        .child(mark.to_string())
+}
+
 impl Render for FilesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -640,11 +651,11 @@ impl Render for FilesPanel {
                         kind.map_or(theme.sidebar_foreground, |k| status_color(k, cx))
                     };
                     // Files keep their letter; a folder's status is aggregated, so it gets a dot.
-                    let marker = if entry.is_folder() {
-                        kind.map(|_| '\u{25CF}')
+                    let mark = kind.zip(if entry.is_folder() {
+                        Some('\u{25CF}')
                     } else {
                         letter
-                    };
+                    });
                     let icon_fg = if is_dimmed {
                         theme.muted_foreground
                     } else {
@@ -694,15 +705,8 @@ impl Render for FilesPanel {
                                         })
                                         .child(item.label.clone()),
                                 )
-                                .when_some(marker.zip(kind), |row, (c, kind)| {
-                                    row.child(
-                                        div()
-                                            .text_xs()
-                                            .font_family(mono.clone())
-                                            .text_color(status_color(kind, cx))
-                                            .when(conflict, |m| m.font_weight(FontWeight::BOLD))
-                                            .child(c.to_string()),
-                                    )
+                                .when_some(mark, |row, (kind, c)| {
+                                    row.child(status_mark(c, kind, mono.clone(), cx))
                                 }),
                         )
                 })
@@ -765,17 +769,8 @@ impl Render for FilesPanel {
                             }
                         }))
                 })
-                .text_size(rems(0.8125))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_family(mono.clone())
-                        .text_color(status_color(c.kind, cx))
-                        .when(c.kind == Kind::Conflict, |m| {
-                            m.font_weight(FontWeight::BOLD)
-                        })
-                        .child(c.status.to_string()),
-                )
+                .text_xs()
+                .child(status_mark(c.status, c.kind, mono.clone(), cx))
                 .child(div().flex_1().min_w_0().truncate().child(c.path.clone()))
         });
 
