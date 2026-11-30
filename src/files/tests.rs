@@ -7,10 +7,11 @@ use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
 
 use super::git::{
-    DirEntries, find_command, list_dir, parse_branch, parse_find, parse_ignored, parse_ls,
+    DirEntries, find_command, list_dir, marks, parse_branch, parse_find, parse_ignored, parse_ls,
     parse_status, snapshot, tree_items,
 };
 use super::watch::{Inbox, on_event, relevant, rewatch, start_watching, watch_tree};
+use super::{Change, Kind};
 use crate::project::{Host, Location};
 
 #[test]
@@ -427,4 +428,60 @@ fn a_plain_folder_stops_watching_new_dirs_once_its_budget_is_spent() {
     }
     assert!(rewatch(&watcher, &dir, &inbox, &skip).is_err());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_pairs_map_to_a_kind_and_the_stronger_side_wins() {
+    let out = "?? a\0A  b\0 M c\0M  d\0R  e\0old\0 D f\0UU g\0MM h\0AM i\0AD j\0";
+    let (_, changes) = parse_status(out);
+    let got: Vec<_> = changes.iter().map(|c| (c.status, c.kind)).collect();
+    assert_eq!(
+        got,
+        [
+            ('?', Kind::Untracked),
+            ('A', Kind::Added),
+            ('M', Kind::Modified),
+            ('M', Kind::Staged),
+            ('R', Kind::Renamed),
+            ('D', Kind::Deleted),
+            ('U', Kind::Conflict),
+            ('M', Kind::Modified),
+            ('M', Kind::Modified),
+            ('D', Kind::Deleted),
+        ]
+    );
+}
+
+#[test]
+fn folders_take_the_strongest_change_below_them() {
+    let change = |status, kind, path: &str| Change {
+        status,
+        kind,
+        path: path.into(),
+    };
+    let marks = marks(&[
+        change('?', Kind::Untracked, "src/new.rs"),
+        change('M', Kind::Staged, "src/ports.rs"),
+        change('M', Kind::Modified, "src/files/main.rs"),
+        change('D', Kind::Deleted, "docs/old/a.md"),
+        change('?', Kind::Untracked, "top.txt"),
+    ]);
+    let kind = |id: &str| marks.get(id).copied();
+    assert_eq!(kind("src"), Some(Kind::Modified));
+    assert_eq!(kind("src/files"), Some(Kind::Modified));
+    assert_eq!(kind("src/new.rs"), Some(Kind::Untracked));
+    assert_eq!(kind("docs"), Some(Kind::Deleted));
+    assert_eq!(kind("docs/old"), Some(Kind::Deleted));
+    assert_eq!(kind("top.txt"), Some(Kind::Untracked));
+    assert_eq!(kind("target"), None);
+}
+
+#[test]
+fn kinds_rank_conflict_over_deleted_over_modified_over_staged_over_renamed_over_added_over_untracked()
+ {
+    use Kind::*;
+    let ranked = [
+        Conflict, Deleted, Modified, Staged, Renamed, Added, Untracked,
+    ];
+    assert!(ranked.windows(2).all(|w| w[0] > w[1]));
 }
