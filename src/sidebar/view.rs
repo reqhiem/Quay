@@ -213,7 +213,7 @@ impl ProjectsSidebar {
                     .min_w_0()
                     .truncate()
                     .text_size(rems(0.875))
-                    .line_height(px(20.))
+                    .line_height(rems(1.25))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(project.name.clone()),
             })
@@ -251,6 +251,12 @@ impl ProjectsSidebar {
                     &sidebar,
                     move |this, window, cx| this.start_rename(Rename::Project(p), window, cx),
                 ))
+                .item(menu_item(
+                    "Add SSH location…",
+                    IconName::Server,
+                    &sidebar,
+                    move |this, window, cx| this.add_ssh_location(Some(p), window, cx),
+                ))
             })
             .into_any_element()
     }
@@ -272,7 +278,8 @@ impl ProjectsSidebar {
         };
         let rows = state.rows();
         let mut cards = Vec::new();
-        if rows.is_empty() || own || failed.is_some() {
+        // A failed reload keeps the last listing's cards, and the location is then one of them.
+        if rows.is_empty() || own {
             let meta = failed.map_or_else(|| Meta::Path(display_path(loc)), Meta::Unreachable);
             let folder = Folder {
                 key: loc.clone(),
@@ -282,6 +289,13 @@ impl ProjectsSidebar {
                 remove_worktree: None,
             };
             cards.push(self.folder_card(p, l, folder, cx));
+        } else if let Some(error) = failed {
+            let id = format!("{}:{}", self.projects[p].key(), host_key(&loc.host));
+            cards.push(
+                self.retry_line(id, loc, error, cx)
+                    .px_2p5()
+                    .into_any_element(),
+            );
         }
         for (i, w) in rows.iter().enumerate() {
             // The first listed worktree is the main checkout; the location may be another.
@@ -304,6 +318,35 @@ impl ProjectsSidebar {
         cards
     }
 
+    /// "Can't reach <host> · Retry", with the error as its tooltip.
+    fn retry_line(&self, id: String, loc: &Location, error: String, cx: &mut Context<Self>) -> Div {
+        let text = match &loc.host {
+            Host::Ssh(host) => format!("Can't reach {host} · Retry"),
+            Host::Local => "Can't read folder · Retry".to_owned(),
+        };
+        let retry = loc.clone();
+        h_flex()
+            .gap_1()
+            .h(rems(1.125))
+            .text_xs()
+            .text_color(cx.theme().danger)
+            .child(Icon::new(IconName::TriangleAlert).size_3p5())
+            .child(
+                div()
+                    .id(ElementId::from(format!("retry:{id}")))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.retry(&retry, cx)
+                    }))
+                    .child(text),
+            )
+    }
+
     fn folder_card(
         &self,
         p: usize,
@@ -312,7 +355,7 @@ impl ProjectsSidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let (muted, subtle, danger) = (theme.muted_foreground, rgb(TEXT_SUBTLE), theme.danger);
+        let (muted, subtle) = (theme.muted_foreground, rgb(TEXT_SUBTLE));
         let ring = theme.ring;
         let (project, state) = (&self.projects[p], &self.projects[p].locations[l]);
         let (key, loc) = (folder.key, &state.location);
@@ -334,38 +377,10 @@ impl ProjectsSidebar {
         let tip = SharedString::from(key.host.tooltip(state.target.as_deref()));
 
         let meta = match folder.meta {
-            Meta::Unreachable(error) => {
-                let text = match &key.host {
-                    Host::Ssh(host) => format!("Can't reach {host} · Retry"),
-                    Host::Local => "Can't read folder · Retry".to_owned(),
-                };
-                let retry = loc.clone();
-                h_flex()
-                    .gap_1()
-                    .h(px(18.))
-                    .text_xs()
-                    .text_color(danger)
-                    .child(Icon::new(IconName::TriangleAlert).size_3p5())
-                    .child(
-                        div()
-                            .id(ElementId::from(format!("retry:{id}")))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .cursor_pointer()
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(error.clone()).build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.retry(&retry, cx)
-                            }))
-                            .child(text),
-                    )
-            }
+            Meta::Unreachable(error) => self.retry_line(id.clone(), loc, error, cx),
             Meta::Branch(text) | Meta::Path(text) => h_flex()
                 .gap_1()
-                .h(px(18.))
+                .h(rems(1.125))
                 .text_xs()
                 .child(Icon::new(icon).size_3p5().text_color(muted))
                 .child(
@@ -381,7 +396,7 @@ impl ProjectsSidebar {
                 .child(div().text_color(subtle).child(tabs.to_string())),
         };
 
-        let hint = h_flex().h(px(18.)).text_xs().text_color(subtle).child(
+        let hint = h_flex().h(rems(1.125)).text_xs().text_color(subtle).child(
             div()
                 .flex_1()
                 .min_w_0()
@@ -427,7 +442,7 @@ impl ProjectsSidebar {
                             .min_w_0()
                             .truncate()
                             .text_size(rems(0.8125))
-                            .line_height(px(20.))
+                            .line_height(rems(1.25))
                             .font_weight(FontWeight::MEDIUM)
                             .when(unreachable, |name| name.text_color(muted))
                             .child(name),
@@ -543,7 +558,7 @@ impl Render for ProjectsSidebar {
                     .w_full()
                     .flex_shrink_0()
                     .gap_1()
-                    .pl(px(14.))
+                    .pl(rems(0.875))
                     .pb_2()
                     .children(cards)
                     .into_any_element(),
