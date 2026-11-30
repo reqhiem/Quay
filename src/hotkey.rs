@@ -77,34 +77,46 @@ struct Settings {
     quota_hotkey: Option<String>,
 }
 
-/// `quota_hotkey` in `settings.json` of Quay's config directory.
-fn configured() -> Result<Binding, String> {
+/// `quota_hotkey` in `settings.json` of Quay's config directory, and whether the user set it.
+fn configured() -> (Result<Binding, String>, bool) {
     let text = crate::project::config_file("settings.json")
         .and_then(|file| std::fs::read_to_string(file).ok());
     let Some(text) = text else {
-        return DEFAULT.parse();
+        return (DEFAULT.parse(), false);
     };
-    let settings: Settings =
-        serde_json::from_str(&text).map_err(|e| format!("settings.json: {e}"))?;
-    settings.quota_hotkey.as_deref().unwrap_or(DEFAULT).parse()
+    match serde_json::from_str::<Settings>(&text) {
+        Ok(Settings {
+            quota_hotkey: Some(key),
+        }) => (key.parse(), true),
+        Ok(_) => (DEFAULT.parse(), false),
+        Err(e) => (Err(format!("settings.json: {e}")), false),
+    }
 }
 
-/// Registers the hotkey; every failure reaches the user as a `Command::Notice`.
+/// Registers the hotkey. A failure reaches the user as a `Command::Notice` only when they
+/// configured the hotkey; the default one failing (a taken key, no portal) is just logged.
 pub fn start(executor: &BackgroundExecutor, sender: Sender<Command>) {
-    let binding = match configured() {
-        Ok(binding) => binding,
-        Err(e) => {
-            let _ = sender.send_blocking(Command::Notice(format!("Quota hotkey: {e}")));
-            return;
+    let (binding, explicit) = configured();
+    let report = {
+        let sender = sender.clone();
+        move |message: String| {
+            if explicit {
+                let _ = sender.send_blocking(Command::Notice(message));
+            } else {
+                eprintln!("quay: {message}");
+            }
         }
     };
+    let binding = match binding {
+        Ok(binding) => binding,
+        Err(e) => return report(format!("Quota hotkey: {e}")),
+    };
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
-    let failed = sender.clone();
     let trigger = binding.trigger();
     let notify = move |e: String| {
-        let _ = failed.send_blocking(Command::Notice(format!(
+        report(format!(
             "Quota hotkey {trigger}: {e}. `quay quota` works without it."
-        )));
+        ));
     };
     if wayland {
         executor
