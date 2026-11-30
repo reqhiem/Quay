@@ -406,3 +406,25 @@ fn new_folders_are_watched_unless_git_ignores_them() {
     assert!(wait(&|i| i.pending));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_plain_folder_stops_watching_new_dirs_once_its_budget_is_spent() {
+    let dir = std::env::temp_dir().join(format!("quay-watch-plain-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("a")).unwrap();
+
+    let inbox = std::sync::Arc::<std::sync::Mutex<Inbox>>::default();
+    let skip = std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default();
+    let watcher = start_watching(&dir, inbox.clone(), skip.clone()).unwrap();
+    // a checkout has no budget at all
+    assert!(inbox.lock().unwrap().budget.is_some());
+
+    fs::create_dir_all(dir.join("b/c")).unwrap();
+    {
+        let mut inbox = inbox.lock().unwrap();
+        inbox.budget = Some(1);
+        inbox.new_dirs = vec![dir.join("b")];
+    }
+    assert!(rewatch(&watcher, &dir, &inbox, &skip).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}

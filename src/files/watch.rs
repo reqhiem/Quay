@@ -19,8 +19,9 @@ pub(super) struct Inbox {
     pub(super) new_dirs: Vec<PathBuf>,
     /// Events were lost (queue overflow); the whole tree may have changed.
     pub(super) rescan: bool,
-    /// The watched folder isn't a checkout: heavy dirs go unwatched, and the watch count is capped.
-    plain: bool,
+    /// Watches left in a folder that isn't a checkout, which also leaves heavy dirs unwatched;
+    /// `None` for a checkout.
+    pub(super) budget: Option<usize>,
     waker: Option<Waker>,
 }
 
@@ -168,6 +169,19 @@ pub(super) fn watch_tree(
 /// Most directories watched in a folder that isn't a checkout.
 const PLAIN_DIRS: usize = 1_000;
 
+/// Takes one watch from a plain folder's budget. A home folder would otherwise take the
+/// user's whole inotify limit; hitting the cap makes the panel poll instead.
+fn spend(left: &mut Option<usize>) -> notify::Result<()> {
+    match left {
+        Some(0) => Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)),
+        Some(n) => {
+            *n -= 1;
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
 /// Watches the worktree directory by directory, so ignored ones (`target/`, `node_modules/`)
 /// cost no inotify watches, plus the git dirs of a linked worktree that live outside it. A
 /// folder that isn't a checkout has no git dirs, skips [`HEAVY_DIRS`] and is capped at
@@ -197,25 +211,20 @@ pub(super) fn start_watching(
     let (git_dir, common_dir) = (git.next(), git.next());
     let skipped: Vec<PathBuf> = skip_dirs(&location).iter().map(|d| root.join(d)).collect();
     skip.lock().unwrap().clone_from(&skipped);
-    let plain = git_dir.is_none();
-    inbox.lock().unwrap().plain = plain;
+    let mut left = git_dir.is_none().then_some(PLAIN_DIRS);
 
     let own_root = root.to_owned();
+    let handler = inbox.clone();
     let mut watcher =
-        notify::recommended_watcher(move |event| on_event(event, &own_root, &skip, &inbox))
+        notify::recommended_watcher(move |event| on_event(event, &own_root, &skip, &handler))
             .map_err(|e| e.to_string())?;
     let at = |path: &Path, e: notify::Error| format!("{}: {e}", path.display());
-    let mut left = PLAIN_DIRS;
-    watch_tree(root, &skipped, plain, &mut |dir| {
-        if plain {
-            // A home folder would take the user's whole inotify budget; poll instead.
-            left = left
-                .checked_sub(1)
-                .ok_or_else(|| notify::Error::new(notify::ErrorKind::MaxFilesWatch))?;
-        }
+    watch_tree(root, &skipped, left.is_some(), &mut |dir| {
+        spend(&mut left)?;
         watcher.watch(dir, RecursiveMode::NonRecursive)
     })
     .map_err(|e| at(root, e))?;
+    inbox.lock().unwrap().budget = left;
     for (dir, mode) in [
         (git_dir, RecursiveMode::NonRecursive),
         (common_dir.map(|d| d.join("refs")), RecursiveMode::Recursive),
@@ -235,17 +244,20 @@ pub(super) fn rewatch(
     inbox: &Mutex<Inbox>,
     skip: &Mutex<Vec<PathBuf>>,
 ) -> Result<(), String> {
-    let (mut dirs, rescan, plain) = {
+    let (mut dirs, rescan, mut left) = {
         let mut inbox = inbox.lock().unwrap();
         (
             std::mem::take(&mut inbox.new_dirs),
             std::mem::take(&mut inbox.rescan),
-            inbox.plain,
+            inbox.budget,
         )
     };
     if rescan {
         dirs = vec![root.to_owned()];
+        // The whole tree is watched again, so none of the old watches count.
+        left = left.map(|_| PLAIN_DIRS);
     }
+    let plain = left.is_some();
     if dirs.is_empty() {
         return Ok(());
     }
@@ -262,6 +274,7 @@ pub(super) fn rewatch(
     let mut watcher = watcher.lock().unwrap();
     for dir in dirs.iter().filter(|d| watchable(d, &skip, plain)) {
         let watched = watch_tree(dir, &skip, plain, &mut |d| {
+            spend(&mut left)?;
             watcher.watch(d, RecursiveMode::NonRecursive)
         });
         if let Err(e) = watched
@@ -270,5 +283,6 @@ pub(super) fn rewatch(
             return Err(format!("{}: {e}", dir.display()));
         }
     }
+    inbox.lock().unwrap().budget = left;
     Ok(())
 }
