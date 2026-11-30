@@ -583,7 +583,7 @@ impl Render for FilesPanel {
                         .pl(rems(0.5 + 0.875 * entry.depth() as f32))
                         .pr_2()
                         .rounded_sm()
-                        .text_size(rems(0.8125))
+                        .text_xs()
                         .text_color(text_color)
                         .when(!is_placeholder, |row| {
                             row.on_drag(DraggedPath(dragged), {
@@ -688,7 +688,7 @@ impl Render for FilesPanel {
                             }
                         }))
                 })
-                .text_size(rems(0.8125))
+                .text_xs()
                 .child(
                     div()
                         .text_xs()
