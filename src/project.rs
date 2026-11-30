@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::LazyLock;
 
 use serde::de::DeserializeOwned;
@@ -20,6 +21,35 @@ impl Host {
             Host::Ssh(h) => h.clone(),
         }
     }
+
+    /// The host icon's tooltip; `target` is what ssh resolves an ssh destination to.
+    pub fn tooltip(&self, target: Option<&str>) -> String {
+        match (self, target) {
+            (Host::Local, _) => format!("Local · {}", self.label()),
+            (Host::Ssh(dest), Some(target)) if target != dest => {
+                format!("SSH · {dest} ({target})")
+            }
+            (Host::Ssh(dest), _) => format!("SSH · {dest}"),
+        }
+    }
+}
+
+/// `user@hostname` as `ssh -G <dest>` resolves it, or `None` when ssh can't say.
+pub fn ssh_target(dest: &str) -> Option<String> {
+    let out = Command::new("ssh").args(["-G", "--", dest]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ssh_target(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_ssh_target(config: &str) -> Option<String> {
+    let value = |key: &str| {
+        config
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
+    };
+    Some(format!("{}@{}", value("user")?, value("hostname")?))
 }
 
 // /etc/hostname exists on Linux only; elsewhere the label is "Local".
@@ -33,23 +63,46 @@ pub struct Location {
     pub path: PathBuf,
 }
 
+impl Location {
+    /// The folder's own name, which a card shows until it gets an alias.
+    pub fn folder_name(&self) -> String {
+        match self.path.file_name().filter(|n| *n != "~") {
+            Some(name) => name.to_string_lossy().into_owned(),
+            // `~` names no folder; the host does.
+            None if self.host == Host::Local => "/".into(),
+            None => self.host.label(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
     pub locations: Vec<Location>,
+    /// Names for folders, shown in Quay only; nothing on disk is renamed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<(Location, String)>,
+}
+
+/// What a folder's card shows: its alias, else its folder name.
+pub fn display_name(aliases: &[(Location, String)], folder: &Location) -> String {
+    aliases
+        .iter()
+        .find(|(key, _)| key == folder)
+        .map_or_else(|| folder.folder_name(), |(_, alias)| alias.clone())
 }
 
 impl Project {
     /// A project with one local location at `path`, named after its directory.
     pub fn local(path: PathBuf) -> Self {
+        let location = Location {
+            host: Host::Local,
+            path,
+        };
         Self {
-            name: path
-                .file_name()
-                .map_or("/".into(), |n| n.to_string_lossy().into_owned()),
-            locations: vec![Location {
-                host: Host::Local,
-                path,
-            }],
+            name: location.folder_name(),
+            locations: vec![location],
+            aliases: Vec::new(),
         }
     }
 }
@@ -259,6 +312,65 @@ mod tests {
         assert!(load_from::<Vec<Project>>(&file).is_empty());
         assert!(file.with_extension("json.bak").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn at(host: Host, path: &str) -> Location {
+        Location {
+            host,
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn aliases_should_persist_and_old_files_without_them_should_load() {
+        let dir = std::env::temp_dir().join(format!("quay-aliases-{}", std::process::id()));
+        let file = dir.join("quay/projects.json");
+        let mut project = Project::local("/srv/app".into());
+        let folder = project.locations[0].clone();
+        project.aliases.push((folder.clone(), "prod app".into()));
+        save_to(&file, &[project]).unwrap();
+        let loaded: Vec<Project> = load_from(&file);
+        assert_eq!(display_name(&loaded[0].aliases, &folder), "prod app");
+
+        std::fs::write(
+            &file,
+            r#"[{"name":"app","locations":[{"host":"Local","path":"/srv/app"}]}]"#,
+        )
+        .unwrap();
+        let old: Vec<Project> = load_from(&file);
+        assert_eq!(old[0].name, "app");
+        assert_eq!(display_name(&old[0].aliases, &folder), "app");
+        assert!(!file.with_extension("json.bak").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_name_should_fall_back_to_the_host_for_a_home_directory() {
+        assert_eq!(at(Host::Local, "/home/me/app").folder_name(), "app");
+        assert_eq!(at(Host::Local, "/").folder_name(), "/");
+        assert_eq!(at(Host::Ssh("box".into()), "~").folder_name(), "box");
+    }
+
+    #[test]
+    fn tooltip_should_name_the_host_and_what_ssh_resolves() {
+        let ssh = Host::Ssh("devbox".into());
+        assert_eq!(
+            ssh.tooltip(Some("joel@devbox.lan")),
+            "SSH · devbox (joel@devbox.lan)"
+        );
+        assert_eq!(ssh.tooltip(Some("devbox")), "SSH · devbox");
+        assert_eq!(ssh.tooltip(None), "SSH · devbox");
+        assert_eq!(
+            Host::Local.tooltip(None),
+            format!("Local · {}", HOSTNAME.clone())
+        );
+    }
+
+    #[test]
+    fn parse_ssh_target_should_join_user_and_hostname() {
+        let out = "host devbox\nuser joel\nhostname devbox.lan\nport 22\n";
+        assert_eq!(parse_ssh_target(out), Some("joel@devbox.lan".into()));
+        assert_eq!(parse_ssh_target("port 22\n"), None);
     }
 
     #[test]

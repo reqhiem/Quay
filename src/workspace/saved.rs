@@ -312,6 +312,7 @@ mod tests {
         let project = Project {
             name: "p".into(),
             locations: vec![remote.clone()],
+            aliases: Vec::new(),
         };
         assert!(exists(&[project])(&remote));
         assert!(!exists(&[])(&remote));

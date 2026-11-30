@@ -35,7 +35,9 @@ mod state;
 mod view;
 
 use avatar::Avatar;
-use state::{Load, LocationState, ProjectState, first_selection, location_status, tabs_phrase};
+use state::{
+    Load, LocationState, ProjectState, first_selection, host_key, location_status, tabs_phrase,
+};
 pub use state::{WorktreeSelected, WorktreeStatus};
 
 use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
@@ -76,6 +78,7 @@ impl ProjectsSidebar {
         let p = self.projects.len();
         self.projects.push(ProjectState {
             name: project.name,
+            aliases: project.aliases,
             expanded,
             locations: project
                 .locations
@@ -131,6 +134,7 @@ impl ProjectsSidebar {
             .map(|p| Project {
                 name: p.name.clone(),
                 locations: p.locations.iter().map(|l| l.location.clone()).collect(),
+                aliases: p.aliases.clone(),
             })
             .collect();
         cx.background_spawn(async move {
@@ -201,10 +205,15 @@ impl ProjectsSidebar {
 
     fn load(&self, location: Location, cx: &mut Context<Self>) {
         let listed = location.clone();
-        let task =
-            cx.background_spawn(async move { worktree::list(&listed).map_err(|e| e.to_string()) });
+        let task = cx.background_spawn(async move {
+            let target = match &listed.host {
+                Host::Ssh(dest) => crate::project::ssh_target(dest),
+                Host::Local => None,
+            };
+            (worktree::list(&listed).map_err(|e| e.to_string()), target)
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, target) = task.await;
             this.update(cx, |this, cx| {
                 // Match by value: a removal meanwhile may have moved the location to another slot,
                 // or taken it away.
@@ -214,6 +223,7 @@ impl ProjectsSidebar {
                     .flat_map(|p| &mut p.locations)
                     .filter(|state| state.location == location)
                 {
+                    state.target.clone_from(&target);
                     state.worktrees = match &result {
                         Ok(list) => {
                             state.known = list.clone();
@@ -231,6 +241,20 @@ impl ProjectsSidebar {
             .ok();
         })
         .detach();
+    }
+
+    /// Lists `location` again, showing it as loading meanwhile.
+    fn retry(&mut self, location: &Location, cx: &mut Context<Self>) {
+        for state in self
+            .projects
+            .iter_mut()
+            .flat_map(|p| &mut p.locations)
+            .filter(|state| state.location == *location)
+        {
+            state.worktrees = Load::Loading;
+        }
+        self.load(location.clone(), cx);
+        cx.notify();
     }
 
     fn new_worktree(&mut self, p: usize, l: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -298,15 +322,11 @@ impl ProjectsSidebar {
                         this.save(cx);
                     }
                     (Some(location), None) => {
-                        // `~` names no folder; the host does.
-                        let name = location.path.file_name().filter(|n| *n != "~").map_or_else(
-                            || location.host.label(),
-                            |n| n.to_string_lossy().into_owned(),
-                        );
                         this.push_project(
                             Project {
-                                name,
+                                name: location.folder_name(),
                                 locations: vec![location],
+                                aliases: Vec::new(),
                             },
                             true,
                             cx,

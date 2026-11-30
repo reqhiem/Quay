@@ -74,6 +74,8 @@ pub(super) struct LocationState {
     pub(super) worktrees: Load,
     /// The last listing that succeeded: a failed reload must not hide worktrees with tabs.
     pub(super) known: Vec<Worktree>,
+    /// `user@hostname` the ssh destination resolves to, once known.
+    pub(super) target: Option<String>,
 }
 
 impl LocationState {
@@ -82,6 +84,7 @@ impl LocationState {
             location,
             worktrees: Load::Loading,
             known: Vec::new(),
+            target: None,
         }
     }
 
@@ -112,4 +115,20 @@ pub(super) struct ProjectState {
     pub(super) name: String,
     pub(super) expanded: bool,
     pub(super) locations: Vec<LocationState>,
+    pub(super) aliases: Vec<(Location, String)>,
+}
+
+impl ProjectState {
+    /// Stable across renames, unlike the name: a project always has a first location.
+    pub(super) fn key(&self) -> String {
+        let first = &self.locations[0].location;
+        format!("{}:{}", host_key(&first.host), first.path.display())
+    }
+}
+
+pub(super) fn host_key(host: &Host) -> String {
+    match host {
+        Host::Local => "local".into(),
+        Host::Ssh(h) => format!("ssh:{h}"),
+    }
 }
