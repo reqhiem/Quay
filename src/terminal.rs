@@ -1,4 +1,8 @@
-use std::{ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use alacritty_terminal::{
     event::OnResize,
@@ -13,6 +17,9 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::clipboard_image::{self, Pasted};
+use crate::path_drop::path_text;
+use crate::project::Host;
 pub(crate) use emulator::Emulator;
 use emulator::paint;
 use keys::{button_code, key_bytes, modifier_bits, mouse_report, paste_bytes};
@@ -37,6 +44,8 @@ pub struct TerminalView {
     selecting: bool,
     pending_link: Option<String>,
     hovered_link: Option<HoveredLink>,
+    /// Where pasted clipboard images are saved; `None` ignores them.
+    image_host: Option<Host>,
     #[cfg(test)]
     opened_links: Vec<String>,
     /// The last cell a motion report went out for, so moving within a cell sends nothing.
@@ -138,6 +147,7 @@ impl TerminalView {
             selecting: false,
             pending_link: None,
             hovered_link: None,
+            image_host: None,
             #[cfg(test)]
             opened_links: Vec::new(),
             tmux,
@@ -154,6 +164,14 @@ impl TerminalView {
             self.paste(cx);
             return true;
         }
+        // The agent would read the clipboard itself, which fails over ssh or in a stale tmux.
+        if held == Modifiers::control() && keystroke.key == "v" && self.image_host.is_some() {
+            let item = cx.read_from_clipboard();
+            if let Some(Pasted::Image(image)) = item.as_ref().and_then(clipboard_image::pick) {
+                self.paste_image(image, cx);
+                return true;
+            }
+        }
         if shortcut && keystroke.key == "c" {
             if let Some(text) = self.emulator.term.selection_to_string() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -168,10 +186,44 @@ impl TerminalView {
         true
     }
 
+    pub(crate) fn with_image_host(mut self, host: Option<Host>) -> Self {
+        self.image_host = host;
+        self
+    }
+
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.paste_text(&text, cx);
+        if let Some(item) = cx.read_from_clipboard() {
+            self.paste_item(&item, cx);
         }
+    }
+
+    fn paste_item(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) {
+        match clipboard_image::pick(item) {
+            Some(Pasted::Text(text)) => self.paste_text(&text, cx),
+            Some(Pasted::Image(image)) => self.paste_image(image, cx),
+            None => {}
+        }
+    }
+
+    /// Saves the image on the pane's host and pastes its path, as for a dropped file.
+    fn paste_image(&mut self, image: Image, cx: &mut Context<Self>) {
+        let Some(host) = self.image_host.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_spawn(async move { clipboard_image::save(&image, &host) })
+                .await;
+            match saved {
+                // No root, so the path stays absolute.
+                Ok(path) => {
+                    let text = path_text([path.as_path()], Path::new(""));
+                    this.update(cx, |term, cx| term.paste_text(&text, cx)).ok();
+                }
+                Err(err) => eprintln!("pasting clipboard image: {err}"),
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -519,9 +571,7 @@ impl EntityInputHandler for TerminalView {
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = item.text() {
-            self.paste_text(&text, cx);
-        }
+        self.paste_item(&item, cx);
     }
 
     fn replace_text_in_range(

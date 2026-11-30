@@ -15,6 +15,7 @@ use gpui_kit::*;
 
 use crate::agent::{Agent, Session};
 use crate::new_tab::Launch;
+use crate::project::Host;
 use crate::terminal::{PADDING, TerminalEvent, TerminalView, cell_size};
 use crate::tmux::{Change, ControlClient, Layout, PaneId, PaneInfo};
 use crate::workspace::{HEADER_HEIGHT, header_bar};
@@ -67,12 +68,18 @@ pub struct TeamsView {
     /// [`TeamsView::rang`] as last notified.
     waiting: bool,
     ended: bool,
+    image_host: Option<Host>,
     settle: Option<Task<()>>,
     _changes: Task<()>,
     _focus: Subscription,
 }
 
 impl TeamsView {
+    pub fn with_image_host(mut self, host: Host) -> Self {
+        self.image_host = Some(host);
+        self
+    }
+
     /// `command` starts the control client, e.g. [`command`].
     pub fn new(command: Command, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
@@ -113,6 +120,7 @@ impl TeamsView {
             sent: None,
             waiting: false,
             ended: false,
+            image_host: None,
             settle: None,
             _changes: changes,
             _focus: forward,
@@ -205,8 +213,10 @@ impl TeamsView {
                     pane
                 }
                 None => {
+                    let host = self.image_host.clone();
                     let view = cx.new(|cx| {
                         TerminalView::tmux_pane(client.inbox(id), client.keys(id), cols, rows, cx)
+                            .with_image_host(host)
                     });
                     let focus =
                         cx.on_focus_in(&view.focus_handle(cx), window, move |this, _, cx| {

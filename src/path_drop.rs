@@ -70,6 +70,14 @@ mod tests {
     }
 
     #[test]
+    fn empty_root_keeps_paths_absolute() {
+        assert_eq!(
+            text(&["/run/user/1/quay/a.png"], ""),
+            "/run/user/1/quay/a.png "
+        );
+    }
+
+    #[test]
     fn root_itself_is_a_dot() {
         assert_eq!(text(&["/w"], "/w"), ". ");
     }

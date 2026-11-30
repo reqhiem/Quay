@@ -1,5 +1,6 @@
 mod agent;
 mod assets;
+mod clipboard_image;
 mod editor;
 mod files;
 mod history;
