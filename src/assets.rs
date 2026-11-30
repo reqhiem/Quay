@@ -8,6 +8,10 @@ pub struct Assets;
 /// `(path, bytes)` for every bundled asset.
 const FILES: &[(&str, &[u8])] = &[
     (
+        "icons/app/quay.svg",
+        include_bytes!("../assets/icons/app/quay.svg"),
+    ),
+    (
         "icons/agents/claude.svg",
         include_bytes!("../assets/icons/agents/claude.svg"),
     ),

@@ -30,6 +30,10 @@ fn main() {
         let options = WindowOptions {
             // Matches StartupWMClass in quay.desktop so docks show the app icon.
             app_id: Some("quay".into()),
+            // X11 only: Wayland takes the icon from the installed quay.desktop.
+            icon: image::load_from_memory(include_bytes!("../assets/icons/app/quay-128.png"))
+                .ok()
+                .map(|icon| std::sync::Arc::new(icon.into_rgba8())),
             titlebar: Some(TitlebarOptions {
                 title: Some("Quay".into()),
                 ..TitleBar::title_bar_options()

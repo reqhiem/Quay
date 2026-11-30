@@ -146,20 +146,8 @@ impl Workspace {
                     .absolute()
                     .size_full()
                     .gap_0p5()
-                    .child(
-                        div()
-                            .size(rems(1.125))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(theme.radius)
-                            .bg(theme.primary)
-                            .text_color(theme.primary_foreground)
-                            .text_xs()
-                            .font_medium()
-                            .child("Q"),
-                    )
+                    // Full-colour mark: Icon would tint it as a mask.
+                    .child(img("icons/app/quay.svg").size(rems(1.125)).flex_shrink_0())
                     .child(
                         icon_button("menu", IconName::Ellipsis)
                             .ml_2()
