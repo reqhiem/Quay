@@ -5256,12 +5256,15 @@ name = "quay"
 version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
+ "ashpd",
  "async-channel",
+ "futures-util",
  "gpui-kit",
  "image",
  "notify",
  "serde",
  "serde_json",
+ "x11rb",
 ]
 
 [[package]]

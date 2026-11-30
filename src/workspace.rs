@@ -55,6 +55,7 @@ pub fn init(cx: &mut App) {
     crate::sidebar::init(cx);
     files::init(cx);
     editor::init(cx);
+    crate::quota::init(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-t", NewTab, None),
         KeyBinding::new("ctrl-shift-d", SplitRight, None),
@@ -105,6 +106,8 @@ pub struct Workspace {
     files_open: bool,
     ports: Entity<PortsSummary>,
     quota: Entity<QuotaSummary>,
+    /// The hotkey's floating card, if one is open; stale once it closes itself.
+    quota_window: Option<AnyWindowHandle>,
     _usage: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -159,6 +162,7 @@ impl Workspace {
             files_open: true,
             ports: cx.new(|_| PortsSummary::new()),
             quota: cx.new(QuotaSummary::new),
+            quota_window: None,
             _usage: Self::watch_usage(cx),
             _subscriptions: vec![refresh, select, open, file_op, quit],
         };

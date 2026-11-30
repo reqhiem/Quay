@@ -1,0 +1,96 @@
+//! The quota card in a small window of its own, for the global hotkey while Quay isn't focused.
+
+use std::time::Duration;
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::*;
+
+use super::QuotaSummary;
+
+actions!(quota_window, [Close]);
+
+const CONTEXT: &str = "QuotaWindow";
+/// An X11 key grab blurs the window while the hotkey is held, then restores focus on release.
+const BLUR_GRACE: Duration = Duration::from_millis(400);
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", Close, Some(CONTEXT))]);
+}
+
+struct QuotaWindow {
+    quota: Entity<QuotaSummary>,
+    focus: FocusHandle,
+    _subscriptions: [Subscription; 2],
+}
+
+impl QuotaWindow {
+    fn new(quota: Entity<QuotaSummary>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Self {
+            _subscriptions: [
+                cx.observe(&quota, |_, _, cx| cx.notify()),
+                cx.observe_window_activation(window, |_, window, cx| {
+                    if !window.is_window_active() {
+                        cx.spawn_in(window, async |this, cx| {
+                            cx.background_executor().timer(BLUR_GRACE).await;
+                            let _ = this.update_in(cx, |_, window, _| {
+                                if !window.is_window_active() {
+                                    window.remove_window();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }),
+            ],
+            quota,
+            focus,
+        }
+    }
+}
+
+impl Render for QuotaWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .overflow_hidden()
+            .bg(cx.theme().popover)
+            .track_focus(&self.focus)
+            .key_context(CONTEXT)
+            .on_action(cx.listener(|_, _: &Close, window, _| window.remove_window()))
+            .child(self.quota.read(cx).card(cx))
+    }
+}
+
+/// The card's height, from its padding, header, and per block a rule, a title and its rows.
+/// Estimated because the window must be sized before the card has been laid out.
+fn height(quota: &QuotaSummary) -> Pixels {
+    let rows = quota.cache.active_entry().map_or(0, |entry| {
+        entry
+            .readings
+            .iter()
+            .map(|reading| reading.as_ref().map_or(0, |r| r.limits.len()))
+            .sum()
+    });
+    px((160 + 24 * rows).min(720) as f32)
+}
+
+/// Opens the card centred where the platform allows (X11; Wayland compositors place it).
+pub fn open_window(quota: Entity<QuotaSummary>, cx: &mut App) -> Result<AnyWindowHandle, String> {
+    let size = size(px(340.), height(quota.read(cx)));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
+        titlebar: None,
+        app_id: Some("quay".into()),
+        is_resizable: false,
+        is_minimizable: false,
+        window_decorations: Some(WindowDecorations::Client),
+        ..Default::default()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| QuotaWindow::new(quota, window, cx))
+    })
+    .map(|(window, _)| window)
+    .map_err(|e| e.to_string())
+}

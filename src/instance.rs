@@ -9,14 +9,27 @@ use std::time::Duration;
 
 pub enum Command {
     Focus,
+    /// `Some` when the sender knows whether Quay has focus, as the X11 hotkey does.
+    Quota(Option<bool>),
+    /// Never on the wire: a failure from inside this process to show the user.
+    Notice(String),
 }
 
 impl Command {
     fn parse(line: &str) -> Option<Self> {
         match line.trim() {
             "focus" => Some(Self::Focus),
+            "quota" => Some(Self::Quota(None)),
             _ => None,
         }
+    }
+}
+
+/// The request line for what this process was started with: `quay quota` or plain `quay`.
+pub fn request_line() -> String {
+    match std::env::args().nth(1).as_deref() {
+        Some("quota") => "quota\n".into(),
+        _ => "focus\n".into(),
     }
 }
 
@@ -30,9 +43,9 @@ pub fn socket_path() -> PathBuf {
     }
 }
 
-/// Becomes the primary by returning the listener, or asks the running primary to focus and
-/// returns `None`. A socket nobody listens on is left over from a crash and is replaced.
-pub fn claim(path: &Path) -> io::Result<Option<UnixListener>> {
+/// Becomes the primary by returning the listener, or sends `line` to the running primary
+/// and returns `None`. A socket nobody listens on is left over from a crash and is replaced.
+pub fn claim(path: &Path, line: &str) -> io::Result<Option<UnixListener>> {
     match UnixListener::bind(path) {
         Ok(listener) => return Ok(Some(listener)),
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
@@ -41,7 +54,7 @@ pub fn claim(path: &Path) -> io::Result<Option<UnixListener>> {
     match UnixStream::connect(path) {
         Ok(mut stream) => {
             stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-            stream.write_all(b"focus\n")?;
+            stream.write_all(line.as_bytes())?;
             Ok(None)
         }
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
@@ -52,9 +65,8 @@ pub fn claim(path: &Path) -> io::Result<Option<UnixListener>> {
     }
 }
 
-/// Reads requests on a thread of its own; the receiver is awaited on the UI thread.
-pub fn serve(listener: UnixListener) -> async_channel::Receiver<Command> {
-    let (sender, receiver) = async_channel::unbounded();
+/// Reads requests on a thread of its own and sends them to the UI thread.
+pub fn serve(listener: UnixListener, sender: async_channel::Sender<Command>) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             // A client that never finishes its line must not wedge the others.
@@ -75,7 +87,6 @@ pub fn serve(listener: UnixListener) -> async_channel::Receiver<Command> {
             }
         }
     });
-    receiver
 }
 
 #[cfg(test)]
@@ -96,7 +107,7 @@ mod tests {
         let replaced = (0..50).any(|_| {
             let _ = std::fs::remove_file(&path);
             drop(UnixListener::bind(&path).unwrap());
-            let replaced = claim(&path).unwrap().is_some();
+            let replaced = claim(&path, "focus\n").unwrap().is_some();
             std::thread::sleep(Duration::from_millis(10));
             replaced
         });
@@ -107,10 +118,13 @@ mod tests {
     #[test]
     fn second_instance_reaches_the_first() {
         let path = socket("live");
-        let listener = claim(&path).unwrap().unwrap();
-        assert!(claim(&path).unwrap().is_none());
-        let received = serve(listener).recv_blocking();
-        assert!(matches!(received, Ok(Command::Focus)));
+        let listener = claim(&path, "focus\n").unwrap().unwrap();
+        assert!(claim(&path, "focus\n").unwrap().is_none());
+        assert!(claim(&path, "quota\n").unwrap().is_none());
+        let (sender, receiver) = async_channel::unbounded();
+        serve(listener, sender);
+        assert!(matches!(receiver.recv_blocking(), Ok(Command::Focus)));
+        assert!(matches!(receiver.recv_blocking(), Ok(Command::Quota(None))));
         std::fs::remove_file(&path).unwrap();
     }
 
