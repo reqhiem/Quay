@@ -167,3 +167,12 @@ fn color_should_differ_between_most_names() {
     let distinct: std::collections::HashSet<_> = names.iter().map(|n| color(n)).collect();
     assert!(distinct.len() >= 3);
 }
+
+#[test]
+fn first_selection_should_take_a_remote_folder_that_isnt_a_checkout() {
+    let location = Location {
+        host: Host::Ssh("box".into()),
+        path: "~/notes".into(),
+    };
+    assert_eq!(first_selection(&location, &Ok(Vec::new())), Some(location));
+}
