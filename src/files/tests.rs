@@ -334,7 +334,7 @@ fn watch_tree_skips_ignored_dirs_and_git_objects() {
         fs::create_dir_all(dir.join(sub)).unwrap();
     }
     let mut seen = Vec::new();
-    watch_tree(&dir, &[dir.join("target")], &mut |d| {
+    watch_tree(&dir, &[dir.join("target")], false, &mut |d| {
         seen.push(d.strip_prefix(&dir).unwrap().to_owned());
         Ok(())
     })
@@ -342,6 +342,20 @@ fn watch_tree_skips_ignored_dirs_and_git_objects() {
     seen.sort();
     let want = ["", ".git", ".git/refs", ".git/refs/heads", "src", "src/a"];
     assert_eq!(seen, want.map(PathBuf::from));
+
+    // outside a checkout, heavy dirs go unwatched wherever they sit
+    fs::create_dir_all(dir.join("src/node_modules/x")).unwrap();
+    let mut plain = Vec::new();
+    watch_tree(&dir, &[], true, &mut |d| {
+        plain.push(d.strip_prefix(&dir).unwrap().to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert!(plain.iter().all(|d| {
+        !["target", ".git", "node_modules"]
+            .iter()
+            .any(|h| d.components().any(|c| c.as_os_str() == *h))
+    }));
     let _ = fs::remove_dir_all(&dir);
 }
 

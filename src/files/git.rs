@@ -110,7 +110,7 @@ pub(super) fn skip_dirs(location: &Location) -> Vec<String> {
 const PLAIN_LIMIT: usize = 20_000;
 
 /// Directories a plain folder's listing skips, so the cut-off at [`PLAIN_LIMIT`] isn't arbitrary.
-const HEAVY_DIRS: [&str; 5] = [".git", "node_modules", "target", ".venv", "__pycache__"];
+pub(super) const HEAVY_DIRS: [&str; 5] = [".git", "node_modules", "target", ".venv", "__pycache__"];
 
 /// A folder that isn't a checkout: every file, no git state. `hidden` includes dotfiles.
 fn plain_snapshot(location: &Location, hidden: bool) -> Result<Snapshot, String> {

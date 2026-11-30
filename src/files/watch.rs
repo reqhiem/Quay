@@ -6,7 +6,7 @@ use std::task::{Poll, Waker};
 use notify::event::{CreateKind, ModifyKind};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use super::git::skip_dirs;
+use super::git::{HEAVY_DIRS, skip_dirs};
 use crate::project::{Host, Location};
 use crate::worktree;
 
@@ -19,6 +19,8 @@ pub(super) struct Inbox {
     pub(super) new_dirs: Vec<PathBuf>,
     /// Events were lost (queue overflow); the whole tree may have changed.
     pub(super) rescan: bool,
+    /// The watched folder isn't a checkout: heavy dirs go unwatched, and the watch count is capped.
+    plain: bool,
     waker: Option<Waker>,
 }
 
@@ -118,7 +120,7 @@ pub(super) fn on_event(
 }
 
 /// Whether `dir` is worth a watch: not an ignored dir or nested repo, not git's object store.
-fn watchable(dir: &Path, skip: &[PathBuf]) -> bool {
+fn watchable(dir: &Path, skip: &[PathBuf], plain: bool) -> bool {
     let in_git = dir
         .parent()
         .and_then(Path::file_name)
@@ -127,7 +129,11 @@ fn watchable(dir: &Path, skip: &[PathBuf]) -> bool {
         && dir
             .file_name()
             .is_some_and(|n| n == "objects" || n == "logs");
-    !noise && !skip.iter().any(|s| dir.starts_with(s))
+    let heavy = plain
+        && dir
+            .file_name()
+            .is_some_and(|n| HEAVY_DIRS.iter().any(|h| n == *h));
+    !noise && !heavy && !skip.iter().any(|s| dir.starts_with(s))
 }
 
 fn limit_hit(e: &notify::Error) -> bool {
@@ -139,6 +145,7 @@ fn limit_hit(e: &notify::Error) -> bool {
 pub(super) fn watch_tree(
     dir: &Path,
     skip: &[PathBuf],
+    plain: bool,
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
 ) -> notify::Result<()> {
     watch(dir)?;
@@ -148,8 +155,8 @@ pub(super) fn watch_tree(
     for entry in entries.flatten() {
         let path = entry.path();
         if entry.file_type().is_ok_and(|t| t.is_dir())
-            && watchable(&path, skip)
-            && let Err(e) = watch_tree(&path, skip, watch)
+            && watchable(&path, skip, plain)
+            && let Err(e) = watch_tree(&path, skip, plain, watch)
             && limit_hit(&e)
         {
             return Err(e);
@@ -158,9 +165,13 @@ pub(super) fn watch_tree(
     Ok(())
 }
 
+/// Most directories watched in a folder that isn't a checkout.
+const PLAIN_DIRS: usize = 1_000;
+
 /// Watches the worktree directory by directory, so ignored ones (`target/`, `node_modules/`)
 /// cost no inotify watches, plus the git dirs of a linked worktree that live outside it. A
-/// folder that isn't a checkout has no git dirs. Events under `skip` are dropped; this fills
+/// folder that isn't a checkout has no git dirs, skips [`HEAVY_DIRS`] and is capped at
+/// [`PLAIN_DIRS`] watches (past that the panel polls). Events under `skip` are dropped; this fills
 /// it from git, and every snapshot refreshes it. Directories created later are watched by
 /// [`rewatch`].
 pub(super) fn start_watching(
@@ -186,13 +197,22 @@ pub(super) fn start_watching(
     let (git_dir, common_dir) = (git.next(), git.next());
     let skipped: Vec<PathBuf> = skip_dirs(&location).iter().map(|d| root.join(d)).collect();
     skip.lock().unwrap().clone_from(&skipped);
+    let plain = git_dir.is_none();
+    inbox.lock().unwrap().plain = plain;
 
     let own_root = root.to_owned();
     let mut watcher =
         notify::recommended_watcher(move |event| on_event(event, &own_root, &skip, &inbox))
             .map_err(|e| e.to_string())?;
     let at = |path: &Path, e: notify::Error| format!("{}: {e}", path.display());
-    watch_tree(root, &skipped, &mut |dir| {
+    let mut left = PLAIN_DIRS;
+    watch_tree(root, &skipped, plain, &mut |dir| {
+        if plain {
+            // A home folder would take the user's whole inotify budget; poll instead.
+            left = left
+                .checked_sub(1)
+                .ok_or_else(|| notify::Error::new(notify::ErrorKind::MaxFilesWatch))?;
+        }
         watcher.watch(dir, RecursiveMode::NonRecursive)
     })
     .map_err(|e| at(root, e))?;
@@ -215,11 +235,12 @@ pub(super) fn rewatch(
     inbox: &Mutex<Inbox>,
     skip: &Mutex<Vec<PathBuf>>,
 ) -> Result<(), String> {
-    let (mut dirs, rescan) = {
+    let (mut dirs, rescan, plain) = {
         let mut inbox = inbox.lock().unwrap();
         (
             std::mem::take(&mut inbox.new_dirs),
             std::mem::take(&mut inbox.rescan),
+            inbox.plain,
         )
     };
     if rescan {
@@ -239,8 +260,8 @@ pub(super) fn rewatch(
         skip.clone()
     };
     let mut watcher = watcher.lock().unwrap();
-    for dir in dirs.iter().filter(|d| watchable(d, &skip)) {
-        let watched = watch_tree(dir, &skip, &mut |d| {
+    for dir in dirs.iter().filter(|d| watchable(d, &skip, plain)) {
+        let watched = watch_tree(dir, &skip, plain, &mut |d| {
             watcher.watch(d, RecursiveMode::NonRecursive)
         });
         if let Err(e) = watched
