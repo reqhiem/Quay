@@ -283,6 +283,7 @@ impl FilesPanel {
         self.ignored_children.clear();
         self.dir_loads.clear();
         self.revealed = None;
+        self.watch_error = None;
         self.apply(
             Ok(Snapshot {
                 git: true,
