@@ -60,7 +60,8 @@ pub(super) fn relevant(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
         || path.file_name().is_some_and(|n| n == "FETCH_HEAD"))
 }
 
-/// Watches the worktree, plus the git dirs of a linked worktree that live outside it. Events
+/// Watches the worktree (a folder that isn't a checkout has no git dirs), plus the git dirs of
+/// a linked worktree that live outside it. Events
 /// under `skip` are dropped, not their watches; every snapshot refreshes that list, so a
 /// `target/` created later is skipped after the first refresh it causes.
 pub(super) fn start_watching(
@@ -84,11 +85,6 @@ pub(super) fn start_watching(
     .unwrap_or_default();
     let mut git = git.lines().map(PathBuf::from);
     let (git_dir, common_dir) = (git.next(), git.next());
-    // Outside a checkout (a home folder, say) every write would rerun a git that fails.
-    if git_dir.is_none() {
-        return Err(format!("{} is not a git worktree", root.display()));
-    }
-
     let own_root = root.to_owned();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let wanted = match &event {

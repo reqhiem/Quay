@@ -220,3 +220,34 @@ fn snapshot_and_list_dir_handle_ignored_entries() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn snapshot_lists_a_folder_that_isnt_a_checkout() {
+    let dir = std::env::temp_dir().join(format!("quay-files-plain-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("notes/.drafts")).unwrap();
+    fs::write(dir.join("a.md"), "").unwrap();
+    fs::write(dir.join(".env"), "").unwrap();
+    fs::write(dir.join("notes/b.md"), "").unwrap();
+    fs::write(dir.join("notes/.drafts/c.md"), "").unwrap();
+    let loc = Location {
+        host: Host::Local,
+        path: dir.clone(),
+    };
+
+    let plain = snapshot(&loc, false).unwrap();
+    assert!(!plain.git && plain.branch.is_none() && plain.changes.is_empty());
+    assert_eq!(plain.files, ["a.md", "notes/b.md"]);
+    assert_eq!(
+        snapshot(&loc, true).unwrap().files,
+        [".env", "a.md", "notes/.drafts/c.md", "notes/b.md"]
+    );
+
+    // `git init` later turns it into a checkout on the next read.
+    let mut init = Command::new("git");
+    init.arg("-C").arg(&dir).args(["init", "-q"]);
+    assert!(init.status().unwrap().success());
+    assert!(snapshot(&loc, false).unwrap().git);
+
+    let _ = fs::remove_dir_all(&dir);
+}

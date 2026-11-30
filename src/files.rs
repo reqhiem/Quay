@@ -61,6 +61,8 @@ struct Change {
 }
 
 struct Snapshot {
+    /// False for a folder that isn't a checkout: no branch, no changes.
+    git: bool,
     branch: Option<String>,
     files: Vec<String>,
     ignored_files: Vec<String>,
@@ -86,6 +88,7 @@ pub struct FilesPanel {
     worktree: Location,
     tree: Entity<TreeState>,
     state: Load,
+    git: bool,
     branch: Option<String>,
     files: Vec<String>,
     ignored_files: Vec<String>,
@@ -143,6 +146,7 @@ impl FilesPanel {
             worktree: idle(),
             tree,
             state: Load::Loading,
+            git: true,
             branch: None,
             files: Vec::new(),
             ignored_files: Vec::new(),
@@ -250,6 +254,7 @@ impl FilesPanel {
         self.revealed = None;
         self.apply(
             Ok(Snapshot {
+                git: true,
                 branch: None,
                 files: Vec::new(),
                 ignored_files: Vec::new(),
@@ -426,6 +431,7 @@ impl FilesPanel {
                     && s.ignored_dirs == self.ignored_dirs
                     && s.changes == self.changes
                     && s.branch == self.branch
+                    && s.git == self.git
                 {
                     return;
                 }
@@ -445,6 +451,7 @@ impl FilesPanel {
                         .map(|c| (c.path.clone(), c.status))
                         .collect(),
                 );
+                self.git = s.git;
                 self.branch = s.branch;
                 self.changes = s.changes;
                 self.state = Load::Loaded;
@@ -734,68 +741,75 @@ impl Render for FilesPanel {
                             .dropdown_menu_with_anchor(Anchor::TopRight, {
                                 let panel = cx.entity().downgrade();
                                 let show_ignored = self.show_ignored;
+                                let label = if self.git {
+                                    "Show ignored files"
+                                } else {
+                                    "Show hidden files"
+                                };
                                 move |menu, _, _| {
                                     let panel = panel.clone();
                                     menu.item(
-                                        PopupMenuItem::new("Show ignored files")
-                                            .checked(show_ignored)
-                                            .on_click(move |_, _, cx| {
+                                        PopupMenuItem::new(label).checked(show_ignored).on_click(
+                                            move |_, _, cx| {
                                                 panel
                                                     .update(cx, |this, cx| this.toggle_ignored(cx))
                                                     .ok();
-                                            }),
+                                            },
+                                        ),
                                     )
                                 }
                             }),
                     ),
             )
             .child(v_flex().flex_1().min_h_0().child(body))
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .pt_2()
-                    .gap_px()
-                    .border_t_1()
-                    .border_color(theme.sidebar_border)
-                    .child(
-                        h_flex()
-                            .id("changes-toggle")
-                            .role(Role::Button)
-                            .aria_label("Changes")
-                            .h_8()
-                            .px_2()
-                            .gap_1p5()
-                            .focusable()
-                            .tab_stop(true)
-                            .focus_visible(move |s| s.bg(hover))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(muted)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.changes_open ^= true;
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(if self.changes_open {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .size_3p5(),
-                            )
-                            .child(div().flex_1().child("Changes"))
-                            .child(self.changes.len().to_string()),
-                    )
-                    .when(self.changes_open, |s| {
-                        s.child(
-                            v_flex()
-                                .id("changes")
-                                .max_h(rems(12.))
-                                .overflow_y_scroll()
-                                .children(rows),
+            .when(self.git, |panel| {
+                panel.child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .pt_2()
+                        .gap_px()
+                        .border_t_1()
+                        .border_color(theme.sidebar_border)
+                        .child(
+                            h_flex()
+                                .id("changes-toggle")
+                                .role(Role::Button)
+                                .aria_label("Changes")
+                                .h_8()
+                                .px_2()
+                                .gap_1p5()
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(move |s| s.bg(hover))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(muted)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.changes_open ^= true;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(if self.changes_open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size_3p5(),
+                                )
+                                .child(div().flex_1().child("Changes"))
+                                .child(self.changes.len().to_string()),
                         )
-                    }),
-            )
+                        .when(self.changes_open, |s| {
+                            s.child(
+                                v_flex()
+                                    .id("changes")
+                                    .max_h(rems(12.))
+                                    .overflow_y_scroll()
+                                    .children(rows),
+                            )
+                        }),
+                )
+            })
     }
 }
 
