@@ -225,7 +225,19 @@ pub(super) fn rewatch(
     if rescan {
         dirs = vec![root.to_owned()];
     }
-    let skip = skip.lock().unwrap().clone();
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    // A `node_modules/` or `target/` created since the last snapshot isn't in the list yet.
+    let fresh = skip_dirs(&Location {
+        host: Host::Local,
+        path: root.to_owned(),
+    });
+    let skip = {
+        let mut skip = skip.lock().unwrap();
+        skip.extend(fresh.iter().map(|d| root.join(d)));
+        skip.clone()
+    };
     let mut watcher = watcher.lock().unwrap();
     for dir in dirs.iter().filter(|d| watchable(d, &skip)) {
         let watched = watch_tree(dir, &skip, &mut |d| {

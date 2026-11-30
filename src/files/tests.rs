@@ -346,10 +346,15 @@ fn watch_tree_skips_ignored_dirs_and_git_objects() {
 }
 
 #[test]
-fn a_folder_created_later_is_watched_and_its_files_noticed() {
+fn new_folders_are_watched_unless_git_ignores_them() {
     let dir = std::env::temp_dir().join(format!("quay-watch-live-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    let mut init = Command::new("git");
+    init.arg("-C").arg(&dir).args(["init", "-q"]);
+    assert!(init.status().unwrap().success());
+    fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+
     let inbox = std::sync::Arc::<std::sync::Mutex<Inbox>>::default();
     let skip = std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default();
     let watcher = start_watching(&dir, inbox.clone(), skip.clone()).unwrap();
@@ -363,11 +368,27 @@ fn a_folder_created_later_is_watched_and_its_files_noticed() {
         false
     };
 
+    // A build creates an ignored folder the skip list doesn't know yet, next to a real one.
+    fs::create_dir_all(dir.join("target/debug")).unwrap();
     fs::create_dir_all(dir.join("new/nested")).unwrap();
     assert!(wait(&|i| i.new_dirs.iter().any(|d| d.ends_with("new"))));
     rewatch(&watcher, &dir, &inbox, &skip).unwrap();
+    assert!(skip.lock().unwrap().contains(&dir.join("target")));
     inbox.lock().unwrap().pending = false;
     fs::write(dir.join("new/nested/f.txt"), "x").unwrap();
+    assert!(wait(&|i| i.pending));
+
+    // Events were lost: a rescan finds the folder whose event never arrived.
+    fs::create_dir_all(dir.join("lost/deep")).unwrap();
+    {
+        let mut inbox = inbox.lock().unwrap();
+        inbox.new_dirs.clear();
+        inbox.rescan = true;
+        inbox.pending = false;
+    }
+    rewatch(&watcher, &dir, &inbox, &skip).unwrap();
+    assert!(!inbox.lock().unwrap().rescan);
+    fs::write(dir.join("lost/deep/f.txt"), "x").unwrap();
     assert!(wait(&|i| i.pending));
     let _ = fs::remove_dir_all(&dir);
 }
