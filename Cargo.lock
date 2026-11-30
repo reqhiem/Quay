@@ -5257,6 +5257,7 @@ version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "gpui-kit",
+ "image",
  "notify",
  "serde",
  "serde_json",
