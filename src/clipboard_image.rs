@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -42,9 +42,14 @@ pub fn save(image: &Image, host: &Host) -> io::Result<PathBuf> {
 }
 
 fn save_local(bytes: &[u8], name: &str) -> io::Result<PathBuf> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("quay");
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("quay"),
+        // /tmp is shared: keep each user to a dir of their own.
+        _ => {
+            let uid = fs::metadata("/proc/self").map_or(0, |meta| meta.uid());
+            std::env::temp_dir().join(format!("quay-{uid}"))
+        }
+    };
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
