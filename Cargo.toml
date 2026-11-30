@@ -21,6 +21,7 @@ assets = [
 
 [dependencies]
 alacritty_terminal = "0.26"
+async-channel = "2"
 gpui-kit = { version = "0.11", features = ["syntect"] }
 notify = "8"
 serde = { version = "1.0.229", features = ["derive"] }
