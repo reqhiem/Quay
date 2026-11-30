@@ -1,11 +1,6 @@
 use super::*;
-
-fn host_key(host: &Host) -> String {
-    match host {
-        Host::Local => "local".into(),
-        Host::Ssh(h) => format!("ssh:{h}"),
-    }
-}
+use crate::project::display_name;
+use crate::theme::TEXT_SUBTLE;
 
 fn display_path(location: &Location) -> String {
     match &location.host {
@@ -16,25 +11,8 @@ fn display_path(location: &Location) -> String {
                 None => location.path.display().to_string(),
             }
         }
-        Host::Ssh(_) => format!("ssh · {}", location.path.display()),
+        Host::Ssh(_) => location.path.display().to_string(),
     }
-}
-
-/// A 26px sidebar row; `pl` carries the nesting depth.
-fn row(id: String, pl: Rems, cx: &App) -> Stateful<Div> {
-    h_flex()
-        .id(ElementId::from(id))
-        .h(rems(1.625))
-        .pl(pl)
-        .pr_2()
-        .gap_1p5()
-        .flex_shrink_0()
-        .rounded_sm()
-        // Room for the focus ring, so focusing a row doesn't shift it.
-        .border_1()
-        .border_color(transparent_black())
-        .text_size(rems(0.8125))
-        .text_color(cx.theme().sidebar_foreground)
 }
 
 /// Hover, selected and keyboard-focus states; Enter and Space fire `on_click`.
@@ -50,6 +28,41 @@ fn actionable(row: Stateful<Div>, selected: bool, cx: &App) -> Stateful<Div> {
         .focus_visible(move |s| s.border_color(ring))
 }
 
+/// A folder card: surface, border and radius from the design; selected swaps in the focus border.
+fn card(id: String, selected: bool, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let ring = theme.ring;
+    let card = v_flex()
+        .id(ElementId::from(id))
+        .w_full()
+        .flex_shrink_0()
+        .gap_0p5()
+        .px_2p5()
+        .py_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.group_box)
+        .text_color(theme.sidebar_foreground);
+    actionable(card, selected, cx).when(selected, move |card| card.border_color(ring))
+}
+
+/// What a folder card says on its second line.
+enum Meta {
+    Branch(String),
+    Path(String),
+    /// Why the folder couldn't be listed.
+    Unreachable(String),
+}
+
+struct Folder {
+    key: Location,
+    meta: Meta,
+    selectable: bool,
+    remove_location: bool,
+    remove_worktree: Option<Worktree>,
+}
+
 /// What is running in a worktree: each agent type once, in picker order, with its count.
 fn agent_counts(agents: &[Agent]) -> Vec<(Agent, usize)> {
     Agent::ALL
@@ -61,7 +74,7 @@ fn agent_counts(agents: &[Agent]) -> Vec<(Agent, usize)> {
         .collect()
 }
 
-/// A collapsed project's summary, e.g. "1 needs input · 2 running"; `None` when idle.
+/// A collapsed project's summary, e.g. "2 agents · 1 waiting"; `None` when idle.
 fn project_meta<'a>(statuses: impl Iterator<Item = &'a WorktreeStatus>) -> Option<(String, bool)> {
     let (mut waiting, mut running) = (0, 0);
     for status in statuses {
@@ -69,8 +82,8 @@ fn project_meta<'a>(statuses: impl Iterator<Item = &'a WorktreeStatus>) -> Optio
         running += status.agents.len();
     }
     let parts: Vec<String> = [
-        (waiting > 0).then(|| format!("{waiting} needs input")),
-        (running > 0).then(|| format!("{running} running")),
+        (running > 0).then(|| format!("{running} agent{}", if running == 1 { "" } else { "s" })),
+        (waiting > 0).then(|| format!("{waiting} waiting")),
     ]
     .into_iter()
     .flatten()
@@ -133,241 +146,423 @@ impl ProjectsSidebar {
         }
         badges
     }
-}
 
-fn note(text: String, color: Hsla) -> Div {
-    // Wraps instead of truncating: an ssh error is the only hint of what to fix.
-    div()
-        .min_h(rems(1.625))
-        .pl_8()
-        .pr_2()
-        .py_1()
-        .text_xs()
-        .text_color(color)
-        .child(text)
-}
-
-impl Render for ProjectsSidebar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn project_card(&self, p: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let mut rows: Vec<AnyElement> = Vec::new();
-
-        for (p, project) in self.projects.iter().enumerate() {
-            rows.push(
-                actionable(
-                    row(format!("project:{}", project.name), rems(0.5), cx),
-                    false,
-                    cx,
-                )
-                .role(Role::Button)
-                .aria_label(project.name.clone())
-                .on_click(cx.listener(move |this, _, _, cx| {
+        let (muted, project) = (theme.muted_foreground, &self.projects[p]);
+        let key = project.key();
+        let editor = self.editing(&Rename::Project(p));
+        let sidebar = cx.entity().downgrade();
+        let group = SharedString::from(format!("project:{key}"));
+        let meta =
+            (!project.expanded)
+                .then(|| {
+                    project_meta(project.locations.iter().flat_map(|state| {
+                        location_status(&self.status, &state.location, &state.known)
+                    }))
+                })
+                .flatten();
+        let row = h_flex()
+            .id(ElementId::from(group.clone()))
+            .group(group.clone())
+            .h_8()
+            .px_2()
+            .gap_1p5()
+            .flex_shrink_0()
+            .rounded_md()
+            // Room for the focus ring, so focusing the card doesn't shift it.
+            .border_1()
+            .border_color(transparent_black())
+            .text_color(theme.sidebar_foreground);
+        actionable(row, false, cx)
+            .role(Role::Button)
+            .aria_label(project.name.clone())
+            .when(editor.is_none(), |card| {
+                card.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.renaming = None;
                     this.projects[p].expanded ^= true;
+                    // The first click of a double click already toggled it.
+                    if event.click_count() >= 2 {
+                        this.projects[p].expanded ^= true;
+                        this.start_rename(Rename::Project(p), window, cx);
+                    }
                     cx.notify();
                 }))
-                .child(
-                    Icon::new(if project.expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .size_4()
-                    .text_color(muted),
+            })
+            .when(editor.is_some(), |card| {
+                card.on_action(
+                    cx.listener(|this, _: &Escape, window, cx| {
+                        this.finish_rename(false, window, cx)
+                    }),
                 )
-                .child(Avatar::new(project.name.clone()))
+            })
+            .child(
+                Icon::new(if project.expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size_4()
+                .text_color(muted),
+            )
+            .child(Avatar::new(project.name.clone()))
+            .child(match &editor {
+                Some(input) => div().flex_1().min_w_0().child(Input::new(input).small()),
+                None => div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(rems(0.875))
+                    .line_height(rems(1.25))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(project.name.clone()),
+            })
+            .when_some(meta, |row, (meta, waiting)| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(if waiting { theme.warning } else { muted })
+                        .child(meta),
+                )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .invisible()
+                    .group_hover(group, |s| s.visible())
+                    .child(
+                        Button::new(ElementId::from(format!("add-ssh:{key}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Server)
+                            .tooltip("Add SSH location…")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                // Don't also toggle the project card underneath.
+                                cx.stop_propagation();
+                                this.add_ssh_location(Some(p), window, cx)
+                            })),
+                    ),
+            )
+            .context_menu(move |menu, _, _| {
+                menu.item(menu_item(
+                    "Rename",
+                    IconName::Pencil,
+                    &sidebar,
+                    move |this, window, cx| this.start_rename(Rename::Project(p), window, cx),
+                ))
+                .item(menu_item(
+                    "Add SSH location…",
+                    IconName::Server,
+                    &sidebar,
+                    move |this, window, cx| this.add_ssh_location(Some(p), window, cx),
+                ))
+            })
+            .into_any_element()
+    }
+
+    /// The cards of location `l` in project `p`: the location itself while it is a place to
+    /// select or to explain, then one per listed worktree.
+    fn location_cards(&self, p: usize, l: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let state = &self.projects[p].locations[l];
+        let loc = &state.location;
+        // Without worktree cards to pick, the location itself is the worktree; it stays one
+        // while it holds tabs, or they would be unreachable.
+        let own = state.selectable(
+            self.selected.as_ref() == Some(loc),
+            self.status.get(loc).map_or(0, |s| s.tabs),
+        );
+        let failed = match &state.worktrees {
+            Load::Failed(e) => Some(e.clone()),
+            _ => None,
+        };
+        let rows = state.rows();
+        let mut cards = Vec::new();
+        // A failed reload keeps the last listing's cards, and the location is then one of them.
+        if rows.is_empty() || own {
+            let meta = failed.map_or_else(|| Meta::Path(display_path(loc)), Meta::Unreachable);
+            let folder = Folder {
+                key: loc.clone(),
+                meta,
+                selectable: own,
+                remove_location: true,
+                remove_worktree: None,
+            };
+            cards.push(self.folder_card(p, l, folder, cx));
+        } else if let Some(error) = failed {
+            let id = format!("{}:{}", self.projects[p].key(), host_key(&loc.host));
+            cards.push(
+                self.retry_line(id, loc, error, cx)
+                    .px_2p5()
+                    .into_any_element(),
+            );
+        }
+        for (i, w) in rows.iter().enumerate() {
+            // The first listed worktree is the main checkout; the location may be another.
+            let is_location = i == 0 || w.path == loc.path;
+            let folder = Folder {
+                key: Location {
+                    host: loc.host.clone(),
+                    path: w.path.clone(),
+                },
+                meta: Meta::Branch(worktree_label(w)),
+                selectable: true,
+                remove_location: is_location,
+                remove_worktree: (!is_location).then(|| w.clone()),
+            };
+            cards.push(self.folder_card(p, l, folder, cx));
+        }
+        if let Some((_, form)) = self.creating.as_ref().filter(|c| c.0 == *loc) {
+            cards.push(form.clone().into_any_element());
+        }
+        cards
+    }
+
+    /// "Can't reach <host> · Retry", with the error as its tooltip.
+    fn retry_line(&self, id: String, loc: &Location, error: String, cx: &mut Context<Self>) -> Div {
+        let text = match &loc.host {
+            Host::Ssh(host) => format!("Can't reach {host} · Retry"),
+            Host::Local => "Can't read folder · Retry".to_owned(),
+        };
+        let retry = loc.clone();
+        h_flex()
+            .gap_1()
+            .h(rems(1.125))
+            .text_xs()
+            .text_color(cx.theme().danger)
+            .child(Icon::new(IconName::TriangleAlert).size_3p5())
+            .child(
+                div()
+                    .id(ElementId::from(format!("retry:{id}")))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.retry(&retry, cx)
+                    }))
+                    .child(text),
+            )
+    }
+
+    fn folder_card(
+        &self,
+        p: usize,
+        l: usize,
+        folder: Folder,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, subtle) = (theme.muted_foreground, rgb(TEXT_SUBTLE));
+        let ring = theme.ring;
+        let (project, state) = (&self.projects[p], &self.projects[p].locations[l]);
+        let (key, loc) = (folder.key, &state.location);
+        let name = display_name(&project.aliases, &key);
+        let editor = self.editing(&Rename::Folder(p, key.clone()));
+        let id = format!(
+            "{}:{}:{}",
+            project.key(),
+            host_key(&key.host),
+            key.path.display()
+        );
+        let unreachable = matches!(folder.meta, Meta::Unreachable(_));
+        let icon = if matches!(folder.meta, Meta::Branch(_)) {
+            IconName::GitBranch
+        } else {
+            IconName::Folder
+        };
+        let tabs = self.status.get(&key).map_or(0, |s| s.tabs);
+        let tip = SharedString::from(key.host.tooltip(state.target.as_deref()));
+
+        let meta = match folder.meta {
+            Meta::Unreachable(error) => self.retry_line(id.clone(), loc, error, cx),
+            Meta::Branch(text) | Meta::Path(text) => h_flex()
+                .gap_1()
+                .h(rems(1.125))
+                .text_xs()
+                .child(Icon::new(icon).size_3p5().text_color(muted))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(project.name.clone()),
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(muted)
+                        .child(text),
                 )
-                .when_some(
-                    (!project.expanded)
-                        .then(|| {
-                            project_meta(project.locations.iter().flat_map(|state| {
-                                location_status(&self.status, &state.location, &state.known)
-                            }))
-                        })
-                        .flatten(),
-                    |row, (meta, waiting)| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(if waiting { theme.warning } else { muted })
-                                .child(meta),
-                        )
+                .child(Icon::new(IconName::Terminal).size_3p5().text_color(subtle))
+                .child(div().text_color(subtle).child(tabs.to_string())),
+        };
+
+        let hint = h_flex().h(rems(1.125)).text_xs().text_color(subtle).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child("Enter saves · Esc cancels · empty = folder name"),
+        );
+        let selected = self.selected.as_ref() == Some(&key);
+        let select = folder.selectable.then(|| key.clone());
+        let (click_key, menu_key) = (key.clone(), key.clone());
+        let sidebar = cx.entity().downgrade();
+        let plain = matches!(&state.worktrees, Load::Loaded(list) if list.is_empty());
+        let loading = matches!(state.worktrees, Load::Loading);
+        let (location, remove_location, remove_worktree) =
+            (loc.clone(), folder.remove_location, folder.remove_worktree);
+        card(id.clone(), selected, cx)
+            .role(Role::Button)
+            .aria_label(name.clone())
+            .when(editor.is_none(), |card| {
+                card.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.click_count() >= 2 {
+                        let target = Rename::Folder(p, click_key.clone());
+                        this.start_rename(target, window, cx);
+                    } else if let Some(key) = &select {
+                        this.select(Some(key.clone()), cx);
+                    }
+                }))
+            })
+            .when(editor.is_some(), |card| {
+                card.border_color(ring).on_action(
+                    cx.listener(|this, _: &Escape, window, cx| {
+                        this.finish_rename(false, window, cx)
+                    }),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(match &editor {
+                        Some(input) => div().flex_1().min_w_0().child(Input::new(input).small()),
+                        None => div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(rems(0.8125))
+                            .line_height(rems(1.25))
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(unreachable, |name| name.text_color(muted))
+                            .child(name),
+                    })
+                    .children(if unreachable || editor.is_some() {
+                        Vec::new()
+                    } else {
+                        self.status_badges(&key, cx)
+                    })
+                    .child(
+                        div()
+                            .id(ElementId::from(format!("host:{id}")))
+                            .flex_shrink_0()
+                            .child(
+                                Icon::new(match key.host {
+                                    Host::Local => IconName::Laptop,
+                                    Host::Ssh(_) => IconName::Server,
+                                })
+                                .size_4()
+                                .text_color(muted),
+                            )
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                    ),
+            )
+            .child(if editor.is_some() { hint } else { meta })
+            .context_menu(move |menu, _, _| {
+                let rename = menu_key.clone();
+                let mut menu = menu.item(menu_item(
+                    "Rename",
+                    IconName::Pencil,
+                    &sidebar,
+                    move |this, window, cx| {
+                        this.start_rename(Rename::Folder(p, rename.clone()), window, cx)
                     },
-                )
-                .child(
-                    Button::new(ElementId::from(format!("add-ssh:{}", project.name)))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Server)
-                        .tooltip("Add SSH location…")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            // Don't also toggle the project row underneath.
-                            cx.stop_propagation();
-                            this.add_ssh_location(Some(p), window, cx)
-                        })),
-                )
-                .into_any_element(),
-            );
-            if !project.expanded {
+                ));
+                if !plain {
+                    menu = menu.item(
+                        menu_item(
+                            "New worktree…",
+                            IconName::Plus,
+                            &sidebar,
+                            move |this, window, cx| this.new_worktree(p, l, window, cx),
+                        )
+                        // Until listed, a remote `~/…` location has no real path to put the new
+                        // worktree next to.
+                        .disabled(loading),
+                    );
+                }
+                if remove_location {
+                    let location = location.clone();
+                    menu = menu.item(menu_item(
+                        "Remove location…",
+                        IconName::Trash,
+                        &sidebar,
+                        move |this, window, cx| {
+                            if let Some((p, l)) = this.find_location(&location) {
+                                this.remove_location(p, l, window, cx)
+                            }
+                        },
+                    ));
+                }
+                if let Some(w) = &remove_worktree {
+                    let (w, location) = (w.clone(), location.clone());
+                    menu = menu.item(menu_item(
+                        "Remove worktree…",
+                        IconName::Trash,
+                        &sidebar,
+                        move |this, window, cx| {
+                            this.remove_worktree(location.clone(), w.clone(), window, cx)
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+}
+
+fn menu_item(
+    label: &'static str,
+    icon: IconName,
+    sidebar: &WeakEntity<ProjectsSidebar>,
+    act: impl Fn(&mut ProjectsSidebar, &mut Window, &mut Context<ProjectsSidebar>) + 'static,
+) -> PopupMenuItem {
+    let sidebar = sidebar.clone();
+    PopupMenuItem::new(label)
+        .icon(icon)
+        .on_click(move |_, window, cx| {
+            sidebar.update(cx, |this, cx| act(this, window, cx)).ok();
+        })
+}
+
+impl Render for ProjectsSidebar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, sidebar_bg, border) =
+            (theme.muted_foreground, theme.sidebar, theme.sidebar_border);
+        let mut rows: Vec<AnyElement> = Vec::new();
+
+        for p in 0..self.projects.len() {
+            rows.push(self.project_card(p, cx));
+            if !self.projects[p].expanded {
                 continue;
             }
-            for (l, state) in project.locations.iter().enumerate() {
-                let loc = &state.location;
-                let loc_id = format!(
-                    "{}:{}:{}",
-                    project.name,
-                    host_key(&loc.host),
-                    loc.path.display()
-                );
-                // Without worktree rows to pick, the location itself is the worktree; it stays one
-                // while it holds tabs, or they would be unreachable.
-                let own = state.selectable(
-                    self.selected.as_ref() == Some(loc),
-                    self.status.get(loc).map_or(0, |s| s.tabs),
-                );
-                // A folder that isn't a checkout has no worktrees to add.
-                let plain = matches!(&state.worktrees, Load::Loaded(list) if list.is_empty());
-                let location_row = row(format!("location:{loc_id}"), rems(1.25), cx);
-                let location_row = if own {
-                    let key = loc.clone();
-                    actionable(location_row, self.selected.as_ref() == Some(loc), cx)
-                        .role(Role::Button)
-                        .aria_label(loc.host.label())
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.select(Some(key.clone()), cx)),
-                        )
-                } else {
-                    location_row
-                };
-                rows.push(
-                    location_row
-                        .child(
-                            Icon::new(match loc.host {
-                                Host::Local => IconName::Laptop,
-                                Host::Ssh(_) => IconName::Server,
-                            })
-                            .size_4()
-                            .text_color(muted),
-                        )
-                        .child(div().flex_shrink_0().child(loc.host.label()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_right()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(display_path(loc)),
-                        )
-                        .when(own, |row| row.children(self.status_badges(loc, cx)))
-                        .when(!plain, |row| {
-                            row.child(
-                                Button::new(ElementId::from(format!("new-worktree:{loc_id}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .tooltip("New worktree…")
-                                    // Until listed, a remote `~/…` location has no real path to
-                                    // put the new worktree next to.
-                                    .disabled(matches!(state.worktrees, Load::Loading))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        // Don't also select the location row underneath.
-                                        cx.stop_propagation();
-                                        this.new_worktree(p, l, window, cx)
-                                    })),
-                            )
-                        })
-                        .context_menu({
-                            let sidebar = cx.entity().downgrade();
-                            move |menu, _, _| {
-                                let sidebar = sidebar.clone();
-                                menu.item(
-                                    PopupMenuItem::new("Remove location…")
-                                        .icon(IconName::Trash)
-                                        .on_click(move |_, window, cx| {
-                                            sidebar
-                                                .update(cx, |this, cx| {
-                                                    this.remove_location(p, l, window, cx)
-                                                })
-                                                .ok();
-                                        }),
-                                )
-                            }
-                        })
-                        .into_any_element(),
-                );
-                match &state.worktrees {
-                    Load::Loading => rows.push(note("Loading…".into(), muted).into_any_element()),
-                    Load::Failed(e) => rows.push(
-                        note(format!("Can't list worktrees: {e}"), theme.danger).into_any_element(),
-                    ),
-                    Load::Loaded(_) => {}
-                }
-                for (i, w) in state.rows().iter().enumerate() {
-                    let key = Location {
-                        host: loc.host.clone(),
-                        path: w.path.clone(),
-                    };
-                    let selected = self.selected.as_ref() == Some(&key);
-                    // The first listed worktree is the main checkout; the location may be another.
-                    let removable = i > 0 && w.path != loc.path;
-                    let item = actionable(
-                        row(
-                            format!("worktree:{}:{}", host_key(&loc.host), w.path.display()),
-                            rems(2.),
-                            cx,
-                        ),
-                        selected,
-                        cx,
-                    )
-                    .role(Role::Button)
-                    .aria_label(worktree_label(w))
-                    .child(Icon::new(IconName::GitBranch).size_4().text_color(muted))
-                    .child(div().flex_1().min_w_0().truncate().child(worktree_label(w)))
-                    .children(self.status_badges(&key, cx))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.select(Some(key.clone()), cx)),
-                    );
-                    rows.push(if removable {
-                        let (sidebar, w, location) =
-                            (cx.entity().downgrade(), w.clone(), loc.clone());
-                        item.context_menu(move |menu, _, _| {
-                            let (sidebar, w, location) =
-                                (sidebar.clone(), w.clone(), location.clone());
-                            menu.item(
-                                PopupMenuItem::new("Remove worktree…")
-                                    .icon(IconName::Trash)
-                                    .on_click(move |_, window, cx| {
-                                        let (w, location) = (w.clone(), location.clone());
-                                        sidebar
-                                            .update(cx, |this, cx| {
-                                                this.remove_worktree(location, w, window, cx)
-                                            })
-                                            .ok();
-                                    }),
-                            )
-                        })
-                        .into_any_element()
-                    } else {
-                        item.into_any_element()
-                    });
-                }
-                if let Some((_, form)) = self.creating.as_ref().filter(|c| c.0 == *loc) {
-                    rows.push(form.clone().into_any_element());
-                }
-            }
+            let mut cards: Vec<AnyElement> = (0..self.projects[p].locations.len())
+                .flat_map(|l| self.location_cards(p, l, cx))
+                .collect();
             if let Some((_, form)) = self.adding_ssh.as_ref().filter(|c| c.0 == Some(p)) {
-                rows.push(form.clone().into_any_element());
+                cards.push(form.clone().into_any_element());
             }
+            rows.push(
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .pl(rems(0.875))
+                    .pb_2()
+                    .children(cards)
+                    .into_any_element(),
+            );
         }
         if self.projects.is_empty() {
             rows.push(
@@ -391,11 +586,11 @@ impl Render for ProjectsSidebar {
             .h_full()
             .flex_shrink_0()
             .p_2()
-            .gap_px()
+            .gap_1()
             .overflow_y_scroll()
-            .bg(theme.sidebar)
+            .bg(sidebar_bg)
             .border_r_1()
-            .border_color(theme.sidebar_border)
+            .border_color(border)
             .child(
                 div()
                     .h_8()
@@ -433,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn project_meta_should_count_waiting_worktrees_and_running_programs() {
+    fn project_meta_should_count_running_programs_and_waiting_worktrees() {
         let status = |agents: Vec<Agent>, waiting| WorktreeStatus {
             agents,
             tabs: 1,
@@ -445,7 +640,20 @@ mod tests {
         ];
         assert_eq!(
             project_meta(statuses.iter()),
-            Some(("1 needs input · 3 running".into(), true))
+            Some(("3 agents · 1 waiting".into(), true))
+        );
+    }
+
+    #[test]
+    fn project_meta_should_say_agent_for_one() {
+        let status = WorktreeStatus {
+            agents: vec![Agent::Codex],
+            tabs: 1,
+            waiting: false,
+        };
+        assert_eq!(
+            project_meta([status].iter()),
+            Some(("1 agent".into(), false))
         );
     }
 

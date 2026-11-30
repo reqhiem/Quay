@@ -32,7 +32,7 @@ const SCRIM: u32 = 0x0B0D0E;
 const BORDER: u32 = 0x2F3438;
 const BORDER_STRONG: u32 = 0x3D4449;
 const TEXT_MUTED: u32 = 0x93A0AA;
-const TEXT_SUBTLE: u32 = 0x7D8890;
+pub const TEXT_SUBTLE: u32 = 0x7D8890;
 // ponytail: warn/error/info-subtle (#3E3C32, #3E3132, #303A42) have no ThemeColor field;
 // apply them where a banner or diff row needs them.
 
@@ -93,6 +93,8 @@ pub fn apply_theme(cx: &mut App) {
     c.popover = hex(RAISED);
     c.popover_foreground = hex(FG);
     c.sidebar = hex(SUNKEN);
+    // bg/surface: the sidebar cards.
+    c.group_box = hex(SURFACE);
     c.sidebar_foreground = hex(FG);
     c.sidebar_border = hex(BORDER);
     c.sidebar_accent = hex(HOVER);
