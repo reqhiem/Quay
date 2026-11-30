@@ -1,6 +1,34 @@
 use super::*;
 
 impl Workspace {
+    /// The quota hotkey: closes the floating card if it is open, else toggles the status bar's
+    /// while Quay is focused, else opens a window of its own. `focused` overrides gpui's view of
+    /// focus, which an X11 key grab disturbs.
+    pub(crate) fn toggle_quota(
+        &mut self,
+        focused: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let closed = self
+            .quota_window
+            .take()
+            .is_some_and(|w| w.update(cx, |_, w, _| w.remove_window()).is_ok());
+        if closed {
+            return;
+        }
+        if focused.unwrap_or_else(|| window.is_window_active()) {
+            self.quota.update(cx, |quota, cx| quota.toggle(cx));
+        } else {
+            match crate::quota::open_window(self.quota.clone(), cx) {
+                Ok(handle) => self.quota_window = Some(handle),
+                Err(e) => {
+                    window.push_notification(Notification::error(e), cx);
+                }
+            }
+        }
+    }
+
     /// What is selected, the quota in the window's true centre, then usage. Both sides grow
     /// from a zero basis, so they stay equal however much each holds.
     pub(super) fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {

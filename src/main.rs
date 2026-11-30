@@ -3,6 +3,7 @@ mod assets;
 mod editor;
 mod files;
 mod history;
+mod hotkey;
 mod instance;
 mod new_tab;
 mod path_drop;
@@ -18,14 +19,15 @@ mod usage;
 mod workspace;
 mod worktree;
 
-use gpui_kit::component::TitleBar;
+use gpui_kit::component::{TitleBar, WindowExt as _, notification::Notification};
 use gpui_kit::*;
 
+use instance::Command;
 use workspace::Workspace;
 
 fn main() {
     let path = instance::socket_path();
-    let listener = match instance::claim(&path) {
+    let listener = match instance::claim(&path, &instance::request_line()) {
         Ok(Some(listener)) => Some(listener),
         Ok(None) => return,
         Err(e) => {
@@ -48,29 +50,35 @@ fn main() {
             window_decorations: Some(WindowDecorations::Client),
             ..TitleBar::window_options()
         };
-        let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
+        let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| Workspace::new(window, cx))
         })
         .expect("failed to open window");
+        let (sender, requests) = async_channel::unbounded();
         if let Some(listener) = listener {
-            let requests = instance::serve(listener);
-            cx.spawn(async move |cx| {
-                while let Ok(command) = requests.recv().await {
-                    match command {
-                        // ponytail: gpui has no way to hand the forwarded token to its Wayland
-                        // activation, so GNOME shows "Quay is ready" instead of raising the window.
-                        instance::Command::Focus => {
-                            let _ = window.update(cx, |_, window, _| window.activate_window());
-                        }
-                    }
-                }
-            })
-            .detach();
+            instance::serve(listener, sender.clone());
             cx.on_app_quit(move |_| {
                 let _ = std::fs::remove_file(&path);
                 async {}
             })
             .detach();
         }
+        hotkey::start(cx.background_executor(), sender);
+        cx.spawn(async move |cx| {
+            while let Ok(command) = requests.recv().await {
+                let _ = window.update(cx, |_, window, cx| match command {
+                    // ponytail: gpui can't use a Wayland activation token, so GNOME may show
+                    // "Quay is ready" instead of raising the window.
+                    Command::Focus => window.activate_window(),
+                    Command::Quota(focused) => workspace.update(cx, |workspace, cx| {
+                        workspace.toggle_quota(focused, window, cx)
+                    }),
+                    Command::Notice(message) => {
+                        window.push_notification(Notification::error(message), cx)
+                    }
+                });
+            }
+        })
+        .detach();
     });
 }

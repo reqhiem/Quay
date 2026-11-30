@@ -179,6 +179,8 @@ impl QuotaCache {
 pub struct QuotaSummary {
     cache: QuotaCache,
     pending: HashMap<Host, Task<()>>,
+    /// Whether the status bar's card is showing.
+    open: bool,
     _refresh: Task<()>,
 }
 
@@ -187,10 +189,25 @@ impl QuotaSummary {
         let mut this = Self {
             cache: QuotaCache::new(),
             pending: HashMap::new(),
+            open: false,
             _refresh: Self::refresh_loop(cx),
         };
         this.fetch_host(Host::Local, cx);
         this
+    }
+
+    pub fn toggle(&mut self, cx: &mut Context<Self>) {
+        self.open = !self.open;
+        cx.notify();
+    }
+
+    /// The card as the floating window shows it.
+    fn card(&self, cx: &App) -> Div {
+        let readings = self
+            .cache
+            .active_entry()
+            .map_or(Readings::default(), |e| e.readings.clone());
+        card(&self.cache.active, &readings, cx)
     }
 
     pub fn set_host(&mut self, host: Host, cx: &mut Context<Self>) {
@@ -319,7 +336,15 @@ impl Render for QuotaSummary {
         } else {
             h_flex().gap_3().children(segments)
         };
+        let this = cx.entity();
         Popover::new("quota-card")
+            .open(self.open)
+            .on_open_change(move |open, _, cx| {
+                this.update(cx, |this, cx| {
+                    this.open = *open;
+                    cx.notify();
+                })
+            })
             .anchor(Anchor::BottomCenter)
             .appearance(false)
             .trigger(
@@ -502,7 +527,9 @@ fn until(secs: u64) -> String {
 }
 
 mod fetch;
+mod window;
 use fetch::{FetchOutcome, fetch};
+pub use window::{init, open_window};
 
 #[cfg(test)]
 mod tests;

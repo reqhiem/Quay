@@ -1,0 +1,262 @@
+//! The global quota hotkey: an X11 key grab, or the GlobalShortcuts portal on Wayland.
+//! `quay quota` over the instance socket covers desktops with neither.
+
+use std::str::FromStr;
+
+use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
+use async_channel::Sender;
+use futures_util::StreamExt as _;
+use gpui_kit::BackgroundExecutor;
+use serde::Deserialize;
+use x11rb::connection::Connection as _;
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, GrabMode, ModMask, Window};
+
+use crate::instance::Command;
+
+const DEFAULT: &str = "ctrl-alt-q";
+const SHORTCUT_ID: &str = "quota";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Binding {
+    mods: ModMask,
+    key: char,
+}
+
+impl FromStr for Binding {
+    type Err = String;
+
+    /// `ctrl-alt-q`: modifiers (`ctrl`, `alt`, `shift`, `super`) then one letter or digit.
+    fn from_str(text: &str) -> Result<Self, String> {
+        let lower = text.to_ascii_lowercase();
+        let mut words: Vec<&str> = lower.split(['-', '+']).map(str::trim).collect();
+        let key = words
+            .pop()
+            .and_then(|key| key.chars().next().filter(|_| key.len() == 1))
+            .filter(char::is_ascii_alphanumeric)
+            .ok_or_else(|| format!("{text:?} must end in one letter or digit"))?;
+        let mut mods = ModMask::default();
+        for word in words {
+            mods |= match word {
+                "ctrl" | "control" => ModMask::CONTROL,
+                "alt" => ModMask::M1,
+                "shift" => ModMask::SHIFT,
+                "super" => ModMask::M4,
+                _ => return Err(format!("{text:?}: unknown modifier {word:?}")),
+            };
+        }
+        if mods == ModMask::default() {
+            return Err(format!("{text:?} needs a modifier"));
+        }
+        Ok(Self { mods, key })
+    }
+}
+
+impl Binding {
+    /// The portal's trigger syntax, e.g. `CTRL+ALT+q`.
+    fn trigger(&self) -> String {
+        let mut parts = Vec::new();
+        for (flag, name) in [
+            (ModMask::CONTROL, "CTRL"),
+            (ModMask::M1, "ALT"),
+            (ModMask::SHIFT, "SHIFT"),
+            (ModMask::M4, "LOGO"),
+        ] {
+            if self.mods.contains(flag) {
+                parts.push(name.to_string());
+            }
+        }
+        parts.push(self.key.to_string());
+        parts.join("+")
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Settings {
+    quota_hotkey: Option<String>,
+}
+
+/// `quota_hotkey` in `settings.json` of Quay's config directory.
+fn configured() -> Result<Binding, String> {
+    let text = crate::project::config_file("settings.json")
+        .and_then(|file| std::fs::read_to_string(file).ok());
+    let Some(text) = text else {
+        return DEFAULT.parse();
+    };
+    let settings: Settings =
+        serde_json::from_str(&text).map_err(|e| format!("settings.json: {e}"))?;
+    settings.quota_hotkey.as_deref().unwrap_or(DEFAULT).parse()
+}
+
+/// Registers the hotkey; every failure reaches the user as a `Command::Notice`.
+pub fn start(executor: &BackgroundExecutor, sender: Sender<Command>) {
+    let binding = match configured() {
+        Ok(binding) => binding,
+        Err(e) => {
+            let _ = sender.send_blocking(Command::Notice(format!("Quota hotkey: {e}")));
+            return;
+        }
+    };
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
+    let failed = sender.clone();
+    let trigger = binding.trigger();
+    let notify = move |e: String| {
+        let _ = failed.send_blocking(Command::Notice(format!(
+            "Quota hotkey {trigger}: {e}. `quay quota` works without it."
+        )));
+    };
+    if wayland {
+        executor
+            .spawn(async move {
+                if let Err(e) = portal(&binding, &sender).await {
+                    notify(e);
+                }
+            })
+            .detach();
+    } else if let Err(e) = x11(&binding, sender) {
+        notify(e);
+    }
+}
+
+async fn portal(binding: &Binding, sender: &Sender<Command>) -> Result<(), String> {
+    let err = |e: ashpd::Error| e.to_string();
+    let shortcuts = GlobalShortcuts::new().await.map_err(err)?;
+    let session = shortcuts
+        .create_session(Default::default())
+        .await
+        .map_err(err)?;
+    let mut activated = shortcuts.receive_activated().await.map_err(err)?;
+    let shortcut = NewShortcut::new(SHORTCUT_ID, "Show the quota card")
+        .preferred_trigger(binding.trigger().as_str());
+    shortcuts
+        .bind_shortcuts(&session, &[shortcut], None, Default::default())
+        .await
+        .map_err(err)?
+        .response()
+        .map_err(err)?;
+    while let Some(event) = activated.next().await {
+        if event.shortcut_id() == SHORTCUT_ID && sender.send(Command::Quota(None)).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Grabs the key on the root window, with and without Caps Lock and Num Lock.
+fn x11(binding: &Binding, sender: Sender<Command>) -> Result<(), String> {
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    let (conn, screen) = x11rb::connect(None).map_err(|e| err(&e))?;
+    let setup = conn.setup();
+    let (min, max) = (setup.min_keycode, setup.max_keycode);
+    let mapping = conn
+        .get_keyboard_mapping(min, max - min + 1)
+        .map_err(|e| err(&e))?
+        .reply()
+        .map_err(|e| err(&e))?;
+    // Latin-1 keysyms for letters and digits are their ASCII codes.
+    let keysym = binding.key as u32;
+    let width = usize::from(mapping.keysyms_per_keycode);
+    let keycode = mapping
+        .keysyms
+        .chunks(width)
+        .position(|syms| syms.contains(&keysym))
+        .map(|i| min + i as u8)
+        .ok_or("the key is not on this keyboard layout")?;
+    let root = setup.roots[screen].root;
+    for lock in [
+        ModMask::default(),
+        ModMask::LOCK,
+        ModMask::M2,
+        ModMask::LOCK | ModMask::M2,
+    ] {
+        conn.grab_key(
+            false,
+            root,
+            binding.mods | lock,
+            keycode,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+        )
+        .map_err(|e| err(&e))?
+        .check()
+        .map_err(|e| format!("another program holds it ({e})"))?;
+    }
+    let active = intern(&conn, b"_NET_ACTIVE_WINDOW")?;
+    let pid = intern(&conn, b"_NET_WM_PID")?;
+    std::thread::spawn(move || {
+        let mut released = None;
+        while let Ok(event) = conn.wait_for_event() {
+            match event {
+                Event::KeyRelease(e) => released = Some(e.time),
+                // Auto-repeat is a release and a press with the same timestamp.
+                Event::KeyPress(e) if released != Some(e.time) => {
+                    let focused = quay_has_focus(&conn, root, active, pid);
+                    if sender.send_blocking(Command::Quota(focused)).is_err() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    Ok(())
+}
+
+fn intern(conn: &impl x11rb::connection::Connection, name: &[u8]) -> Result<Atom, String> {
+    let reply = conn.intern_atom(false, name).map_err(|e| e.to_string())?;
+    Ok(reply.reply().map_err(|e| e.to_string())?.atom)
+}
+
+/// Whether the window manager's active window is Quay's. The grab that delivered the key makes
+/// X send Quay a `FocusOut`, so gpui can't say; `None` when the window manager doesn't tell.
+fn quay_has_focus(
+    conn: &impl x11rb::connection::Connection,
+    root: Window,
+    active: Atom,
+    pid: Atom,
+) -> Option<bool> {
+    let first = |window, property, kind| {
+        let reply = conn
+            .get_property(false, window, property, kind, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        reply.value32()?.next()
+    };
+    let window = first(root, active, AtomEnum::WINDOW)?;
+    Some(first(window, pid, AtomEnum::CARDINAL)? == std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_modifiers_and_key() {
+        let binding: Binding = "Ctrl+Alt+Q".parse().unwrap();
+        assert_eq!(binding.mods, ModMask::CONTROL | ModMask::M1);
+        assert_eq!(binding.key, 'q');
+        assert_eq!(binding.trigger(), "CTRL+ALT+q");
+    }
+
+    #[test]
+    #[ignore = "grabs a key on the real display"]
+    fn a_key_held_by_another_client_fails_to_grab() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let binding: Binding = "ctrl-alt-shift-super-j".parse().unwrap();
+        let (sender, _receiver) = async_channel::unbounded();
+        assert_eq!(x11(&binding, sender.clone()), Ok(()));
+        assert!(x11(&binding, sender).is_err());
+    }
+
+    #[test]
+    fn rejects_bare_and_unknown_bindings() {
+        assert!("q".parse::<Binding>().is_err());
+        assert!("ctrl-alt".parse::<Binding>().is_err());
+        assert!("hyper-q".parse::<Binding>().is_err());
+        assert!("ctrl-f5".parse::<Binding>().is_err());
+    }
+}
