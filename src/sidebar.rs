@@ -28,6 +28,9 @@ pub fn init(cx: &mut App) {
 }
 use crate::worktree;
 
+/// Shared with the title bar so the tabs start at the sidebar's right edge.
+pub const WIDTH: Rems = rems(17.5);
+
 mod avatar;
 mod forms;
 mod remove;
