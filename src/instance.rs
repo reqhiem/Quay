@@ -100,9 +100,16 @@ mod tests {
     #[test]
     fn stale_socket_is_replaced() {
         let path = socket("stale");
-        drop(UnixListener::bind(&path).unwrap());
-        assert!(path.exists());
-        assert!(claim(&path, "focus\n").unwrap().is_some());
+        // Another test forking a child can hold the listener's fd for a moment, which makes the
+        // socket briefly live; try again until the child has exec'd.
+        let replaced = (0..50).any(|_| {
+            let _ = std::fs::remove_file(&path);
+            drop(UnixListener::bind(&path).unwrap());
+            let replaced = claim(&path, "focus\n").unwrap().is_some();
+            std::thread::sleep(Duration::from_millis(10));
+            replaced
+        });
+        assert!(replaced);
         std::fs::remove_file(&path).unwrap();
     }
 
