@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -81,8 +81,11 @@ enum Load {
 /// Events are batched this long before the panel rereads git.
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
-/// How often the panel rereads git while the window is active, when it can't watch the disk.
+/// How often the panel rereads git while the window is active, when watching failed.
 const FALLBACK_POLL: Duration = Duration::from_secs(30);
+
+/// The same for a remote worktree, which can't be watched.
+const REMOTE_POLL: Duration = Duration::from_secs(5);
 
 pub struct FilesPanel {
     worktree: Location,
@@ -110,6 +113,8 @@ pub struct FilesPanel {
     skip: Arc<Mutex<Vec<PathBuf>>>,
     // Replacing the task drops its watcher.
     _watch: Task<()>,
+    /// Why the disk isn't watched; the panel falls back to polling.
+    watch_error: Option<String>,
     menu: Option<menu::OpenMenu>,
     window: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
@@ -137,9 +142,12 @@ impl FilesPanel {
                 this.expanded.remove(id);
             }
         });
-        let activated = cx.observe_window_activation(window, |_, window, cx| {
+        let activated = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 cx.emit(Tick);
+                if this.polling() {
+                    this.load(cx);
+                }
             }
         });
         Self {
@@ -163,6 +171,7 @@ impl FilesPanel {
             dir_loads: HashMap::new(),
             skip: Arc::default(),
             _watch: Task::ready(()),
+            watch_error: None,
             menu: None,
             window: window.window_handle(),
             _subscriptions: vec![expanded, activated],
@@ -170,55 +179,72 @@ impl FilesPanel {
     }
 
     /// Rereads git when the local worktree changes on disk. Without a watcher (remote, or the
-    /// system refused one) it polls slowly while the window is active; remote worktrees only
-    /// tick, they are loaded once per selection.
+    /// system refused one) it polls while the window is active, and the panel says so when
+    /// watching failed.
     fn watch(&mut self, cx: &mut Context<Self>) {
         let (location, window) = (self.worktree.clone(), self.window);
         let skip = Arc::new(Mutex::new(Vec::new()));
         self.skip = skip.clone();
+        self.watch_error = None;
         self._watch = cx.spawn(async move |this, cx| {
             let local = location.host == Host::Local;
             let inbox = Arc::new(Mutex::new(Inbox::default()));
-            let watcher = if local {
-                let (path, inbox) = (location.path.clone(), inbox.clone());
-                cx.background_executor()
+            let mut watcher = None;
+            if local {
+                let (path, inbox, skip) = (location.path.clone(), inbox.clone(), skip.clone());
+                let started = cx
+                    .background_executor()
                     .spawn(async move { start_watching(&path, inbox, skip) })
-                    .await
-                    .inspect_err(|e| {
-                        static LOGGED: Once = Once::new();
-                        LOGGED.call_once(|| {
-                            eprintln!("quay: can't watch files ({e}); polling git every 30 s")
-                        });
-                    })
-                    .ok()
-            } else {
-                None
-            };
-            let watching = watcher.is_some();
+                    .await;
+                match started {
+                    Ok(w) => watcher = Some(w),
+                    Err(e) => {
+                        this.update(cx, |this, cx| {
+                            this.watch_error = Some(e);
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                }
+            }
             // Changes may have landed between the first load and the watch starting.
             poke(&inbox);
             loop {
-                if watching {
+                if let Some(live) = watcher.clone() {
                     pending(&inbox).await;
                     cx.background_executor().timer(DEBOUNCE).await;
                     // Events within the debounce are covered by this refresh.
                     inbox.lock().unwrap().pending = false;
+                    let rewatched = cx
+                        .background_executor()
+                        .spawn({
+                            let (root, inbox, skip) =
+                                (location.path.clone(), inbox.clone(), skip.clone());
+                            async move { rewatch(&live, &root, &inbox, &skip) }
+                        })
+                        .await;
+                    if let Err(e) = rewatched {
+                        watcher = None;
+                        this.update(cx, |this, cx| {
+                            this.watch_error = Some(e);
+                            cx.notify();
+                        })
+                        .ok();
+                    }
                 } else {
-                    cx.background_executor().timer(FALLBACK_POLL).await;
+                    let every = if local { FALLBACK_POLL } else { REMOTE_POLL };
+                    cx.background_executor().timer(every).await;
                     match window.update(cx, |_, window, _| window.is_window_active()) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(_) => break,
                     }
                 }
-                let Ok(read) = this.update(cx, |this, cx| {
+                let Ok((read, show_ignored)) = this.update(cx, |this, cx| {
                     cx.emit(Tick);
-                    local.then(|| (location.clone(), this.show_ignored))
+                    (location.clone(), this.show_ignored)
                 }) else {
                     break;
-                };
-                let Some((read, show_ignored)) = read else {
-                    continue;
                 };
                 // Awaited, so a slow git can't pile up; events meanwhile wait for the next round.
                 let result = cx
@@ -241,6 +267,11 @@ impl FilesPanel {
         });
     }
 
+    /// Without a live watcher the tree only changes when something rereads it.
+    fn polling(&self) -> bool {
+        self.watch_error.is_some() || self.worktree.host != Host::Local
+    }
+
     /// Shows `worktree`, or goes idle with `None`.
     pub fn set_worktree(&mut self, worktree: Option<Location>, cx: &mut Context<Self>) {
         let worktree = worktree.unwrap_or_else(idle);
@@ -252,6 +283,7 @@ impl FilesPanel {
         self.ignored_children.clear();
         self.dir_loads.clear();
         self.revealed = None;
+        self.watch_error = None;
         self.apply(
             Ok(Snapshot {
                 git: true,
@@ -761,6 +793,16 @@ impl Render for FilesPanel {
                             }),
                     ),
             )
+            .children(self.watch_error.as_ref().map(|e| {
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(format!(
+                        "Can't watch for changes ({e}); refreshing on focus"
+                    ))
+            }))
             .child(v_flex().flex_1().min_h_0().child(body))
             .when(self.git, |panel| {
                 panel.child(
@@ -819,7 +861,7 @@ mod menu;
 pub mod ops;
 mod watch;
 use git::{DirEntries, list_dir, snapshot, tree_items};
-use watch::{Inbox, pending, poke, start_watching};
+use watch::{Inbox, pending, poke, rewatch, start_watching};
 
 #[cfg(test)]
 mod tests;
