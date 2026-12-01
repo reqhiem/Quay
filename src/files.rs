@@ -342,12 +342,19 @@ impl FilesPanel {
             // Some folders went unwatched, so they're polled like a missing watcher.
             let mut partial = false;
             let mut retried = Instant::now();
-            let warn = |this: &WeakEntity<Self>, cx: &mut AsyncApp, note: Option<String>| {
-                this.update(cx, |this, cx| {
-                    this.watch_error = note;
-                    cx.notify();
-                })
-                .ok();
+            let mut shown = None;
+            let warn = |this: &WeakEntity<Self>,
+                        cx: &mut AsyncApp,
+                        shown: &mut Option<String>,
+                        note: Option<String>| {
+                if *shown != note {
+                    shown.clone_from(&note);
+                    this.update(cx, |this, cx| {
+                        this.watch_error = note;
+                        cx.notify();
+                    })
+                    .ok();
+                }
             };
             let later = |note: String| {
                 format!("{note}. Changes in them show when Quay regains focus, and every 30 s while it's active.")
@@ -366,13 +373,14 @@ impl FilesPanel {
                         Ok((w, note)) => {
                             watcher = Some(w);
                             partial = note.is_some();
-                            warn(&this, cx, note.map(later));
+                            warn(&this, cx, &mut shown, note.map(later));
                             // Changes may have landed between the last load and the watch starting.
                             poke(&inbox);
                         }
                         Err(e) => warn(
                             &this,
                             cx,
+                            &mut shown,
                             Some(format!(
                                 "Can't watch for changes ({e}). They show on focus, then every 30 s."
                             )),
@@ -411,21 +419,24 @@ impl FilesPanel {
                     match rewatched {
                         Err(note) if !partial => {
                             partial = true;
-                            warn(&this, cx, Some(later(note)));
+                            warn(&this, cx, &mut shown, Some(later(note)));
                         }
                         Ok(true) if partial => {
                             partial = false;
-                            warn(&this, cx, None);
+                            warn(&this, cx, &mut shown, None);
                         }
                         _ => {}
                     }
                 } else {
                     let every = if local { FALLBACK_POLL } else { REMOTE_POLL };
-                    cx.background_executor().timer(every).await;
-                    match window.update(cx, |_, window, _| window.is_window_active()) {
-                        Ok(true) => {}
-                        Ok(false) => continue,
-                        Err(_) => break,
+                    // Until a tick while active, so a failed start isn't retried in the background.
+                    loop {
+                        cx.background_executor().timer(every).await;
+                        match window.update(cx, |_, window, _| window.is_window_active()) {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(_) => return,
+                        }
                     }
                 }
                 let Ok((read, show_ignored)) = this.update(cx, |this, cx| {
