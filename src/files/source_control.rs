@@ -595,6 +595,7 @@ impl FilesPanel {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
                     this.select(staged, menu_path.clone(), cx);
                     this.show_row_menu(event.position, window, cx);
                 }),
