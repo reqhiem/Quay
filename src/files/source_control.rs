@@ -372,7 +372,7 @@ impl FilesPanel {
                     s.child(
                         div()
                             .font_weight(FontWeight::NORMAL)
-                            .text_color(gpui_kit::rgb(theme::TEXT_SUBTLE))
+                            .text_color(gpui_kit::rgb(theme::palette().text_subtle))
                             .child(count.to_string()),
                     )
                 }),
@@ -737,7 +737,7 @@ impl FilesPanel {
                     .child("No changes")
                     .child(
                         div()
-                            .text_color(gpui_kit::rgb(theme::TEXT_SUBTLE))
+                            .text_color(gpui_kit::rgb(theme::palette().text_subtle))
                             .child("The working tree matches HEAD"),
                     ),
             );
