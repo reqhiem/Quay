@@ -703,6 +703,29 @@ fn a_retry_should_watch_the_folders_a_spent_cap_left_out() {
 }
 
 #[test]
+fn git_dirs_a_limit_left_out_should_be_retried_by_a_full_walk() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-git-dirs", &[]);
+    let git_dir = dir.with_extension("git");
+    let _ = fs::remove_dir_all(&git_dir);
+    fs::create_dir(&git_dir).unwrap();
+    // As if the limit hit on a linked worktree's git dir outside it at the start.
+    watches
+        .lock()
+        .unwrap()
+        .git_dirs
+        .push((git_dir.clone(), notify::RecursiveMode::NonRecursive));
+    fs::create_dir(dir.join("a")).unwrap();
+    assert!(wait(&inbox, arrived("a")));
+    assert!(rewatch(&watches, &dir, &inbox, &skip, false).is_err());
+
+    assert_eq!(rewatch(&watches, &dir, &inbox, &skip, true), Ok(true));
+    fs::create_dir(git_dir.join("refs")).unwrap();
+    assert!(wait(&inbox, arrived("refs")));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&git_dir);
+}
+
+#[test]
 fn rewatch_should_tell_when_the_whole_tree_is_watched_again() {
     let (dir, watches, inbox, skip) = watched_folder("quay-watch-whole", &["a"]);
     watches.lock().unwrap().cap = Some(2);

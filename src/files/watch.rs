@@ -221,6 +221,8 @@ pub(super) struct Watches {
     /// Most `dirs` in a folder that isn't a checkout, which also leaves heavy dirs unwatched;
     /// `None` for a checkout.
     pub(super) cap: Option<usize>,
+    /// The git dirs of a linked worktree, outside it, that a watch limit left out.
+    pub(super) git_dirs: Vec<(PathBuf, RecursiveMode)>,
 }
 
 impl Watches {
@@ -310,6 +312,7 @@ pub(super) fn start_watching(
         watcher,
         dirs: HashSet::new(),
         cap: plain.then(plain_dirs),
+        git_dirs: Vec::new(),
     };
     let at = |path: &Path, e: notify::Error| format!("{}: {e}", path.display());
     let mut partial = None;
@@ -320,7 +323,10 @@ pub(super) fn start_watching(
     ] {
         if let Some(dir) = dir.filter(|d| !d.starts_with(root)) {
             match watches.watcher.watch(&dir, mode) {
-                Err(e) if limit_hit(&e) => partial = Some(watches.note()),
+                Err(e) if limit_hit(&e) => {
+                    partial = Some(watches.note());
+                    watches.git_dirs.push((dir, mode));
+                }
                 Err(e) => return Err(at(&dir, e)),
                 Ok(()) => {}
             }
@@ -399,6 +405,12 @@ pub(super) fn rewatch(
             let _ = watches.watcher.unwatch(&dir);
         }
     }
+    if full {
+        let Watches {
+            watcher, git_dirs, ..
+        } = &mut *watches;
+        git_dirs.retain(|(dir, mode)| watcher.watch(dir, *mode).is_err_and(|e| limit_hit(&e)));
+    }
     let mut hit = false;
     for dir in &dirs {
         // A full walk's dir is the worktree itself, watched whatever its name.
@@ -423,5 +435,9 @@ pub(super) fn rewatch(
     found.sort();
     found.dedup();
     *skip = found;
-    if hit { Err(watches.note()) } else { Ok(full) }
+    if hit || !watches.git_dirs.is_empty() {
+        Err(watches.note())
+    } else {
+        Ok(full)
+    }
 }
