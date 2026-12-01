@@ -140,7 +140,7 @@ impl Preferences {
                 }
             }),
             // ponytail: Muffin sometimes grows the window by the shadow right after it maps; correct
-            // it once. Drop this if gpui sets the frame extents before mapping.
+            // it once. Cause unknown (extents are set before map); drop this once found.
             first_bounds: Some(cx.observe_window_bounds(window, |this, window, cx| {
                 if fit(window, cx) {
                     this.first_bounds = None;
