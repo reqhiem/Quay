@@ -246,13 +246,21 @@ impl Watches {
         Ok(())
     }
 
-    /// Drops the dirs notify stopped watching: each of `gone` it watched, and all below it.
+    /// Unwatches each of `gone` it watches, and all below it. notify does that itself when the
+    /// parent's watch sees the move, which the root's never does; for a deleted dir it's a no-op.
     fn forget(&mut self, gone: Vec<PathBuf>) {
         let gone: HashSet<_> = gone.into_iter().filter(|p| self.dirs.contains(p)).collect();
-        if !gone.is_empty() {
-            self.dirs
-                .retain(|d| !d.ancestors().any(|a| gone.contains(a)));
+        if gone.is_empty() {
+            return;
         }
+        let watcher = &mut self.watcher;
+        self.dirs.retain(|d| {
+            let keep = !d.ancestors().any(|a| gone.contains(a));
+            if !keep {
+                let _ = watcher.unwatch(d);
+            }
+            keep
+        });
     }
 }
 

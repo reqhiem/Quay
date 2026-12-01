@@ -578,6 +578,25 @@ fn deleted_and_renamed_folders_should_give_their_watches_back() {
 }
 
 #[test]
+fn moving_the_root_away_should_drop_its_watches() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-root-move", &["a"]);
+    let moved = dir.with_extension("moved");
+    let _ = fs::remove_dir_all(&moved);
+    fs::create_dir(dir.join("a/live")).unwrap();
+    assert!(wait(&inbox, arrived("live")));
+
+    // Nothing watches the root's parent, so notify sees only the root's own move.
+    fs::rename(&dir, &moved).unwrap();
+    assert!(wait(&inbox, |i| i.gone.contains(&dir)));
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
+    inbox.lock().unwrap().pending = false;
+    fs::create_dir(moved.join("a/x")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!inbox.lock().unwrap().pending);
+    let _ = fs::remove_dir_all(&moved);
+}
+
+#[test]
 fn a_rescan_should_drop_the_watches_over_the_cap() {
     let (dir, watches, inbox, skip) = watched_folder("quay-watch-rescan", &["a", "b"]);
     watches.lock().unwrap().cap = Some(2);
