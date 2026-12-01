@@ -1,7 +1,7 @@
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
-use crate::theme::ANSI;
+use crate::theme::palette;
 
 pub(super) const AVATAR_SLOTS: [usize; 4] = [4, 5, 6, 2];
 
@@ -16,7 +16,7 @@ pub(super) fn color(name: &str) -> u32 {
     let hash = name.bytes().fold(0x811c9dc5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
     });
-    ANSI[AVATAR_SLOTS[hash as usize % AVATAR_SLOTS.len()]]
+    palette().ansi[AVATAR_SLOTS[hash as usize % AVATAR_SLOTS.len()]]
 }
 
 #[derive(IntoElement)]

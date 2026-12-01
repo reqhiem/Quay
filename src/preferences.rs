@@ -1,0 +1,384 @@
+//! The Preferences window: About, and Appearance choices that apply live and persist.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, ThemeMode, TitleBar, h_flex, link::Link,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::settings::{self, Appearance, InterfaceSize};
+use crate::theme;
+
+actions!(preferences, [OpenPreferences, Close, Previous, Next]);
+
+const CONTEXT: &str = "Preferences";
+const REPO: &str = "https://github.com/reqhiem/Quay";
+
+pub fn init(cx: &mut App) {
+    let appearance = settings::load();
+    theme::apply(appearance, cx);
+    cx.set_global(appearance);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-,", OpenPreferences, None),
+        KeyBinding::new("escape", Close, Some(CONTEXT)),
+        KeyBinding::new("ctrl-w", Close, Some(CONTEXT)),
+        KeyBinding::new("up", Previous, Some(CONTEXT)),
+        KeyBinding::new("left", Previous, Some(CONTEXT)),
+        KeyBinding::new("down", Next, Some(CONTEXT)),
+        KeyBinding::new("right", Next, Some(CONTEXT)),
+    ]);
+    cx.on_action(|_: &OpenPreferences, cx| open(cx));
+}
+
+struct OpenWindow(AnyWindowHandle);
+
+impl Global for OpenWindow {}
+
+fn open(cx: &mut App) {
+    if let Some(handle) = cx.try_global::<OpenWindow>().map(|open| open.0)
+        && handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    {
+        return;
+    }
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            window_size(cx),
+            cx,
+        ))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Preferences".into()),
+            ..TitleBar::title_bar_options()
+        }),
+        app_id: Some("quay".into()),
+        is_resizable: false,
+        is_minimizable: false,
+        window_decorations: Some(WindowDecorations::Client),
+        ..Default::default()
+    };
+    match gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| Preferences::new(window, cx))
+    }) {
+        Ok((handle, _)) => cx.set_global(OpenWindow(handle)),
+        Err(e) => eprintln!("quay: failed to open preferences: {e}"),
+    }
+}
+
+/// 640 × 440 at Medium, growing with the interface size so the rows keep their layout.
+fn window_size(cx: &App) -> Size<Pixels> {
+    let rem = cx.global::<Appearance>().size.rem();
+    size(px(40. * rem), px(27.5 * rem))
+}
+
+fn set(appearance: Appearance, cx: &mut App) {
+    if *cx.global::<Appearance>() == appearance {
+        return;
+    }
+    cx.set_global(appearance);
+    theme::apply(appearance, cx);
+    if let Err(e) = settings::save(appearance) {
+        eprintln!("quay: failed to save settings: {e}");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    About,
+    Appearance,
+}
+
+struct Preferences {
+    section: Section,
+    nav: FocusHandle,
+    theme: FocusHandle,
+    size: FocusHandle,
+    _resize: Subscription,
+}
+
+impl Preferences {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let nav = cx.focus_handle().tab_index(0).tab_stop(true);
+        window.focus(&nav, cx);
+        Self {
+            section: Section::About,
+            nav,
+            theme: cx.focus_handle().tab_index(1).tab_stop(true),
+            size: cx.focus_handle().tab_index(2).tab_stop(true),
+            // Unlike the size a window opens at, `resize` takes the outer size, shadow included.
+            _resize: cx.observe_global_in::<Appearance>(window, |_, window, cx| {
+                let shadow = window.client_inset().unwrap_or_default() * 2.;
+                window.resize(window_size(cx) + size(shadow, shadow));
+            }),
+        }
+    }
+
+    /// Arrow keys move the focused list's selection, which for a choice applies it.
+    fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current = *cx.global::<Appearance>();
+        if self.nav.is_focused(window) {
+            self.section = if forward {
+                Section::Appearance
+            } else {
+                Section::About
+            };
+            cx.notify();
+        } else if self.theme.is_focused(window) {
+            let mode = if forward {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
+            set(Appearance { mode, ..current }, cx);
+        } else if self.size.is_focused(window) {
+            let sizes = InterfaceSize::ALL;
+            let ix = sizes.iter().position(|&s| s == current.size).unwrap_or(1);
+            let ix = if forward {
+                (ix + 1).min(sizes.len() - 1)
+            } else {
+                ix.saturating_sub(1)
+            };
+            set(
+                Appearance {
+                    size: sizes[ix],
+                    ..current
+                },
+                cx,
+            );
+        }
+    }
+
+    fn nav(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let ring = self.nav.is_focused(window) && window.last_input_was_keyboard();
+        let items = [
+            (Section::About, IconName::Info, "About"),
+            (Section::Appearance, IconName::Palette, "Appearance"),
+        ];
+        v_flex()
+            .id("sections")
+            .track_focus(&self.nav)
+            .w(rems(11.25))
+            .flex_shrink_0()
+            .p_2()
+            .gap_0p5()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .children(items.map(|(section, icon, label)| {
+                let selected = self.section == section;
+                h_flex()
+                    .id(label)
+                    .h_7()
+                    .px_2()
+                    .gap_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(transparent_black())
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.list_hover))
+                    .when(selected, |item| item.bg(theme.list_active).font_medium())
+                    .when(selected && ring, |item| item.border_color(theme.ring))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = section;
+                        cx.notify();
+                    }))
+                    .child(Icon::new(icon).small().text_color(theme.muted_foreground))
+                    .child(label)
+            }))
+    }
+
+    fn about(cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_6()
+            // Full-colour mark: Icon would tint it as a mask.
+            .child(img("icons/app/quay.svg").size_16().mb_1())
+            .child(div().text_xl().font_semibold().child("Quay"))
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(concat!("Version ", env!("CARGO_PKG_VERSION"))),
+            )
+            .child(
+                Link::new("repo").href(REPO).child(
+                    h_flex()
+                        .gap_1()
+                        .text_xs()
+                        .child("github.com/reqhiem/Quay")
+                        .child(Icon::new(IconName::ExternalLink).size_3p5()),
+                ),
+            )
+    }
+
+    fn appearance(&self, window: &Window, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        let current = *cx.global::<Appearance>();
+        let divider = || div().h_px().w_full().bg(theme.border);
+        let modes = [(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")];
+        let sizes = InterfaceSize::ALL.map(|size| (size, size.label()));
+        let keyboard = window.last_input_was_keyboard();
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_4()
+            .p_6()
+            .child(div().text_base().font_semibold().child("Appearance"))
+            .child(divider())
+            .child(row(
+                "Theme",
+                "Window, panels and terminal colours.",
+                segmented(
+                    "theme",
+                    &self.theme,
+                    &modes,
+                    current.mode,
+                    keyboard && self.theme.is_focused(window),
+                    cx,
+                    move |mode, cx| set(Appearance { mode, ..current }, cx),
+                )
+                .w(rems(11.)),
+                cx,
+            ))
+            .child(divider())
+            .child(row(
+                "Interface size",
+                "Panels, tabs and menus. Terminal and editor text keep their size.",
+                segmented(
+                    "size",
+                    &self.size,
+                    &sizes,
+                    current.size,
+                    keyboard && self.size.is_focused(window),
+                    cx,
+                    move |size, cx| set(Appearance { size, ..current }, cx),
+                )
+                .w(rems(15.)),
+                cx,
+            ))
+    }
+}
+
+fn row(title: &str, help: &str, control: impl IntoElement, cx: &App) -> impl IntoElement {
+    h_flex()
+        .gap_4()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .whitespace_nowrap()
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(help.to_string()),
+                ),
+        )
+        .child(control)
+}
+
+/// Options that apply on click; arrow keys move focus and selection together.
+fn segmented<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    focus: &FocusHandle,
+    options: &[(T, &'static str)],
+    selected: T,
+    ring: bool,
+    cx: &App,
+    on_select: impl Fn(T, &mut App) + Clone + 'static,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    h_flex()
+        .id(id)
+        .track_focus(focus)
+        .flex_shrink_0()
+        .h_7()
+        .p_0p5()
+        .gap_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .children(options.iter().map(|&(value, label)| {
+            let on_select = on_select.clone();
+            let active = value == selected;
+            div()
+                .id(label)
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .border_1()
+                .border_color(transparent_black())
+                .text_xs()
+                .font_medium()
+                .cursor_pointer()
+                .text_color(if active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .when(!active, |segment| {
+                    segment.hover(|style| style.bg(theme.list_hover))
+                })
+                .when(active, |segment| segment.bg(theme.list_active))
+                .when(active && ring, |segment| segment.border_color(theme.ring))
+                .on_click(move |_, _, cx| on_select(value, cx))
+                .child(label)
+        }))
+}
+
+impl Render for Preferences {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match self.section {
+            Section::About => Self::about(cx).into_any_element(),
+            Section::Appearance => self.appearance(window, cx).into_any_element(),
+        };
+        let nav = self.nav(window, cx);
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .key_context(CONTEXT)
+            .on_action(cx.listener(|_, _: &Close, window, _| window.remove_window()))
+            .on_action(cx.listener(|this, _: &Previous, window, cx| this.step(false, window, cx)))
+            .on_action(cx.listener(|this, _: &Next, window, cx| this.step(true, window, cx)))
+            .child(
+                TitleBar::new().h_8().pl_3().bg(theme.title_bar).child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme.muted_foreground)
+                        .child("Preferences"),
+                ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .child(nav)
+                    .child(content),
+            )
+    }
+}

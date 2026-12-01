@@ -14,7 +14,7 @@ use alacritty_terminal::{
 use gpui_kit::*;
 
 use super::links::HoveredLink;
-use crate::theme::ANSI;
+use crate::theme::palette;
 
 /// Byte-fed screen, fed from a PTY or a tmux pane.
 pub(crate) struct Emulator {
@@ -267,13 +267,16 @@ pub(super) fn color(color: Color, fg: Hsla, bg: Hsla) -> Hsla {
         Color::Spec(Rgb { r, g, b }) => rgb(u32::from_be_bytes([0, r, g, b])).into(),
         Color::Indexed(index) => indexed(index),
         Color::Named(NamedColor::Background) => bg,
-        Color::Named(name) => ANSI.get(name as usize).map_or(fg, |&hex| rgb(hex).into()),
+        Color::Named(name) => palette()
+            .ansi
+            .get(name as usize)
+            .map_or(fg, |&hex| rgb(hex).into()),
     }
 }
 
 pub(super) fn indexed(index: u8) -> Hsla {
     let hex = match index {
-        0..16 => ANSI[usize::from(index)],
+        0..16 => palette().ansi[usize::from(index)],
         16..232 => {
             let cube = index - 16;
             let level = |step: u8| if step == 0 { 0 } else { 55 + 40 * step };
