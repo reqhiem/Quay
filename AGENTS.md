@@ -28,11 +28,14 @@ Use the skills in `.agents/skills/` before writing code in their area:
 
 - Keep it brief and direct. Smallest change that works; no speculative abstractions.
 - No comments unless strictly necessary: only a short non-obvious why the code can't say. Never the what, no narration, no notes about the change or its history (that goes in the commit or PR).
-- `cargo fmt`, `cargo clippy` and `cargo check` pass before a PR.
+- `cargo fmt`, `cargo clippy` and `cargo test` pass before a push; the pre-push hook runs them.
 
 ## Git
 
-- Branch off `main`; never commit to it directly.
+- `main` is release-only: never commit to, push or check it out locally. Branch off `dev` and open PRs into it (`gh pr create --base dev`).
+- Enable the hooks once per clone: `git config core.hooksPath .githooks`. Never `--no-verify`. `pre-push` runs fmt, clippy and tests on the checked-out branch with a clean tree; CI runs only on `dev` → `main` PRs.
+- `main` is the default branch, so merging into `dev` doesn't close issues: close them by hand.
+- Release: bump `Cargo.toml` and `Cargo.lock` on a branch off `dev` → PR into `dev` → PR `dev` → `main`, merged with a merge commit (never squash or rebase, never delete `dev`) → `git fetch` and tag `vX.Y.Z` on `origin/main`.
 - Atomic commits: one logical change each, building and passing checks on its own.
 - Conventional Commits: `type(scope): subject` (`feat`, `fix`, `refactor`, `docs`, `test`, `chore`, …), imperative, short subject, body only when the why isn't obvious.
 - PRs use `.github/pull_request_template.md`; issues use `.github/ISSUE_TEMPLATE/`.

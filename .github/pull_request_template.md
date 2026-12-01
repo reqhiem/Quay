@@ -6,5 +6,5 @@ Closes #
 
 ## Check
 
-- [ ] `cargo fmt`, `cargo clippy`, `cargo check` pass
+- [ ] Pushed with the hooks on (`cargo fmt`, `clippy`, `test` pass)
 - [ ] Screenshot attached (UI changes)
