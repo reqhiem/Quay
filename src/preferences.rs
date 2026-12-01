@@ -258,8 +258,11 @@ impl Preferences {
         let theme = cx.theme();
         let current = *cx.global::<Appearance>();
         let divider = || div().h_px().w_full().bg(theme.border);
-        let modes = [(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")];
-        let sizes = InterfaceSize::ALL.map(|size| (size, size.label()));
+        let modes = [
+            (ThemeMode::Dark, "Dark", Some(IconName::Moon)),
+            (ThemeMode::Light, "Light", Some(IconName::Sun)),
+        ];
+        let sizes = InterfaceSize::ALL.map(|size| (size, size.label(), None));
         let keyboard = window.last_input_was_keyboard();
         v_flex()
             .flex_1()
@@ -331,7 +334,7 @@ fn row(title: &str, help: &str, control: impl IntoElement, cx: &App) -> impl Int
 fn segmented<T: Copy + PartialEq + 'static>(
     id: &'static str,
     focus: &FocusHandle,
-    options: &[(T, &'static str)],
+    options: &[(T, &'static str, Option<IconName>)],
     selected: T,
     ring: bool,
     cx: &App,
@@ -349,7 +352,7 @@ fn segmented<T: Copy + PartialEq + 'static>(
         .border_1()
         .border_color(theme.border)
         .bg(theme.background)
-        .children(options.iter().map(|&(value, label)| {
+        .children(options.iter().map(|&(value, label, icon)| {
             let on_select = on_select.clone();
             let active = value == selected;
             div()
@@ -359,6 +362,7 @@ fn segmented<T: Copy + PartialEq + 'static>(
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap_1p5()
                 .rounded_sm()
                 .border_1()
                 .border_color(transparent_black())
@@ -376,6 +380,7 @@ fn segmented<T: Copy + PartialEq + 'static>(
                 .when(active, |segment| segment.bg(theme.list_active))
                 .when(active && ring, |segment| segment.border_color(theme.ring))
                 .on_click(move |_, _, cx| on_select(value, cx))
+                .children(icon.map(|icon| Icon::new(icon).size_3p5()))
                 .child(label)
         }))
 }
