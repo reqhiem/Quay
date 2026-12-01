@@ -38,7 +38,10 @@ pub(super) struct Pane {
 
 impl Pane {
     pub(super) fn saved(&self) -> SavedPane {
-        let session = (self.launch.agent == Agent::ClaudeCode)
+        let session = self
+            .launch
+            .agent
+            .resumes()
             .then(|| {
                 self.tracker
                     .as_ref()?

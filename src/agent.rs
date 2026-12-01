@@ -77,6 +77,11 @@ impl Agent {
         }
     }
 
+    /// Whether a restored pane resumes its session, a team its lead's.
+    pub fn resumes(self) -> bool {
+        self.program() == "claude"
+    }
+
     fn yolo_flag(self) -> Option<&'static str> {
         match self {
             Agent::ClaudeCode | Agent::ClaudeTeams | Agent::Antigravity => {

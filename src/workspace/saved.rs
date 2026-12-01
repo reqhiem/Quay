@@ -238,6 +238,23 @@ mod tests {
     }
 
     #[test]
+    fn a_teams_pane_should_restore_with_its_leads_session() {
+        let team = SavedTab::Panes {
+            agent: Agent::ClaudeTeams,
+            layout: SavedLayout::Pane(pane(Agent::ClaudeTeams, Some("lead"))),
+            focused: 0,
+        };
+        let json = serde_json::to_string(&team).unwrap();
+        let SavedTab::Panes { layout, .. } = serde_json::from_str(&json).unwrap() else {
+            unreachable!()
+        };
+        let (mut next, mut panes, mut ratios) = (0, Vec::new(), Vec::new());
+        layout.build(&mut next, &mut panes, &mut ratios);
+        assert_eq!(panes, [(0, pane(Agent::ClaudeTeams, Some("lead")))]);
+        assert!(Agent::ClaudeTeams.resumes() && !Agent::Codex.resumes());
+    }
+
+    #[test]
     fn a_pane_without_yolo_should_restore_with_it_on() {
         let pane: SavedPane = serde_json::from_str(r#"{"agent":"codex"}"#).unwrap();
         assert!(pane.yolo);
