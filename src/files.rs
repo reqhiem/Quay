@@ -64,7 +64,6 @@ pub fn init(cx: &mut App) {
 /// Asks the workspace to open a file of the current worktree, by absolute path.
 pub struct OpenFile(pub Location);
 
-/// Asks the workspace to show a change's diff: `path` is relative to the worktree.
 pub struct OpenDiff {
     pub path: String,
     pub staged: bool,
@@ -75,7 +74,6 @@ pub enum FileOp {
     Duplicate,
     Delete,
     Download,
-    /// Throws away a file's unstaged changes, or deletes it when untracked.
     Discard,
 }
 
@@ -108,12 +106,9 @@ struct Change {
     status: char,
     kind: Kind,
     path: String,
-    /// Porcelain `X` and `Y`: the index and worktree sides.
     index: char,
     worktree: char,
-    /// The original path of a rename or copy.
     from: Option<String>,
-    /// Lines added and removed on the staged and unstaged sides.
     stat: [Option<(u32, u32)>; 2],
 }
 
@@ -126,7 +121,6 @@ impl Change {
         self.worktree != ' ' || self.kind == Kind::Conflict
     }
 
-    /// The letter and colour of one side, for the Staged and Changes groups.
     fn side(&self, staged: bool) -> (char, Kind) {
         match self.kind {
             Kind::Untracked | Kind::Conflict => (self.status, self.kind),
@@ -140,7 +134,6 @@ struct Snapshot {
     /// False for a folder that isn't a checkout: no branch, no changes.
     git: bool,
     branch: Option<String>,
-    /// The short commit a detached HEAD points at.
     detached: Option<String>,
     files: Vec<String>,
     ignored_files: Vec<String>,
@@ -186,9 +179,7 @@ pub struct FilesPanel {
     expanded: HashSet<SharedString>,
     changes_open: bool,
     staged_open: bool,
-    /// Showing Source control rather than the tree.
     source_control: bool,
-    /// The row of the list the keys act on, as (staged, path).
     selected: Option<(bool, String)>,
     /// Where the selection was, so it stays put when its row moves to the other group.
     last_row: usize,
@@ -199,7 +190,6 @@ pub struct FilesPanel {
     committing: bool,
     commit_error: Option<String>,
     pr: Option<(u64, String)>,
-    /// The worktree and branch `pr` was looked up for.
     pr_for: Option<(Location, String)>,
     _pr: Task<()>,
     /// A file revealed before the tree loaded, selected once it has.
@@ -216,7 +206,6 @@ pub struct FilesPanel {
     menu: Option<menu::OpenMenu>,
     search: Entity<InputState>,
     hits: Vec<search::Hit>,
-    /// The result Enter opens.
     hit: usize,
     hits_scroll: ScrollHandle,
     window: AnyWindowHandle,
@@ -625,7 +614,6 @@ impl FilesPanel {
         });
     }
 
-    /// Reruns the search over the listed files; `reset` puts the cursor back on the first hit.
     fn update_hits(&mut self, reset: bool, cx: &mut Context<Self>) {
         self.hits = search::search(&self.files, &self.search.read(cx).value());
         self.hit = if reset {
@@ -796,7 +784,6 @@ fn status_mark(mark: char, kind: Kind, mono: SharedString, cx: &App) -> Div {
 }
 
 impl FilesPanel {
-    /// The flat list of search results, or why there are none.
     fn hits_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;

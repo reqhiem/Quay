@@ -476,7 +476,7 @@ pub(super) fn tree_items(
     (items(&root, "", expanded), dimmed)
 }
 
-/// Parses `git diff --numstat -z`: lines added and removed per path. Binary files are left out.
+/// Binary files are left out.
 pub(super) fn parse_numstat(out: &str) -> HashMap<String, (u32, u32)> {
     let mut stats = HashMap::new();
     let mut fields = out.split('\0');
@@ -500,7 +500,6 @@ pub(super) fn parse_numstat(out: &str) -> HashMap<String, (u32, u32)> {
     stats
 }
 
-/// Stages `paths`, or every change when empty; a deletion is staged too.
 pub(super) fn stage(location: &Location, paths: &[String]) -> Result<(), String> {
     let mut args = vec!["add", "-A", "--"];
     args.extend(paths.iter().map(String::as_str));
@@ -509,7 +508,7 @@ pub(super) fn stage(location: &Location, paths: &[String]) -> Result<(), String>
         .map_err(|e| e.to_string())
 }
 
-/// Unstages `paths`, or everything when empty. Works before the first commit too.
+/// Works before the first commit too.
 pub(super) fn unstage(location: &Location, paths: &[String]) -> Result<(), String> {
     let mut args = vec!["reset", "-q", "--"];
     if paths.is_empty() {
@@ -521,7 +520,6 @@ pub(super) fn unstage(location: &Location, paths: &[String]) -> Result<(), Strin
         .map_err(|e| e.to_string())
 }
 
-/// Throws away a file's unstaged changes; an untracked file is deleted.
 pub fn discard(location: &Location, path: &str, untracked: bool) -> Result<(), String> {
     if untracked {
         return super::ops::delete(&location.path.join(path));
@@ -537,7 +535,6 @@ pub(super) fn commit(location: &Location, message: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// The patch of one file: its staged or unstaged side, or the whole of an untracked file.
 pub(super) fn diff(location: &Location, change: &Change, staged: bool) -> Result<String, String> {
     let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
     if change.kind == Kind::Untracked {

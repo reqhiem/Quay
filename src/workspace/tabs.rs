@@ -253,7 +253,6 @@ impl Workspace {
         self.save_tabs(cx);
     }
 
-    /// Opens the diff of `path` (relative) in the selected worktree, or focuses its tab.
     pub(super) fn open_diff(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
         let Some(key) = self.current.clone() else {
             return;

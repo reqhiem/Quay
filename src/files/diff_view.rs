@@ -13,7 +13,6 @@ enum Body {
     Notice(SharedString),
 }
 
-/// One file's staged or unstaged changes, inline, in a center tab.
 pub struct DiffView {
     worktree: Location,
     path: String,
@@ -65,12 +64,10 @@ impl DiffView {
         this
     }
 
-    /// Whether this shows `path` (relative) of `worktree`, on the `staged` side.
     pub fn shows(&self, worktree: &Location, path: &str, staged: bool) -> bool {
         self.worktree == *worktree && self.path == path && self.staged == staged
     }
 
-    /// The file, as an absolute path.
     pub fn file(&self) -> Location {
         Location {
             host: self.worktree.host.clone(),
@@ -84,7 +81,6 @@ impl DiffView {
         format!("{name} ({side})")
     }
 
-    /// Rereads the diff, while the panel shows this worktree; it knows what changed.
     fn load(&mut self, cx: &mut Context<Self>) {
         let panel = self.files.read(cx);
         if panel.worktree != self.worktree {

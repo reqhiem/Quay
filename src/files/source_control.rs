@@ -7,7 +7,6 @@ use gpui_kit::component::{Disableable as _, WindowExt as _};
 
 use super::*;
 
-/// Lines added and removed, as the rows show them: `+24 −3`, `+88`.
 pub(super) fn stat_label((added, removed): (u32, u32)) -> String {
     let mut parts = Vec::new();
     if added > 0 {
@@ -24,7 +23,6 @@ impl FilesPanel {
         self.worktree.host != Host::Local
     }
 
-    /// The rows the list shows, in order: each change as staged or not.
     fn rows(&self) -> Vec<(bool, &Change)> {
         let staged = self.changes.iter().filter(|c| c.staged());
         let unstaged = self.changes.iter().filter(|c| c.unstaged());
@@ -46,7 +44,6 @@ impl FilesPanel {
             .position(|(s, c)| s == staged && c.path == *path)
     }
 
-    /// Keeps the selection on a row that still exists, at about the same place.
     pub(super) fn clamp_selection(&mut self) {
         if self.selected.is_none() || self.selected_ix().is_some() {
             return;
@@ -83,7 +80,6 @@ impl FilesPanel {
         cx.emit(OpenDiff { path, staged });
     }
 
-    /// Runs a git command that changes the index off the main thread, then rereads.
     fn run_git(
         &mut self,
         op: impl FnOnce(&Location) -> Result<(), String> + Send + 'static,
@@ -131,7 +127,6 @@ impl FilesPanel {
         self.run_git(move |at| git::unstage(at, &all), window, cx);
     }
 
-    /// Asks the workspace to confirm and throw away the unstaged side of `path`.
     pub(crate) fn discard(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(change) = self.change(path).filter(|c| c.worktree != ' ') else {
             return;
@@ -321,7 +316,6 @@ impl FilesPanel {
         );
     }
 
-    /// Files | Source control, with the number of changed files.
     pub(super) fn switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let count = self.changes.len();

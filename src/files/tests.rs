@@ -614,7 +614,6 @@ fn source_control_round_trip_should_stage_unstage_discard_and_commit() {
             .find(|c| c.path == path)
     };
 
-    // Before the first commit: staging and unstaging still work.
     fs::write(dir.join("a.txt"), "one\n").unwrap();
     stage(&loc, &["a.txt".into()]).unwrap();
     assert!(change("a.txt").unwrap().staged());
@@ -628,7 +627,6 @@ fn source_control_round_trip_should_stage_unstage_discard_and_commit() {
     commit(&loc, "first").unwrap();
     assert!(change("a.txt").is_none());
 
-    // A staged edit and an unstaged one on top: the diff sides differ.
     fs::write(dir.join("a.txt"), "two\n").unwrap();
     stage(&loc, &["a.txt".into()]).unwrap();
     fs::write(dir.join("a.txt"), "three\n").unwrap();
@@ -638,14 +636,12 @@ fn source_control_round_trip_should_stage_unstage_discard_and_commit() {
     assert!(diff(&loc, &both, true).unwrap().contains("+two"));
     assert!(diff(&loc, &both, false).unwrap().contains("+three"));
 
-    // Discarding keeps what is staged.
     discard(&loc, "a.txt", false).unwrap();
     assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
     fs::write(dir.join("new.txt"), "x").unwrap();
     discard(&loc, "new.txt", true).unwrap();
     assert!(!dir.join("new.txt").exists());
 
-    // A detached HEAD shows its short commit.
     run(&["checkout", "-q", "--detach"]);
     let detached = snapshot(&loc, false).unwrap();
     assert_eq!(detached.branch, None);

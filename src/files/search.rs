@@ -6,9 +6,7 @@ pub(super) const LIMIT: usize = 200;
 #[derive(Debug, PartialEq)]
 pub(super) struct Hit {
     pub(super) path: String,
-    /// Where the file name starts in `path`.
     pub(super) name: usize,
-    /// The match, as a byte range of the file name.
     pub(super) matched: Range<usize>,
 }
 
@@ -17,7 +15,6 @@ impl Hit {
         &self.path[self.name..]
     }
 
-    /// The folder relative to the root, empty at the root.
     pub(super) fn folder(&self) -> &str {
         self.path[..self.name].trim_end_matches('/')
     }

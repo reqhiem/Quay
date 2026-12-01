@@ -204,7 +204,6 @@ impl Workspace {
         );
     }
 
-    /// Confirms throwing away a file's unstaged changes; an untracked file is deleted instead.
     fn discard_dialog(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let files = self.files.read(cx);
         let worktree = files.worktree().clone();
