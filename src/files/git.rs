@@ -6,6 +6,7 @@ use gpui_kit::*;
 
 use super::{Change, Kind, Snapshot};
 use crate::project::{Host, Location};
+use crate::terminal::without_inherited_env;
 use crate::worktree;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -559,7 +560,8 @@ pub(super) fn diff(location: &Location, change: &Change, staged: bool) -> Result
 /// The open pull request for the checked-out branch, as its number and URL. `None` without one,
 /// or without `gh` or its login.
 pub(super) fn pull_request(path: &Path) -> Option<(u64, String)> {
-    let out = std::process::Command::new("gh")
+    let mut cmd = std::process::Command::new("gh");
+    let out = without_inherited_env(&mut cmd)
         .current_dir(path)
         .args(["pr", "view", "--json", "number,url,state"])
         .output()

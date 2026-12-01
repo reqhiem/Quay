@@ -14,6 +14,7 @@ use super::git::{
 use super::watch::{Inbox, limit_note, on_event, relevant, rewatch, start_watching, watch_tree};
 use super::{Change, Kind};
 use crate::project::{Host, Location};
+use crate::worktree::git_cmd;
 
 #[test]
 fn drops_git_and_ignored_noise_only() {
@@ -189,12 +190,7 @@ fn snapshot_and_list_dir_handle_ignored_entries() {
     fs::write(dir.join(".claude/sub/a.md"), "hi").unwrap();
 
     let git = |args: &[&str]| {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(args)
-            .status()
-            .unwrap();
+        let status = git_cmd().arg("-C").arg(&dir).args(args).status().unwrap();
         assert!(status.success());
     };
     git(&["init", "-q"]);
@@ -261,7 +257,7 @@ fn snapshot_lists_a_folder_that_isnt_a_checkout() {
     }
 
     // `git init` later turns it into a checkout on the next read.
-    let mut init = Command::new("git");
+    let mut init = git_cmd();
     init.arg("-C").arg(&dir).args(["init", "-q"]);
     assert!(init.status().unwrap().success());
     assert!(snapshot(&loc, false).unwrap().git);
@@ -366,7 +362,7 @@ fn new_folders_are_watched_unless_git_ignores_them() {
     let dir = std::env::temp_dir().join(format!("quay-watch-live-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let mut init = Command::new("git");
+    let mut init = git_cmd();
     init.arg("-C").arg(&dir).args(["init", "-q"]);
     assert!(init.status().unwrap().success());
     fs::write(dir.join(".gitignore"), "target/\n").unwrap();
@@ -580,17 +576,11 @@ fn parse_pull_request_should_keep_only_open_ones() {
 
 #[test]
 fn source_control_round_trip_should_stage_unstage_discard_and_commit() {
-    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-        assert!(
-            std::env::var_os(var).is_none(),
-            "{var} is set; refusing to run"
-        );
-    }
     let dir = std::env::temp_dir().join(format!("quay-sc-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let run = |args: &[&str]| {
-        let ok = Command::new("git")
+        let ok = git_cmd()
             .arg("-C")
             .arg(&dir)
             .args(args)

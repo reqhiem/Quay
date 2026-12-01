@@ -34,16 +34,41 @@ pub fn shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
 }
 
-/// Quay may run inside tmux or Claude Code: a stray tmux command in a child must not reach
-/// that session, and an agent started here must not think it is nested in another one. Only
-/// Claude's session markers go; users set CLAUDE_CODE_* config variables globally.
-pub(crate) const INHERITED: [&str; 5] = [
+/// Quay may run inside tmux, Claude Code or a git hook: a stray tmux command in a child must not
+/// reach that session, an agent started here must not think it is nested in another one, and
+/// git must not act on the repository Quay was launched from. Only Claude's session markers go;
+/// users set CLAUDE_CODE_* config variables globally. The git variables are the output of
+/// `git rev-parse --local-env-vars`.
+pub(crate) const INHERITED: [&str; 20] = [
     "TMUX",
     "TMUX_PANE",
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_ENTRYPOINT",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
 ];
+
+/// Removes [`INHERITED`] from the environment `cmd` will start with.
+pub(crate) fn without_inherited_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    for var in INHERITED {
+        cmd.env_remove(var);
+    }
+    cmd
+}
 
 pub(super) fn spawn(
     program: &str,

@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::project::{Host, Location, Worktree};
+use crate::terminal::without_inherited_env;
 
 /// A folder that isn't a checkout lists as no worktrees: it is its own single worktree.
 pub fn list(location: &Location) -> io::Result<Vec<Worktree>> {
@@ -74,7 +75,7 @@ pub(crate) fn run(location: &Location, args: &[&str]) -> io::Result<String> {
 
 /// `git -C <location.path> <args>`, locally or over ssh.
 pub(crate) fn command(location: &Location, args: &[&str]) -> Command {
-    match &location.host {
+    let mut cmd = match &location.host {
         Host::Local => {
             let mut cmd = Command::new("git");
             cmd.env("LC_ALL", "C")
@@ -84,7 +85,16 @@ pub(crate) fn command(location: &Location, args: &[&str]) -> Command {
             cmd
         }
         Host::Ssh(dest) => ssh(dest, &remote_command(location, args)),
-    }
+    };
+    without_inherited_env(&mut cmd);
+    cmd
+}
+
+#[cfg(test)]
+pub(crate) fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    without_inherited_env(&mut cmd);
+    cmd
 }
 
 // An unreachable host would otherwise hold "Loading…" for the full TCP timeout.
@@ -168,6 +178,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::terminal::INHERITED;
 
     #[test]
     fn parse_should_handle_branch_detached_and_bare() {
@@ -208,19 +219,40 @@ mod tests {
     }
 
     #[test]
-    fn local_round_trip_should_create_list_and_remove() {
-        // Under `git rebase --exec` these would point every git call below at the real repo.
-        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-            assert!(
-                std::env::var_os(var).is_none(),
-                "{var} is set; refusing to run"
-            );
+    fn command_should_drop_inherited_repo_env_on_both_hosts() {
+        let cleared = |cmd: &Command, var: &str| {
+            cmd.get_envs()
+                .any(|(k, v)| k == std::ffi::OsStr::new(var) && v.is_none())
+        };
+        for host in [Host::Local, Host::Ssh("h".into())] {
+            let loc = Location {
+                host,
+                path: "/r".into(),
+            };
+            let cmd = command(&loc, &["status"]);
+            assert!(INHERITED.iter().all(|v| cleared(&cmd, v)));
         }
+    }
+
+    #[test]
+    fn inherited_should_cover_every_git_local_env_var() {
+        let out = git_cmd()
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&out.stdout);
+        for var in listed.lines() {
+            assert!(INHERITED.contains(&var), "{var} missing from INHERITED");
+        }
+    }
+
+    #[test]
+    fn local_round_trip_should_create_list_and_remove() {
         let base = std::env::temp_dir().join(format!("quay-wt-{}'s dir", std::process::id()));
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
-            let ok = Command::new("git")
+            let ok = git_cmd()
                 .arg("-C")
                 .arg(&repo)
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
@@ -247,7 +279,11 @@ mod tests {
 
         // the command ssh would send, run through a local shell
         let remote = remote_command(&loc, &["worktree", "list", "--porcelain"]);
-        let out = Command::new("sh").args(["-c", &remote]).output().unwrap();
+        let mut sh = Command::new("sh");
+        let out = without_inherited_env(&mut sh)
+            .args(["-c", &remote])
+            .output()
+            .unwrap();
         assert!(
             parse(&String::from_utf8_lossy(&out.stdout))
                 .iter()
