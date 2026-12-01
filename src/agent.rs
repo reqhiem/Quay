@@ -116,7 +116,8 @@ impl Agent {
 
     /// The argv for a terminal pane, `None` to run the local `$SHELL` in the pane's cwd.
     /// `path` is a path on `location`'s host. Agents run through the login shell so PATH and
-    /// version managers apply; the agent exiting ends the pane, which offers Restart.
+    /// version managers apply; the agent exiting ends the pane, which the workspace turns into
+    /// a shell when the user ended it.
     pub fn command(
         self,
         location: &Location,
