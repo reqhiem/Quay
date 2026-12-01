@@ -415,8 +415,13 @@ pub(super) fn rewatch(
             _ => {}
         }
     }
+    let mut skip = skip.lock().unwrap();
+    // A walk cut short missed some nested repos, so it only adds to the list.
+    if hit {
+        found.append(&mut skip);
+    }
     found.sort();
     found.dedup();
-    *skip.lock().unwrap() = found;
+    *skip = found;
     if hit { Err(watches.note()) } else { Ok(full) }
 }

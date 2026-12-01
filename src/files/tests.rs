@@ -552,6 +552,25 @@ fn a_plain_folder_should_not_watch_what_its_nested_repos_ignore() {
 }
 
 #[test]
+fn a_walk_cut_short_should_keep_what_it_did_not_reach_in_the_skip_list() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-cut", &["app/dist"]);
+    let mut init = git_cmd();
+    init.arg("-C").arg(dir.join("app")).args(["init", "-q"]);
+    assert!(init.status().unwrap().success());
+    fs::write(dir.join("app/.gitignore"), "dist/\n").unwrap();
+    inbox.lock().unwrap().rescan = true;
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
+    assert!(skip.lock().unwrap().contains(&dir.join("app/dist")));
+
+    // Room for the root alone: the walk stops before reaching `app`.
+    watches.lock().unwrap().cap = Some(1);
+    inbox.lock().unwrap().rescan = true;
+    assert!(rewatch(&watches, &dir, &inbox, &skip, false).is_err());
+    assert!(skip.lock().unwrap().contains(&dir.join("app/dist")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn deleted_and_renamed_folders_should_give_their_watches_back() {
     let (dir, watches, inbox, skip) = watched_folder("quay-watch-refund", &["a"]);
     // room for one more folder
