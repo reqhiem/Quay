@@ -649,6 +649,22 @@ fn a_rescan_should_keep_watching_a_folder_renamed_while_events_were_lost() {
 }
 
 #[test]
+fn a_full_walk_should_watch_the_root_whatever_its_name_and_fail_without_it() {
+    let (base, ..) = watched_folder("quay-watch-root", &["target"]);
+    let dir = base.join("target");
+    let (inbox, skip) = (Shared::default(), Shared::default());
+    let (watches, _) = start_watching(&dir, Shared::clone(&inbox), Shared::clone(&skip)).unwrap();
+    inbox.lock().unwrap().rescan = true;
+    assert_eq!(rewatch(&watches, &dir, &inbox, &skip, false), Ok(true));
+    assert!(watches.lock().unwrap().dirs.contains(&dir));
+
+    fs::remove_dir_all(&dir).unwrap();
+    inbox.lock().unwrap().rescan = true;
+    assert!(rewatch(&watches, &dir, &inbox, &skip, false).is_err());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn a_retry_should_watch_the_folders_a_spent_cap_left_out() {
     let (dir, watches, inbox, skip) = watched_folder("quay-watch-retry", &["a"]);
     watches.lock().unwrap().cap = Some(2);

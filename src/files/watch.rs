@@ -401,12 +401,18 @@ pub(super) fn rewatch(
     }
     let mut hit = false;
     for dir in &dirs {
-        if watchable(dir, &found, plain)
-            && let Err(e) = watch_tree(dir, &mut found, plain, &mut |d| watches.watch(d))
-            && limit_hit(&e)
-        {
-            hit = true;
-            break;
+        // A full walk's dir is the worktree itself, watched whatever its name.
+        if !full && !watchable(dir, &found, plain) {
+            continue;
+        }
+        match watch_tree(dir, &mut found, plain, &mut |d| watches.watch(d)) {
+            Err(e) if limit_hit(&e) => {
+                hit = true;
+                break;
+            }
+            // Only the root's own watch fails the walk, and then nothing is watched.
+            Err(e) if full => return Err(format!("{}: {e}", root.display())),
+            _ => {}
         }
     }
     found.sort();
