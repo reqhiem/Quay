@@ -7,8 +7,9 @@ use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
 
 use super::git::{
-    DirEntries, find_command, list_dir, marks, parse_branch, parse_find, parse_ignored, parse_ls,
-    parse_status, snapshot, tree_items,
+    DirEntries, commit, diff, discard, find_command, list_dir, marks, parse_branch, parse_find,
+    parse_ignored, parse_ls, parse_numstat, parse_pull_request, parse_status, snapshot, stage,
+    tree_items, unstage,
 };
 use super::watch::{Inbox, limit_note, on_event, relevant, rewatch, start_watching, watch_tree};
 use super::{Change, Kind};
@@ -476,6 +477,10 @@ fn folders_take_the_strongest_change_below_them() {
         status,
         kind,
         path: path.into(),
+        index: ' ',
+        worktree: status,
+        from: None,
+        stat: [None; 2],
     };
     let marks = marks(&[
         change('?', Kind::Untracked, "src/new.rs"),
@@ -530,5 +535,121 @@ fn a_new_symlink_to_a_dir_should_not_be_walked_for_watches() {
         );
     }
     assert_eq!(inbox.lock().unwrap().new_dirs, [dir.join("real")]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_status_should_keep_both_sides_and_the_renamed_path() {
+    let (_, changes) = parse_status("## main\0MM a.rs\0R  new.rs\0old.rs\0?? c.rs\0UU d.rs\0");
+    let sides: Vec<_> = changes
+        .iter()
+        .map(|c| (c.index, c.worktree, c.staged(), c.unstaged()))
+        .collect();
+    assert_eq!(
+        sides,
+        [
+            ('M', 'M', true, true),
+            ('R', ' ', true, false),
+            ('?', '?', false, true),
+            ('U', 'U', false, true),
+        ]
+    );
+    assert_eq!(changes[1].from.as_deref(), Some("old.rs"));
+    assert_eq!(changes[0].side(true), ('M', Kind::Staged));
+    assert_eq!(changes[0].side(false), ('M', Kind::Modified));
+}
+
+#[test]
+fn parse_numstat_should_read_renames_and_skip_binaries() {
+    let stats = parse_numstat("3\t1\ta.rs\0-\t-\tlogo.png\x0010\t0\t\0old.rs\0new.rs\0");
+    assert_eq!(stats.get("a.rs"), Some(&(3, 1)));
+    assert_eq!(stats.get("new.rs"), Some(&(10, 0)));
+    assert_eq!(stats.len(), 2);
+}
+
+#[test]
+fn parse_pull_request_should_keep_only_open_ones() {
+    let open = r#"{"number":45,"url":"https://x/pull/45","state":"OPEN"}"#;
+    assert_eq!(
+        parse_pull_request(open),
+        Some((45, "https://x/pull/45".into()))
+    );
+    assert_eq!(parse_pull_request(&open.replace("OPEN", "MERGED")), None);
+    assert_eq!(parse_pull_request("not json"), None);
+}
+
+#[test]
+fn source_control_round_trip_should_stage_unstage_discard_and_commit() {
+    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        assert!(
+            std::env::var_os(var).is_none(),
+            "{var} is set; refusing to run"
+        );
+    }
+    let dir = std::env::temp_dir().join(format!("quay-sc-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let run = |args: &[&str]| {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{args:?}");
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.name", "t"]);
+    run(&["config", "user.email", "t@t"]);
+    let loc = Location {
+        host: Host::Local,
+        path: dir.clone(),
+    };
+    let change = |path: &str| {
+        snapshot(&loc, false)
+            .unwrap()
+            .changes
+            .into_iter()
+            .find(|c| c.path == path)
+    };
+
+    // Before the first commit: staging and unstaging still work.
+    fs::write(dir.join("a.txt"), "one\n").unwrap();
+    stage(&loc, &["a.txt".into()]).unwrap();
+    assert!(change("a.txt").unwrap().staged());
+    unstage(&loc, &["a.txt".into()]).unwrap();
+    assert_eq!(change("a.txt").unwrap().kind, Kind::Untracked);
+    let patch = diff(&loc, &change("a.txt").unwrap(), false).unwrap();
+    assert!(patch.contains("+one"), "{patch}");
+
+    stage(&loc, &[]).unwrap();
+    assert!(commit(&loc, "   ").is_err());
+    commit(&loc, "first").unwrap();
+    assert!(change("a.txt").is_none());
+
+    // A staged edit and an unstaged one on top: the diff sides differ.
+    fs::write(dir.join("a.txt"), "two\n").unwrap();
+    stage(&loc, &["a.txt".into()]).unwrap();
+    fs::write(dir.join("a.txt"), "three\n").unwrap();
+    let both = change("a.txt").unwrap();
+    assert_eq!((both.index, both.worktree), ('M', 'M'));
+    assert_eq!(both.stat, [Some((1, 1)), Some((1, 1))]);
+    assert!(diff(&loc, &both, true).unwrap().contains("+two"));
+    assert!(diff(&loc, &both, false).unwrap().contains("+three"));
+
+    // Discarding keeps what is staged.
+    discard(&loc, "a.txt", false).unwrap();
+    assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+    fs::write(dir.join("new.txt"), "x").unwrap();
+    discard(&loc, "new.txt", true).unwrap();
+    assert!(!dir.join("new.txt").exists());
+
+    // A detached HEAD shows its short commit.
+    run(&["checkout", "-q", "--detach"]);
+    let detached = snapshot(&loc, false).unwrap();
+    assert_eq!(detached.branch, None);
+    assert!(detached.detached.is_some_and(|sha| sha.len() >= 7));
+
     let _ = fs::remove_dir_all(&dir);
 }

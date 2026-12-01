@@ -83,6 +83,19 @@ impl Workspace {
                     )
                     .child(div().min_w_0().truncate().child(label))
                 }
+                Tab::Diff(tab) => {
+                    let view = tab.view.read(cx);
+                    let file = view.file();
+                    let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+                    let icon = icon_for(&name, false, false);
+                    row.child(
+                        Icon::new(icon)
+                            .size_4()
+                            .flex_shrink_0()
+                            .text_color(icon_color(icon, cx)),
+                    )
+                    .child(div().min_w_0().truncate().child(view.label()))
+                }
             })
             .child(
                 div()

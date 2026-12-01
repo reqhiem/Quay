@@ -58,10 +58,16 @@ pub(super) struct FileTab {
     pub(super) _subscriptions: Vec<Subscription>,
 }
 
-/// Terminal tabs split into panes; a file tab holds one file.
+pub(super) struct DiffTab {
+    pub(super) id: usize,
+    pub(super) view: Entity<DiffView>,
+}
+
+/// Terminal tabs split into panes; a file tab holds one file, a diff tab one file's changes.
 pub(super) enum Tab {
     Panes(PaneTab),
     File(FileTab),
+    Diff(DiffTab),
 }
 
 impl Tab {
@@ -69,6 +75,7 @@ impl Tab {
         match self {
             Tab::Panes(tab) => tab.id,
             Tab::File(tab) => tab.id,
+            Tab::Diff(tab) => tab.id,
         }
     }
 
@@ -76,20 +83,21 @@ impl Tab {
         match self {
             Tab::Panes(tab) => tab.focus_handle(cx),
             Tab::File(tab) => tab.view.focus_handle(cx),
+            Tab::Diff(tab) => tab.view.focus_handle(cx),
         }
     }
 
     pub(super) fn panes(&self) -> Option<&PaneTab> {
         match self {
             Tab::Panes(tab) => Some(tab),
-            Tab::File(_) => None,
+            _ => None,
         }
     }
 
     pub(super) fn panes_mut(&mut self) -> Option<&mut PaneTab> {
         match self {
             Tab::Panes(tab) => Some(tab),
-            Tab::File(_) => None,
+            _ => None,
         }
     }
 }
@@ -243,6 +251,34 @@ impl Workspace {
         // File tabs count too: they block removing the worktree under an unsaved editor.
         self.sync_sidebar(cx);
         self.save_tabs(cx);
+    }
+
+    /// Opens the diff of `path` (relative) in the selected worktree, or focuses its tab.
+    pub(super) fn open_diff(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
+        let Some(key) = self.current.clone() else {
+            return;
+        };
+        let open = self.set().and_then(|set| {
+            set.tabs.iter().position(
+                |tab| matches!(tab, Tab::Diff(tab) if tab.view.read(cx).shows(&key, &path, staged)),
+            )
+        });
+        // Focus stays in the list that asked, so the next key can stage what was just reviewed.
+        if let Some(ix) = open {
+            if let Some(set) = self.set_mut() {
+                set.activate(ix);
+            }
+        } else {
+            let files = self.files.clone();
+            let view = cx.new(|cx| DiffView::new(key.clone(), path, staged, files, cx));
+            let id = self.next_pane_id();
+            let set = self.sets.entry(key).or_default();
+            set.tabs.push(Tab::Diff(DiffTab { id, view }));
+            set.activate(set.tabs.len() - 1);
+            self.sync_sidebar(cx);
+        }
+        self.save_tabs(cx);
+        cx.notify();
     }
 
     fn add_file_tab(
@@ -592,15 +628,27 @@ impl Workspace {
             .iter()
             .map(|(key, set)| SavedSet {
                 worktree: key.clone(),
-                active: set.active,
+                // Diff tabs aren't kept, so the active one counts only the tabs that are.
+                active: set.tabs[..set.active.min(set.tabs.len())]
+                    .iter()
+                    .filter(|tab| !matches!(tab, Tab::Diff(_)))
+                    .count()
+                    .min(
+                        set.tabs
+                            .iter()
+                            .filter(|tab| !matches!(tab, Tab::Diff(_)))
+                            .count()
+                            .saturating_sub(1),
+                    ),
                 tabs: set
                     .tabs
                     .iter()
-                    .map(|tab| match tab {
-                        Tab::Panes(tab) => tab.saved(cx),
-                        Tab::File(tab) => SavedTab::File {
+                    .filter_map(|tab| match tab {
+                        Tab::Panes(tab) => Some(tab.saved(cx)),
+                        Tab::File(tab) => Some(SavedTab::File {
                             file: tab.view.read(cx).file().clone(),
-                        },
+                        }),
+                        Tab::Diff(_) => None,
                     })
                     .collect(),
             })

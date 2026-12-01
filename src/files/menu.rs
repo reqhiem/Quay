@@ -75,9 +75,23 @@ impl FilesPanel {
         let (id, is_dir) = (entry.item().id.clone(), entry.is_folder());
         let position = row_bottom(tree.scroll_handle(), ix);
         let (panel, worktree) = (cx.weak_entity(), self.worktree.clone());
-        let view = PopupMenu::build(window, cx, move |menu, _, _| {
-            file_menu(menu, panel, &worktree, &id, is_dir)
-        });
+        self.open_menu(
+            position,
+            move |menu| file_menu(menu, panel.clone(), &worktree, &id, is_dir),
+            window,
+            cx,
+        );
+    }
+
+    /// Opens a menu at `position`; dismissing it hands focus back to where it was.
+    pub(super) fn open_menu(
+        &mut self,
+        position: Point<Pixels>,
+        build: impl Fn(PopupMenu) -> PopupMenu + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = PopupMenu::build(window, cx, move |menu, _, _| build(menu));
         let previous = window.focused(cx);
         let menu_focus = view.focus_handle(cx);
         menu_focus.focus(window, cx);

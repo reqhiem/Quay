@@ -23,7 +23,7 @@ use gpui_kit::*;
 
 use crate::agent::Agent;
 use crate::editor::{self, Choice, FileEvent, FileView, confirm};
-use crate::files::{self, FileRequest, FilesPanel, OpenFile};
+use crate::files::{self, DiffView, FileRequest, FilesPanel, OpenDiff, OpenFile};
 use crate::history::History;
 use crate::new_tab::{self, Launch};
 use crate::ports::PortsSummary;
@@ -130,6 +130,9 @@ impl Workspace {
         let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.0.clone(), window, cx)
         });
+        let diff = cx.subscribe(&files, |this, _, event: &OpenDiff, cx| {
+            this.open_diff(event.path.clone(), event.staged, cx)
+        });
         let file_op = cx.subscribe_in(
             &files,
             window,
@@ -164,7 +167,7 @@ impl Workspace {
             quota: cx.new(QuotaSummary::new),
             quota_window: None,
             _usage: Self::watch_usage(cx),
-            _subscriptions: vec![refresh, select, open, file_op, quit],
+            _subscriptions: vec![refresh, select, open, diff, file_op, quit],
         };
         window.focus(&this.focus, cx);
         this
@@ -184,6 +187,7 @@ impl Render for Workspace {
         let content = match (self.active_tab(), &self.current) {
             (Some(Tab::Panes(tab)), _) => self.render_layout(tab, &tab.layout, window, cx),
             (Some(Tab::File(tab)), _) => tab.view.clone().into_any_element(),
+            (Some(Tab::Diff(tab)), _) => tab.view.clone().into_any_element(),
             (None, Some(worktree)) => self.no_tabs(worktree, cx).into_any_element(),
             (None, None) if has_projects => self.no_selection(cx).into_any_element(),
             (None, None) => self.no_projects(cx).into_any_element(),

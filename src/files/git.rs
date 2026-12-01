@@ -27,7 +27,27 @@ pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapsh
         Err(e) if e == worktree::NOT_A_REPO => return plain_snapshot(location, show_ignored),
         status => status?,
     };
-    let (branch, changes) = parse_status(&status);
+    let (branch, mut changes) = parse_status(&status);
+    let detached = if branch.is_none() && status.starts_with("## HEAD (no branch)") {
+        git(&["rev-parse", "--short", "HEAD"])
+            .ok()
+            .map(|sha| sha.trim().to_owned())
+    } else {
+        None
+    };
+    // Remote worktrees are polled, and each call is an ssh round trip.
+    if !changes.is_empty() && location.host == Host::Local {
+        for (side, cached) in [(0, true), (1, false)] {
+            let mut args = vec!["--no-optional-locks", "diff", "--numstat", "-z"];
+            if cached {
+                args.push("--cached");
+            }
+            let stats = parse_numstat(&git(&args).unwrap_or_default());
+            for change in &mut changes {
+                change.stat[side] = stats.get(&change.path).copied();
+            }
+        }
+    }
     let listed = git(&[
         "--no-optional-locks",
         "ls-files",
@@ -79,6 +99,7 @@ pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapsh
     Ok(Snapshot {
         git: true,
         branch,
+        detached,
         files,
         ignored_files,
         ignored_dirs,
@@ -135,6 +156,7 @@ fn plain_snapshot(location: &Location, hidden: bool) -> Result<Snapshot, String>
     Ok(Snapshot {
         git: false,
         branch: None,
+        detached: None,
         files,
         ignored_files: Vec::new(),
         ignored_dirs: Vec::new(),
@@ -284,7 +306,7 @@ pub(super) fn parse_branch(line: &str) -> Option<String> {
 }
 
 /// One side of a porcelain `XY` pair: its letter and what it means there.
-fn side(letter: char, index: bool) -> Option<(char, Kind)> {
+pub(super) fn side(letter: char, index: bool) -> Option<(char, Kind)> {
     let kind = match letter {
         ' ' => return None,
         'A' => Kind::Added,
@@ -336,13 +358,19 @@ pub(super) fn parse_status(out: &str) -> (Option<String>, Vec<Change>) {
                 .max_by_key(|&(_, kind)| kind)
                 .unwrap_or(('M', Kind::Modified))
         };
-        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            fields.next(); // the original path of a rename or copy
-        }
+        let from = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            fields.next().map(str::to_owned)
+        } else {
+            None
+        };
         changes.push(Change {
             status,
             kind,
             path: path.to_owned(),
+            index: x,
+            worktree: y,
+            from,
+            stat: [None; 2],
         });
     }
     (branch, changes)
@@ -446,4 +474,112 @@ pub(super) fn tree_items(
         populate_lazy(node, dir_path, ignored_children, &mut dimmed);
     }
     (items(&root, "", expanded), dimmed)
+}
+
+/// Parses `git diff --numstat -z`: lines added and removed per path. Binary files are left out.
+pub(super) fn parse_numstat(out: &str) -> HashMap<String, (u32, u32)> {
+    let mut stats = HashMap::new();
+    let mut fields = out.split('\0');
+    while let Some(field) = fields.next() {
+        let mut parts = field.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        // A rename leaves the path empty and gives the old and new paths as the next fields.
+        let path = if path.is_empty() {
+            fields.next();
+            fields.next().unwrap_or_default()
+        } else {
+            path
+        };
+        if let (Ok(added), Ok(removed)) = (added.parse(), removed.parse()) {
+            stats.insert(path.to_owned(), (added, removed));
+        }
+    }
+    stats
+}
+
+/// Stages `paths`, or every change when empty; a deletion is staged too.
+pub(super) fn stage(location: &Location, paths: &[String]) -> Result<(), String> {
+    let mut args = vec!["add", "-A", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    worktree::run(location, &args)
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// Unstages `paths`, or everything when empty. Works before the first commit too.
+pub(super) fn unstage(location: &Location, paths: &[String]) -> Result<(), String> {
+    let mut args = vec!["reset", "-q", "--"];
+    if paths.is_empty() {
+        args.push(".");
+    }
+    args.extend(paths.iter().map(String::as_str));
+    worktree::run(location, &args)
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// Throws away a file's unstaged changes; an untracked file is deleted.
+pub fn discard(location: &Location, path: &str, untracked: bool) -> Result<(), String> {
+    if untracked {
+        return super::ops::delete(&location.path.join(path));
+    }
+    worktree::run(location, &["checkout", "-q", "--", path])
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn commit(location: &Location, message: &str) -> Result<(), String> {
+    worktree::run(location, &["commit", "-q", "-m", message])
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// The patch of one file: its staged or unstaged side, or the whole of an untracked file.
+pub(super) fn diff(location: &Location, change: &Change, staged: bool) -> Result<String, String> {
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
+    if change.kind == Kind::Untracked {
+        args.extend(["--no-index", "--", "/dev/null", &change.path]);
+    } else {
+        if staged {
+            args.push("--cached");
+        }
+        args.extend(["--", &change.path]);
+        args.extend(change.from.as_deref().filter(|_| staged));
+    }
+    let out = worktree::command(location, &args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    // `--no-index` exits 1 when the files differ, which they always do here.
+    match out.status.code() {
+        Some(0 | 1) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+    }
+}
+
+/// The open pull request for the checked-out branch, as its number and URL. `None` without one,
+/// or without `gh` or its login.
+pub(super) fn pull_request(path: &Path) -> Option<(u64, String)> {
+    let out = std::process::Command::new("gh")
+        .current_dir(path)
+        .args(["pr", "view", "--json", "number,url,state"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_pull_request(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub(super) fn parse_pull_request(json: &str) -> Option<(u64, String)> {
+    #[derive(serde::Deserialize)]
+    struct Pr {
+        number: u64,
+        url: String,
+        state: String,
+    }
+    let pr: Pr = serde_json::from_str(json).ok()?;
+    (pr.state == "OPEN").then_some((pr.number, pr.url))
 }

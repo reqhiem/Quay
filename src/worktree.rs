@@ -62,26 +62,28 @@ pub fn delete_branch(location: &Location, branch: &str) -> io::Result<()> {
 /// Runs `git -C <location.path> <args>` locally or over ssh; stdout on success, stderr as the error.
 /// ponytail: paths go through `to_string_lossy`, so non-UTF-8 paths are mangled; `~` is not expanded remotely.
 pub(crate) fn run(location: &Location, args: &[&str]) -> io::Result<String> {
-    let mut cmd;
-    match &location.host {
-        Host::Local => {
-            cmd = Command::new("git");
-            cmd.env("LC_ALL", "C")
-                .arg("-C")
-                .arg(&location.path)
-                .args(args);
-        }
-        Host::Ssh(dest) => {
-            cmd = ssh(dest, &remote_command(location, args));
-        }
-    }
-    let out = cmd.output()?;
+    let out = command(location, args).output()?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(io::Error::other(friendly(&String::from_utf8_lossy(
             &out.stderr,
         ))))
+    }
+}
+
+/// `git -C <location.path> <args>`, locally or over ssh.
+pub(crate) fn command(location: &Location, args: &[&str]) -> Command {
+    match &location.host {
+        Host::Local => {
+            let mut cmd = Command::new("git");
+            cmd.env("LC_ALL", "C")
+                .arg("-C")
+                .arg(&location.path)
+                .args(args);
+            cmd
+        }
+        Host::Ssh(dest) => ssh(dest, &remote_command(location, args)),
     }
 }
 
