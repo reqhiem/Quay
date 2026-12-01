@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 const LOG: &str = "quay.log";
-const MARKER: &str = "crashed";
+const MARKER: &str = "running";
 const MAX_LEN: u64 = 1 << 20;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -24,8 +24,8 @@ fn state_dir(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     Some(state.join("quay"))
 }
 
-/// Creates `dir`, cuts the log once it passes 1 MB, and consumes the crash marker.
-/// `None` when the log can't be written; `Some(true)` when the last run crashed.
+/// Creates `dir`, cuts the log once it passes 1 MB, and marks this run as in progress.
+/// `None` when the log can't be written; `Some(true)` when the last run never cleared its mark.
 fn prepare(dir: &Path) -> Option<bool> {
     fs::create_dir_all(dir).ok()?;
     let log = dir.join(LOG);
@@ -37,7 +37,16 @@ fn prepare(dir: &Path) -> Option<bool> {
         .append(true)
         .open(&log)
         .ok()?;
-    Some(fs::remove_file(dir.join(MARKER)).is_ok())
+    let unclean = dir.join(MARKER).exists();
+    fs::write(dir.join(MARKER), "").ok()?;
+    Some(unclean)
+}
+
+/// Clears the in-progress mark; a mark left behind means the run didn't end cleanly.
+pub fn quit() {
+    if let Some(dir) = DIR.get() {
+        let _ = fs::remove_file(dir.join(MARKER));
+    }
 }
 
 fn append(text: &str) {
@@ -79,7 +88,7 @@ impl Log for Logger {
 }
 
 /// Logs warnings, errors and panics to stderr and the state-dir log. Returns the log path
-/// when the previous run ended in a main-thread panic.
+/// when the previous run didn't end cleanly.
 pub fn init() -> Option<PathBuf> {
     let _ = log::set_logger(&Logger);
     log::set_max_level(LevelFilter::Warn);
@@ -92,11 +101,6 @@ pub fn init() -> Option<PathBuf> {
             now(),
             Backtrace::force_capture()
         ));
-        if name == "main"
-            && let Some(dir) = DIR.get()
-        {
-            let _ = fs::write(dir.join(MARKER), "");
-        }
         previous(info);
     }));
     let dir = state_dir(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))?;
@@ -126,12 +130,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(prepare(&dir), Some(false));
         fs::write(dir.join(LOG), vec![b'x'; MAX_LEN as usize + 1]).unwrap();
-        fs::write(dir.join(MARKER), "").unwrap();
         assert_eq!(prepare(&dir), Some(true));
-        assert_eq!(fs::metadata(dir.join(LOG)).unwrap().len(), 0);
+        fs::remove_file(dir.join(MARKER)).unwrap();
         assert_eq!(prepare(&dir), Some(false));
+        assert_eq!(fs::metadata(dir.join(LOG)).unwrap().len(), 0);
         fs::write(dir.join(LOG), vec![b'x'; MAX_LEN as usize]).unwrap();
-        prepare(&dir);
+        assert_eq!(prepare(&dir), Some(true));
         assert_eq!(fs::metadata(dir.join(LOG)).unwrap().len(), MAX_LEN);
         fs::remove_dir_all(&dir).unwrap();
         let file = std::env::temp_dir().join(format!("quay-crash-file-{}", std::process::id()));

@@ -73,10 +73,18 @@ fn main() {
             })
             .detach();
         }
+        cx.on_app_quit(|_| {
+            crash_log::quit();
+            async {}
+        })
+        .detach();
         if let Some(log) = crashed {
-            let message = format!("Quay closed unexpectedly last time. Log: {}", log.display());
+            let message = format!(
+                "Quay didn't close cleanly last time. Log: {}",
+                log.display()
+            );
             let _ = window.update(cx, |_, window, cx| {
-                window.push_notification(Notification::error(message), cx)
+                window.push_notification(Notification::error(message).autohide(false), cx)
             });
         }
         hotkey::start(cx.background_executor(), sender);
