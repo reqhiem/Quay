@@ -156,8 +156,8 @@ impl Workspace {
             PaneView::Terminal(view) => {
                 let mut rang = false;
                 subscriptions.extend([
-                    cx.subscribe(view, move |this, _, event, cx| {
-                        this.pane_exited(id, event, cx)
+                    cx.subscribe_in(view, window, move |this, _, event, window, cx| {
+                        this.pane_exited(id, event, window, cx)
                     }),
                     // A background tab isn't painted, so its bell must wake the title bar, and
                     // the sidebar for a hidden worktree.
@@ -171,8 +171,8 @@ impl Workspace {
                 ]);
             }
             PaneView::Team(view) => subscriptions.extend([
-                cx.subscribe(view, move |this, _, event, cx| {
-                    this.pane_exited(id, event, cx)
+                cx.subscribe_in(view, window, move |this, _, event, window, cx| {
+                    this.pane_exited(id, event, window, cx)
                 }),
                 // Teammates come and go.
                 cx.observe(view, |this, _, cx| {
@@ -244,10 +244,13 @@ impl Workspace {
         })
     }
 
+    /// An agent the user ended becomes a shell in the same place; anything else keeps the
+    /// pane with the exit callout.
     pub(super) fn pane_exited(
         &mut self,
         id: PaneId,
         event: &TerminalEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let TerminalEvent::Exited(code) = event;
@@ -258,8 +261,33 @@ impl Workspace {
         else {
             return;
         };
-        pane.exited = Some(*code);
+        if !ends_as_shell(pane.launch.agent, *code) {
+            pane.exited = Some(*code);
+            self.sync_sidebar(cx);
+            return cx.notify();
+        }
+        let launch = shell_launch(&pane.launch);
+        let had_focus = pane.view.focus_handle(cx).contains_focused(window, cx);
+        let focused = window.focused(cx);
+        let shell = self.new_pane(id, launch, None, window, cx);
+        if let Some(tab) = self
+            .all_tabs_mut()
+            .filter_map(Tab::panes_mut)
+            .find(|t| t.panes.contains_key(&id))
+        {
+            tab.panes.insert(id, shell);
+            // Splits are always shells, so the agent that named the tab is gone.
+            tab.agent = Agent::Shell;
+        }
+        // The new terminal takes focus itself; give it back unless the agent had it.
+        if !had_focus {
+            match focused {
+                Some(focused) => window.focus(&focused, cx),
+                None => self.focus_active(window, cx),
+            }
+        }
         self.sync_sidebar(cx);
+        self.save_tabs(cx);
         cx.notify();
     }
 
@@ -376,5 +404,84 @@ impl Workspace {
             .collect();
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_status(status, cx));
+    }
+}
+
+/// Every agent exits 0 when the user ends it (Ctrl+C, Ctrl+D, `/exit`), and non-zero when it
+/// can't start (127 not installed, 1 for an unknown `--resume`), which keeps its error. `None`
+/// is a signal, or a team whose tmux died. A shell that exits never respawns.
+fn ends_as_shell(agent: Agent, code: Option<i32>) -> bool {
+    agent != Agent::Shell && code == Some(0)
+}
+
+/// A shell where `launch` ran, on the same host.
+fn shell_launch(launch: &Launch) -> Launch {
+    Launch {
+        location: launch.location.clone(),
+        path: launch.path.clone(),
+        agent: Agent::Shell,
+        yolo: launch.yolo,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not a glob: gpui_kit's `test` macro would shadow the std one.
+    use super::{Agent, Host, Launch, Location, ends_as_shell, shell_launch};
+
+    fn agent_at(host: Host) -> Launch {
+        Launch {
+            location: Location {
+                host,
+                path: "/repo".into(),
+            },
+            path: "/repo/wt".into(),
+            agent: Agent::Codex,
+            yolo: true,
+        }
+    }
+
+    #[test]
+    fn shell_launch_should_open_a_local_shell_in_the_worktree() {
+        let shell = shell_launch(&agent_at(Host::Local));
+        assert_eq!(
+            (shell.command(None), shell.cwd()),
+            (None, "/repo/wt".into())
+        );
+    }
+
+    #[test]
+    fn shell_launch_should_open_a_remote_shell_over_ssh() {
+        let shell = shell_launch(&agent_at(Host::Ssh("me@box".into())));
+        let argv = shell.command(None).unwrap();
+        assert_eq!(argv.last().unwrap(), r#"cd '/repo/wt' && exec "$SHELL" -l"#);
+    }
+
+    const AGENTS: [Agent; 4] = [
+        Agent::ClaudeCode,
+        Agent::ClaudeTeams,
+        Agent::Codex,
+        Agent::Antigravity,
+    ];
+
+    #[test]
+    fn ends_as_shell_should_turn_an_agent_the_user_ended_into_a_shell() {
+        assert!(
+            AGENTS
+                .into_iter()
+                .all(|agent| ends_as_shell(agent, Some(0)))
+        );
+    }
+
+    #[test]
+    fn ends_as_shell_should_keep_the_error_of_an_agent_that_failed() {
+        for code in [Some(1), Some(127), Some(130), None] {
+            assert!(AGENTS.into_iter().all(|agent| !ends_as_shell(agent, code)));
+        }
+    }
+
+    #[test]
+    fn ends_as_shell_should_never_respawn_a_shell() {
+        assert!(!ends_as_shell(Agent::Shell, Some(0)));
     }
 }
