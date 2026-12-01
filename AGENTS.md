@@ -15,6 +15,7 @@ Use the skills in `.agents/skills/` before writing code in their area:
 - `rust-best-practices`: all Rust code.
 - `rust-async-patterns`: async, PTYs, SSH, I/O.
 - `find-skills`: when a task needs a skill we don't have.
+- `triage`: turning a request into GitHub issues; UI changes go to Figma first.
 
 ## Workflow
 
