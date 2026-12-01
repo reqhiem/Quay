@@ -47,7 +47,7 @@ fn open(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            window_size(cx),
+            outer_size(SHADOW, cx),
             cx,
         ))),
         titlebar: Some(TitlebarOptions {
@@ -68,10 +68,17 @@ fn open(cx: &mut App) {
     }
 }
 
-/// 640 × 440 at Medium, growing with the interface size so the rows keep their layout.
-fn window_size(cx: &App) -> Size<Pixels> {
+/// gpui-component's client-side shadow, which `WindowBorder` sets as the inset on first render.
+#[cfg(target_os = "linux")]
+const SHADOW: Pixels = px(20.);
+#[cfg(not(target_os = "linux"))]
+const SHADOW: Pixels = px(0.);
+
+/// Both the open bounds and `Window::resize` take the outer size, so the shadow is added here:
+/// 640 × 440 inside it at Medium, growing with the interface size so the rows keep their layout.
+fn outer_size(inset: Pixels, cx: &App) -> Size<Pixels> {
     let rem = cx.global::<Appearance>().size.rem();
-    size(px(40. * rem), px(27.5 * rem))
+    size(px(40. * rem) + inset * 2., px(27.5 * rem) + inset * 2.)
 }
 
 fn set(appearance: Appearance, cx: &mut App) {
@@ -108,10 +115,8 @@ impl Preferences {
             nav,
             theme: cx.focus_handle().tab_index(1).tab_stop(true),
             size: cx.focus_handle().tab_index(2).tab_stop(true),
-            // Unlike the size a window opens at, `resize` takes the outer size, shadow included.
             _resize: cx.observe_global_in::<Appearance>(window, |_, window, cx| {
-                let shadow = window.client_inset().unwrap_or_default() * 2.;
-                window.resize(window_size(cx) + size(shadow, shadow));
+                window.resize(outer_size(window.client_inset().unwrap_or(SHADOW), cx));
             }),
         }
     }
