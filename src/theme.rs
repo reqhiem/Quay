@@ -1,7 +1,7 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::component::{Theme, ThemeConfig};
+use gpui_kit::component::{Theme, ThemeConfig, ThemeRegistry};
 use gpui_kit::{App, SharedString};
 
 use crate::settings::Appearance;
@@ -141,6 +141,14 @@ pub fn apply(appearance: Appearance, cx: &mut App) {
     config.name = "Quay Adeberry".into();
     config.mode = mode;
     config.font_size = Some(appearance.size.rem());
+    // Without one, a mode switch keeps the previous mode's syntax colours.
+    let registry = ThemeRegistry::global(cx);
+    let default = if mode.is_dark() {
+        registry.default_dark_theme()
+    } else {
+        registry.default_light_theme()
+    };
+    config.highlight = default.highlight.clone();
     config.font_family = Some("Geist".into());
     config.mono_font_family = Some("Geist Mono".into());
 
