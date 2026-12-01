@@ -319,12 +319,11 @@ impl FilesPanel {
     pub(super) fn switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let count = self.changes.len();
-        let segment = |label: &'static str, selected: bool, show: bool| {
+        let segment = |label: &'static str, icon: IconName, selected: bool, show: bool| {
             h_flex()
                 .id(label)
                 .role(Role::Tab)
                 .aria_label(label)
-                .flex_1()
                 .min_w_0()
                 .justify_center()
                 .gap_1p5()
@@ -345,7 +344,8 @@ impl FilesPanel {
                     this.source_control = show;
                     cx.notify();
                 }))
-                .child(label)
+                .child(Icon::new(icon).size_3p5())
+                .child(div().min_w_0().truncate().child(label))
         };
         let ring = theme.ring;
         h_flex()
@@ -366,11 +366,19 @@ impl FilesPanel {
                 this.source_control ^= true;
                 cx.notify();
             }))
-            .child(segment("Files", !self.source_control, false))
+            .child(segment("Files", IconName::Folder, !self.source_control, false).flex_none())
             .child(
-                segment("Source control", self.source_control, true).when(count > 0, |s| {
+                segment(
+                    "Source control",
+                    IconName::GitBranch,
+                    self.source_control,
+                    true,
+                )
+                .flex_1()
+                .when(count > 0, |s| {
                     s.child(
                         div()
+                            .flex_shrink_0()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(gpui_kit::rgb(theme::palette().text_subtle))
                             .child(count.to_string()),
@@ -670,6 +678,8 @@ impl FilesPanel {
             .child(
                 Button::new("commit")
                     .primary()
+                    .icon(IconName::GitCommitHorizontal)
+                    .loading(self.committing)
                     .w_full()
                     .disabled(!enabled)
                     .child(if self.committing {
