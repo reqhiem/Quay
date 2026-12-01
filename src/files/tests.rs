@@ -387,7 +387,7 @@ fn new_folders_are_watched_unless_git_ignores_them() {
     fs::create_dir_all(dir.join("target/debug")).unwrap();
     fs::create_dir_all(dir.join("new/nested")).unwrap();
     assert!(wait(&|i| i.new_dirs.iter().any(|d| d.ends_with("new"))));
-    rewatch(&watcher, &dir, &inbox, &skip).unwrap();
+    rewatch(&watcher, &dir, &inbox, &skip, false).unwrap();
     assert!(skip.lock().unwrap().contains(&dir.join("target")));
     inbox.lock().unwrap().pending = false;
     fs::write(dir.join("new/nested/f.txt"), "x").unwrap();
@@ -401,7 +401,7 @@ fn new_folders_are_watched_unless_git_ignores_them() {
         inbox.rescan = true;
         inbox.pending = false;
     }
-    rewatch(&watcher, &dir, &inbox, &skip).unwrap();
+    rewatch(&watcher, &dir, &inbox, &skip, false).unwrap();
     assert!(!inbox.lock().unwrap().rescan);
     fs::write(dir.join("lost/deep/f.txt"), "x").unwrap();
     assert!(wait(&|i| i.pending));
@@ -427,7 +427,7 @@ fn a_plain_folder_keeps_its_watches_once_its_budget_is_spent() {
         watches.cap = Some(watches.dirs.len() + 1);
     }
     inbox.lock().unwrap().new_dirs = vec![dir.join("b")];
-    let note = rewatch(&watcher, &dir, &inbox, &skip).unwrap_err();
+    let note = rewatch(&watcher, &dir, &inbox, &skip, false).unwrap_err();
     // our own cap, not the system's limit
     assert!(note.starts_with("Over "), "{note}");
     let watches = watcher.lock().unwrap();
@@ -499,7 +499,7 @@ fn a_plain_folder_should_not_watch_what_its_nested_repos_ignore() {
     assert!(init.status().unwrap().success());
     fs::write(dir.join("app/.gitignore"), "dist/\nout/\n").unwrap();
     inbox.lock().unwrap().rescan = true;
-    rewatch(&watches, &dir, &inbox, &skip).unwrap();
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
     let watched = |d: &str| watches.lock().unwrap().dirs.contains(&dir.join(d));
     assert!(watched("app/src"));
     assert!(!watched("app/dist") && !watched("app/dist/assets"));
@@ -507,7 +507,7 @@ fn a_plain_folder_should_not_watch_what_its_nested_repos_ignore() {
     // A build makes another ignored folder: no watch, and its churn wakes nothing.
     fs::create_dir_all(dir.join("app/out/chunks")).unwrap();
     assert!(wait(&inbox, arrived("out")));
-    rewatch(&watches, &dir, &inbox, &skip).unwrap();
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
     assert!(!watched("app/out"));
     assert!(skip.lock().unwrap().contains(&dir.join("app/out")));
     let _ = fs::remove_dir_all(&dir);
@@ -520,18 +520,18 @@ fn deleted_and_renamed_folders_should_give_their_watches_back() {
     watches.lock().unwrap().cap = Some(3);
     fs::create_dir(dir.join("b")).unwrap();
     assert!(wait(&inbox, arrived("b")));
-    rewatch(&watches, &dir, &inbox, &skip).unwrap();
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
 
     // Renamed, it's the same folder.
     fs::rename(dir.join("b"), dir.join("c")).unwrap();
     assert!(wait(&inbox, arrived("c")));
-    rewatch(&watches, &dir, &inbox, &skip).unwrap();
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
 
     // Deleted, its watch pays for the next one.
     fs::remove_dir(dir.join("c")).unwrap();
     fs::create_dir(dir.join("d")).unwrap();
     assert!(wait(&inbox, arrived("d")));
-    rewatch(&watches, &dir, &inbox, &skip).unwrap();
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
     assert_eq!(
         watches.lock().unwrap().dirs,
         HashSet::from([dir.clone(), dir.join("a"), dir.join("d")])
@@ -544,7 +544,7 @@ fn a_rescan_should_drop_the_watches_over_the_cap() {
     let (dir, watches, inbox, skip) = watched_folder("quay-watch-rescan", &["a", "b"]);
     watches.lock().unwrap().cap = Some(2);
     inbox.lock().unwrap().rescan = true;
-    let note = rewatch(&watches, &dir, &inbox, &skip).unwrap_err();
+    let note = rewatch(&watches, &dir, &inbox, &skip, false).unwrap_err();
     assert!(note.starts_with("Over 2 "), "{note}");
     let dirs = watches.lock().unwrap().dirs.clone();
     assert_eq!(dirs.len(), 2);
@@ -563,6 +563,43 @@ fn a_rescan_should_drop_the_watches_over_the_cap() {
         .any(|d| d.starts_with(&kept))));
     let new_dirs = inbox.lock().unwrap().new_dirs.clone();
     assert!(!new_dirs.iter().any(|d| d.starts_with(&dropped)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_retry_should_watch_the_folders_a_spent_cap_left_out() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-retry", &["a"]);
+    watches.lock().unwrap().cap = Some(2);
+    fs::create_dir(dir.join("b")).unwrap();
+    assert!(wait(&inbox, arrived("b")));
+    assert!(rewatch(&watches, &dir, &inbox, &skip, false).is_err());
+
+    fs::remove_dir(dir.join("a")).unwrap();
+    assert!(wait(&inbox, |i| i.gone.iter().any(|p| p.ends_with("a"))));
+    // Nothing new arrived, so only a retry finds `b`.
+    assert_eq!(rewatch(&watches, &dir, &inbox, &skip, false), Ok(false));
+    assert!(!watches.lock().unwrap().dirs.contains(&dir.join("b")));
+    rewatch(&watches, &dir, &inbox, &skip, true).unwrap();
+    fs::create_dir(dir.join("b/x")).unwrap();
+    assert!(wait(&inbox, arrived("x")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rewatch_should_tell_when_the_whole_tree_is_watched_again() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-whole", &["a"]);
+    watches.lock().unwrap().cap = Some(2);
+    fs::create_dir(dir.join("b")).unwrap();
+    assert!(wait(&inbox, arrived("b")));
+    assert!(rewatch(&watches, &dir, &inbox, &skip, false).is_err());
+
+    // Watching a new folder says nothing about the ones left out.
+    watches.lock().unwrap().cap = Some(10);
+    fs::create_dir(dir.join("c")).unwrap();
+    assert!(wait(&inbox, arrived("c")));
+    assert_eq!(rewatch(&watches, &dir, &inbox, &skip, false), Ok(false));
+    inbox.lock().unwrap().rescan = true;
+    assert_eq!(rewatch(&watches, &dir, &inbox, &skip, false), Ok(true));
     let _ = fs::remove_dir_all(&dir);
 }
 

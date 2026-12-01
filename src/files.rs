@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::{Either, select};
 use gpui_kit::assets::IconName;
@@ -328,7 +328,8 @@ impl FilesPanel {
 
     /// Rereads git when the local worktree changes on disk. Where it can't watch (remote, the
     /// system refused, or a watch limit left some folders out) it also polls while the window is
-    /// active, and the panel says so when watching fell short.
+    /// active, and the panel says so when watching fell short. Each poll also retries watching
+    /// what was left out, and the warning goes once the whole tree is watched.
     fn watch(&mut self, cx: &mut Context<Self>) {
         let (location, window) = (self.worktree.clone(), self.window);
         let skip = Arc::new(Mutex::new(Vec::new()));
@@ -340,43 +341,44 @@ impl FilesPanel {
             let mut watcher = None;
             // Some folders went unwatched, so they're polled like a missing watcher.
             let mut partial = false;
-            let warn = |this: &WeakEntity<Self>, cx: &mut AsyncApp, note: String| {
+            let mut retried = Instant::now();
+            let warn = |this: &WeakEntity<Self>, cx: &mut AsyncApp, note: Option<String>| {
                 this.update(cx, |this, cx| {
-                    this.watch_error = Some(note);
+                    this.watch_error = note;
                     cx.notify();
                 })
                 .ok();
             };
-            if local {
-                let (path, inbox, skip) = (location.path.clone(), inbox.clone(), skip.clone());
-                let started = cx
-                    .background_executor()
-                    .spawn(async move { start_watching(&path, inbox, skip) })
-                    .await;
-                match started {
-                    Ok((w, note)) => {
-                        watcher = Some(w);
-                        if let Some(note) = note {
-                            partial = true;
-                            warn(
-                                &this,
-                                cx,
-                                format!("{note}. Changes in them show when Quay regains focus, and every 30 s while it's active."),
-                            );
-                        }
-                    }
-                    Err(e) => warn(
-                        &this,
-                        cx,
-                        format!(
-                            "Can't watch for changes ({e}). They show on focus, then every 30 s."
-                        ),
-                    ),
-                }
-            }
-            // Changes may have landed between the first load and the watch starting.
-            poke(&inbox);
+            let later = |note: String| {
+                format!("{note}. Changes in them show when Quay regains focus, and every 30 s while it's active.")
+            };
             loop {
+                if local && watcher.is_none() {
+                    let started = cx
+                        .background_executor()
+                        .spawn({
+                            let (path, inbox, skip) =
+                                (location.path.clone(), inbox.clone(), skip.clone());
+                            async move { start_watching(&path, inbox, skip) }
+                        })
+                        .await;
+                    match started {
+                        Ok((w, note)) => {
+                            watcher = Some(w);
+                            partial = note.is_some();
+                            warn(&this, cx, note.map(later));
+                            // Changes may have landed between the last load and the watch starting.
+                            poke(&inbox);
+                        }
+                        Err(e) => warn(
+                            &this,
+                            cx,
+                            Some(format!(
+                                "Can't watch for changes ({e}). They show on focus, then every 30 s."
+                            )),
+                        ),
+                    }
+                }
                 if let Some(live) = watcher.clone() {
                     if partial {
                         let events = pin!(pending(&inbox));
@@ -393,23 +395,29 @@ impl FilesPanel {
                     cx.background_executor().timer(DEBOUNCE).await;
                     // Events within the debounce are covered by this refresh.
                     inbox.lock().unwrap().pending = false;
+                    // Not only on the tick: steady events would keep it from ever firing.
+                    let retry = partial && retried.elapsed() >= FALLBACK_POLL;
+                    if retry {
+                        retried = Instant::now();
+                    }
                     let rewatched = cx
                         .background_executor()
                         .spawn({
                             let (root, inbox, skip) =
                                 (location.path.clone(), inbox.clone(), skip.clone());
-                            async move { rewatch(&live, &root, &inbox, &skip) }
+                            async move { rewatch(&live, &root, &inbox, &skip, retry) }
                         })
                         .await;
-                    if let Err(note) = rewatched
-                        && !partial
-                    {
-                        partial = true;
-                        warn(
-                            &this,
-                            cx,
-                            format!("{note}. Changes in them show when Quay regains focus, and every 30 s while it's active."),
-                        );
+                    match rewatched {
+                        Err(note) if !partial => {
+                            partial = true;
+                            warn(&this, cx, Some(later(note)));
+                        }
+                        Ok(true) if partial => {
+                            partial = false;
+                            warn(&this, cx, None);
+                        }
+                        _ => {}
                     }
                 } else {
                     let every = if local { FALLBACK_POLL } else { REMOTE_POLL };

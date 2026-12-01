@@ -330,14 +330,18 @@ pub(super) fn start_watching(
 }
 
 /// Watches the directories events reported since the last call, or the whole tree again after
-/// lost events. Run it before rereading the disk, so nothing created in between is missed.
-/// Hitting a watch limit keeps the watches made and returns why the rest are missing.
+/// lost events, or on `retry` while there's room for the dirs a limit left out. Run it before
+/// rereading the disk, so nothing created in between is missed.
+///
+/// Returns whether the whole tree is now watched, which only a full walk can tell. Hitting a
+/// watch limit keeps the watches made and returns why the rest are missing.
 pub(super) fn rewatch(
     watches: &Mutex<Watches>,
     root: &Path,
     inbox: &Mutex<Inbox>,
     skip: &Mutex<Vec<PathBuf>>,
-) -> Result<(), String> {
+    retry: bool,
+) -> Result<bool, String> {
     let (mut dirs, rescan, gone) = {
         let mut inbox = inbox.lock().unwrap();
         (
@@ -349,15 +353,16 @@ pub(super) fn rewatch(
     let mut watches = watches.lock().unwrap();
     // Before the new dirs, so one deleted and made again ends up watched.
     watches.forget(gone);
-    if rescan {
+    let full = rescan || (retry && !watches.spent());
+    if full {
         dirs = vec![root.to_owned()];
     }
     if dirs.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let plain = watches.cap.is_some();
     // Walked on a copy: notify's thread reads `skip`, and each watch waits on that thread.
-    let mut found = if rescan {
+    let mut found = if full {
         Vec::new()
     } else {
         skip.lock().unwrap().clone()
@@ -401,5 +406,5 @@ pub(super) fn rewatch(
     found.sort();
     found.dedup();
     *skip.lock().unwrap() = found;
-    if hit { Err(watches.note()) } else { Ok(()) }
+    if hit { Err(watches.note()) } else { Ok(full) }
 }
