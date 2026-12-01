@@ -605,6 +605,31 @@ fn a_rescan_should_drop_the_watches_over_the_cap() {
 }
 
 #[test]
+fn a_rescan_should_keep_watching_a_folder_renamed_while_events_were_lost() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-lost-rename", &["a"]);
+    let queue: usize = fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    {
+        // Holding the inbox stalls notify's thread, so the kernel drops what doesn't fit,
+        // the rename included. Each write queues three events.
+        let _stalled = inbox.lock().unwrap();
+        for _ in 0..queue / 2 {
+            fs::write(dir.join("churn"), "x").unwrap();
+        }
+        fs::rename(dir.join("a"), dir.join("b")).unwrap();
+    }
+    assert!(wait(&inbox, |i| i.rescan));
+    assert!(inbox.lock().unwrap().gone.is_empty());
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
+    fs::create_dir(dir.join("b/x")).unwrap();
+    assert!(wait(&inbox, arrived("x")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_retry_should_watch_the_folders_a_spent_cap_left_out() {
     let (dir, watches, inbox, skip) = watched_folder("quay-watch-retry", &["a"]);
     watches.lock().unwrap().cap = Some(2);

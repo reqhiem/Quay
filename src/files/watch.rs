@@ -383,12 +383,14 @@ pub(super) fn rewatch(
     } else {
         found.extend(skipped_in(root, true));
     }
-    // Lost events may hide deletes and moves, so every watch is made again and stale ones go.
-    let old = if rescan {
-        std::mem::take(&mut watches.dirs)
-    } else {
-        HashSet::new()
-    };
+    // Lost events may hide deletes and moves, so every watch goes and is made again. All go
+    // first: a dir renamed since keeps its inode, so its new watch shares the old path's.
+    if rescan {
+        let watches = &mut *watches;
+        for dir in std::mem::take(&mut watches.dirs) {
+            let _ = watches.watcher.unwatch(&dir);
+        }
+    }
     let mut hit = false;
     for dir in &dirs {
         if watchable(dir, &found, plain)
@@ -398,11 +400,6 @@ pub(super) fn rewatch(
             hit = true;
             break;
         }
-    }
-    let watches = &mut *watches;
-    for dir in old.difference(&watches.dirs) {
-        // Most are deleted dirs, whose watches are gone already.
-        let _ = watches.watcher.unwatch(dir);
     }
     found.sort();
     found.dedup();
