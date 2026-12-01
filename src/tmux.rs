@@ -10,7 +10,7 @@ use std::task::{Poll, Waker};
 
 use alacritty_terminal::sync::FairMutex;
 
-use crate::terminal::{INBOX_LIMIT, INHERITED, Inbox};
+use crate::terminal::{INBOX_LIMIT, Inbox, without_inherited_env};
 
 pub type PaneId = u32;
 
@@ -123,10 +123,7 @@ pub struct ControlClient(Arc<Shared>);
 impl ControlClient {
     /// Starts `command`, a tmux invocation ending in `-C new-session ...`.
     pub fn spawn(mut command: Command) -> io::Result<Self> {
-        for var in INHERITED {
-            command.env_remove(var);
-        }
-        let mut child = command
+        let mut child = without_inherited_env(&mut command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
