@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
-use notify::event::{CreateKind, ModifyKind, RenameMode};
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
 use super::git::{HEAVY_DIRS, ignored_dirs, skip_dirs};
@@ -102,17 +102,18 @@ pub(super) fn on_event(
             .filter(|p| relevant(p, root, &skip))
             .collect()
     };
-    let mut inbox = inbox.lock().unwrap();
-    if matches!(
-        event.kind,
-        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
-    ) {
-        inbox.gone.extend(event.paths.iter().cloned());
-    }
     if !rescan && paths.is_empty() {
         return;
     }
+    let mut inbox = inbox.lock().unwrap();
     inbox.rescan |= rescan;
+    if matches!(
+        event.kind,
+        EventKind::Remove(RemoveKind::Folder | RemoveKind::Any)
+            | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+    ) {
+        inbox.gone.extend(paths.iter().map(|p| p.to_path_buf()));
+    }
     let arrived = matches!(
         event.kind,
         EventKind::Create(CreateKind::Folder | CreateKind::Any)

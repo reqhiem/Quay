@@ -311,6 +311,44 @@ fn events_in_skipped_dirs_and_reads_wake_nothing() {
 }
 
 #[test]
+fn only_relevant_folder_removals_and_moves_should_be_kept_for_the_budget() {
+    use notify::event::{ModifyKind, RemoveKind, RenameMode};
+    let skip = [PathBuf::from("/w/app/target")];
+    let moved = notify::EventKind::Modify(ModifyKind::Name(RenameMode::From));
+    for (kind, path) in [
+        (
+            notify::EventKind::Remove(RemoveKind::File),
+            "/w/app/src/a.rs",
+        ),
+        (moved, "/w/app/target/debug"),
+        (moved, "/w/app/.git/index.lock"),
+    ] {
+        assert!(
+            inbox_after(event(kind, path), &skip)
+                .lock()
+                .unwrap()
+                .gone
+                .is_empty(),
+            "{path}"
+        );
+    }
+    for (kind, path) in [
+        (
+            notify::EventKind::Remove(RemoveKind::Folder),
+            "/w/app/src/old",
+        ),
+        (moved, "/w/app/src/new"),
+    ] {
+        let gone = inbox_after(event(kind, path), &skip)
+            .lock()
+            .unwrap()
+            .gone
+            .clone();
+        assert_eq!(gone, [PathBuf::from(path)]);
+    }
+}
+
+#[test]
 fn lost_events_ask_for_a_rescan() {
     let flagged =
         notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
