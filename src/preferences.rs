@@ -3,7 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, ThemeMode, TitleBar, h_flex, link::Link,
-    v_flex,
+    v_flex, window_paddings,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -47,7 +47,7 @@ fn open(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            outer_size(SHADOW, cx),
+            outer_size(size(SHADOW * 2., SHADOW * 2.), cx),
             cx,
         ))),
         titlebar: Some(TitlebarOptions {
@@ -68,17 +68,32 @@ fn open(cx: &mut App) {
     }
 }
 
-/// gpui-component's client-side shadow, which `WindowBorder` sets as the inset on first render.
+/// gpui-component's client-side shadow, the open-time guess for the padding `window_paddings` gives
+/// once the window exists.
+// ponytail: a window with server-side decorations opens 40 px larger, once; `fit` corrects it on
+// the next size change.
 #[cfg(target_os = "linux")]
 const SHADOW: Pixels = px(20.);
 #[cfg(not(target_os = "linux"))]
 const SHADOW: Pixels = px(0.);
 
-/// Both the open bounds and `Window::resize` take the outer size, so the shadow is added here:
+/// Both the open bounds and `Window::resize` take the outer size, so the padding is added here:
 /// 640 × 440 inside it at Medium, growing with the interface size so the rows keep their layout.
-fn outer_size(inset: Pixels, cx: &App) -> Size<Pixels> {
+fn outer_size(padding: Size<Pixels>, cx: &App) -> Size<Pixels> {
     let rem = cx.global::<Appearance>().size.rem();
-    size(px(40. * rem) + inset * 2., px(27.5 * rem) + inset * 2.)
+    size(px(40. * rem), px(27.5 * rem)) + padding
+}
+
+fn fit(window: &mut Window, cx: &App) -> bool {
+    let pad = window_paddings(window);
+    let want = outer_size(size(pad.left + pad.right, pad.top + pad.bottom), cx);
+    let have = window.bounds().size;
+    let off =
+        (have.width - want.width).abs() > px(1.) || (have.height - want.height).abs() > px(1.);
+    if off {
+        window.resize(want);
+    }
+    off
 }
 
 fn set(appearance: Appearance, cx: &mut App) {
@@ -103,7 +118,9 @@ struct Preferences {
     nav: FocusHandle,
     theme: FocusHandle,
     size: FocusHandle,
+    interface: InterfaceSize,
     _resize: Subscription,
+    first_bounds: Option<Subscription>,
 }
 
 impl Preferences {
@@ -115,9 +132,20 @@ impl Preferences {
             nav,
             theme: cx.focus_handle().tab_index(1).tab_stop(true),
             size: cx.focus_handle().tab_index(2).tab_stop(true),
-            _resize: cx.observe_global_in::<Appearance>(window, |_, window, cx| {
-                window.resize(outer_size(window.client_inset().unwrap_or(SHADOW), cx));
+            interface: cx.global::<Appearance>().size,
+            _resize: cx.observe_global_in::<Appearance>(window, |this, window, cx| {
+                let interface = cx.global::<Appearance>().size;
+                if std::mem::replace(&mut this.interface, interface) != interface {
+                    fit(window, cx);
+                }
             }),
+            // ponytail: Muffin sometimes grows the window by the shadow right after it maps; correct
+            // it once. Drop this if gpui sets the frame extents before mapping.
+            first_bounds: Some(cx.observe_window_bounds(window, |this, window, cx| {
+                if fit(window, cx) {
+                    this.first_bounds = None;
+                }
+            })),
         }
     }
 
