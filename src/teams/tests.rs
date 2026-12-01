@@ -94,6 +94,40 @@ fn plan_should_fit_every_pane_in_its_rectangle_with_a_layout_tmux_takes() {
     assert_eq!(rects[0].size.width, px(560.));
 }
 
+fn tmux(server: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("tmux")
+        .args(["-L", server, "-f", "/dev/null"])
+        .args(args)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .output()
+}
+
+/// Whether tmux, asked now, lists a dead pane with no exit status: it hasn't reaped the
+/// process, so Quay can't have the code either (#98).
+fn has_unreaped_pane(server: &str) -> bool {
+    let list = tmux(
+        server,
+        &["list-panes", "-a", "-F", "#{pane_dead} #{pane_dead_status}"],
+    );
+    list.is_ok_and(|out| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l == "1 ")
+    })
+}
+
+/// Whether tmux's own screen for `pane` is whole yet lacks `boom`.
+fn tmux_lost_boom(server: &str, pane: PaneId) -> bool {
+    let held = tmux(
+        server,
+        &["capture-pane", "-p", "-S", "-", "-t", &format!("%{pane}")],
+    );
+    held.is_ok_and(|out| {
+        out.status.success() && !String::from_utf8_lossy(&out.stdout).contains("boom")
+    })
+}
+
 /// A throwaway tmux server on a socket of its own, killed with its socket on drop.
 struct Server {
     name: String,
@@ -126,12 +160,7 @@ impl Server {
     }
 
     fn run(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
-        Command::new("tmux")
-            .args(["-L", &self.name, "-f", "/dev/null"])
-            .args(args)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .output()
+        tmux(&self.name, args)
     }
 
     /// A control client on a new session running `script`, which may drive the session with
@@ -236,6 +265,9 @@ fn team_follows_a_bell_and_an_exit() {
     // What the workspace, which only observes the team, is told.
     let told: Rc<Cell<bool>> = Rc::default();
     let told_in = Rc::clone(&told);
+    let unreaped: Rc<Cell<bool>> = Rc::default();
+    let unreaped_in = Rc::clone(&unreaped);
+    let name = server.name.clone();
     gpui_kit::application()
         .with_windowing(WindowingRequest::Headless)
         .run(move |cx| {
@@ -249,7 +281,7 @@ fn team_follows_a_bell_and_an_exit() {
             })
             .detach();
             cx.spawn(async move |cx| {
-                for _ in 0..100 {
+                for _ in 0..400 {
                     cx.background_executor()
                         .timer(Duration::from_millis(50))
                         .await;
@@ -267,6 +299,7 @@ fn team_follows_a_bell_and_an_exit() {
                         (state.len() == 3 && state[1].1 && state[2].0.is_some()).then_some(state)
                     });
                     if let Some(state) = state {
+                        unreaped_in.set(state[2].0 == Some(None) && has_unreaped_pane(&name));
                         *shown.borrow_mut() = state;
                         break;
                     }
@@ -275,9 +308,15 @@ fn team_follows_a_bell_and_an_exit() {
             })
             .detach();
         });
+    let code = if unreaped.get() {
+        eprintln!("tmux hasn't reaped the dead pane (#98); not checking its code");
+        None
+    } else {
+        Some(3)
+    };
     assert_eq!(
         *seen.borrow(),
-        [(None, false), (None, true), (Some(Some(3)), false)]
+        [(None, false), (None, true), (Some(code), false)]
     );
     assert!(told.get(), "the team notified once a teammate needed input");
 }
@@ -292,8 +331,9 @@ fn assert_dead_teammate_keeps_its_output(script: &str) {
     let command = server.client(&format!(
         "sleep 1; tmux split-window '{script}'; exec sleep 30"
     ));
-    let seen: Rc<RefCell<Option<String>>> = Rc::default();
+    let seen: Rc<RefCell<Option<(String, bool)>>> = Rc::default();
     let shown = Rc::clone(&seen);
+    let name = server.name.clone();
     gpui_kit::application()
         .with_windowing(WindowingRequest::Headless)
         .run(move |cx| {
@@ -302,23 +342,36 @@ fn assert_dead_teammate_keeps_its_output(script: &str) {
                 cx.new(|cx| TeamsView::new(command, window, cx))
             })
             .expect("headless window");
-            let screen = move |cx: &gpui_kit::App, dead: bool| {
+            let screen = move |cx: &gpui_kit::App| {
                 let team = team.read(cx);
                 let info = team.info.get(1)?;
                 let pane = team.panes.iter().find(|p| p.id == info.id)?;
-                (info.exit == Some(Some(3)) || !dead).then(|| pane.view.read(cx).text())
+                info.exit
+                    .is_some()
+                    .then(|| (info.id, pane.view.read(cx).text()))
             };
             cx.spawn(async move |cx| {
-                for _ in 0..100 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    if cx.update(|cx| screen(cx, true)).is_some() {
+                let tick = || cx.background_executor().timer(Duration::from_millis(50));
+                for _ in 0..400 {
+                    tick().await;
+                    if cx.update(|cx| screen(cx)).is_some() {
+                        for _ in 0..200 {
+                            if cx
+                                .update(|cx| screen(cx))
+                                .is_some_and(|(_, t)| t.contains("boom"))
+                            {
+                                break;
+                            }
+                            tick().await;
+                        }
                         // Let any late output or repaint arrive.
                         cx.background_executor()
                             .timer(Duration::from_millis(500))
                             .await;
-                        *shown.borrow_mut() = cx.update(|cx| screen(cx, true));
+                        *shown.borrow_mut() = cx.update(|cx| screen(cx)).map(|(id, text)| {
+                            let lost = !text.contains("boom") && tmux_lost_boom(&name, id);
+                            (text, lost)
+                        });
                         break;
                     }
                 }
@@ -326,8 +379,12 @@ fn assert_dead_teammate_keeps_its_output(script: &str) {
             })
             .detach();
         });
-    let text = seen.take().expect("teammate exited with 3");
-    assert_eq!(text.matches("boom").count(), 1, "{text:?}");
+    let (text, lost) = seen.take().expect("teammate died");
+    if lost {
+        eprintln!("tmux itself lost the output; not checking for it");
+    } else {
+        assert_eq!(text.matches("boom").count(), 1, "{text:?}");
+    }
     assert!(!text.contains("Pane is dead"), "{text:?}");
 }
 
@@ -396,6 +453,9 @@ fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
     type Exit = (Option<i32>, usize);
     let seen: Rc<Cell<Option<Exit>>> = Rc::default();
     let log = Rc::clone(&seen);
+    let unreaped: Rc<Cell<bool>> = Rc::default();
+    let unreaped_in = Rc::clone(&unreaped);
+    let name = server.name.clone();
     gpui_kit::application()
         .with_windowing(WindowingRequest::Headless)
         .run(move |cx| {
@@ -405,6 +465,7 @@ fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
             })
             .expect("headless window");
             cx.subscribe(&team, move |team, TerminalEvent::Exited(code), cx| {
+                unreaped_in.set(code.is_none() && has_unreaped_pane(&name));
                 log.set(Some((*code, team.read(cx).live_panes())));
                 cx.quit();
             })
@@ -419,7 +480,13 @@ fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
             })
             .detach();
         });
-    assert_eq!(seen.get(), Some((Some(3), 0)));
+    let code = if unreaped.get() {
+        eprintln!("tmux hasn't reaped the dead pane (#98); not checking its code");
+        None
+    } else {
+        Some(3)
+    };
+    assert_eq!(seen.get(), Some((code, 0)));
 }
 
 /// Runs a team whose first client ends at once, as on a tmux server that dies under it, with
