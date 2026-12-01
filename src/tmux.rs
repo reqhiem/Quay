@@ -152,8 +152,8 @@ impl ControlClient {
         let reader = Arc::clone(&shared);
         std::thread::spawn(move || reader.read(stdout, child));
         // Ends the session with its last client, so a Quay that quits or dies doesn't leave a team
-        // running. tmux 3.4 segfaults the whole server when it frees a client that died with
-        // output pending (a crash mid-flood), here once the next client comes: see `TeamsView`.
+        // running. After a client dies with output pending (a crash mid-flood), tmux 3.4 can
+        // segfault the whole server when the next client connects: see `TeamsView`.
         shared.send("set-option destroy-unattached on");
         // tmux pauses a pane this far behind instead of buffering its output without bound.
         shared.send("refresh-client -f pause-after=5");
