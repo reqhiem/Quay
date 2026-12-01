@@ -1,7 +1,8 @@
 use std::backtrace::Backtrace;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -10,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 const LOG: &str = "quay.log";
+const OLD_LOG: &str = "quay.log.1";
 const MARKER: &str = "running";
 const MAX_LEN: u64 = 1 << 20;
 
@@ -24,20 +26,24 @@ fn state_dir(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     Some(state.join("quay"))
 }
 
-/// Creates `dir`, cuts the log once it passes 1 MB, and marks this run as in progress.
+/// Creates `dir`, moves the log to `quay.log.1` once it passes 1 MB (unless the last run was unclean), and marks this run as in progress.
 /// `None` when the log can't be written; `Some(true)` when the last run never cleared its mark.
 fn prepare(dir: &Path) -> Option<bool> {
-    fs::create_dir_all(dir).ok()?;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .ok()?;
     let log = dir.join(LOG);
-    if fs::metadata(&log).is_ok_and(|meta| meta.len() > MAX_LEN) {
-        fs::write(&log, "").ok()?;
+    let unclean = dir.join(MARKER).exists();
+    if !unclean && fs::metadata(&log).is_ok_and(|meta| meta.len() > MAX_LEN) {
+        fs::rename(&log, dir.join(OLD_LOG)).ok()?;
     }
     OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log)
         .ok()?;
-    let unclean = dir.join(MARKER).exists();
     fs::write(dir.join(MARKER), "").ok()?;
     Some(unclean)
 }
@@ -51,7 +57,10 @@ pub fn quit() {
 
 fn append(text: &str) {
     if let Some(dir) = DIR.get()
-        && let Ok(mut file) = OpenOptions::new().append(true).open(dir.join(LOG))
+        && let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(LOG))
     {
         let _ = file.write_all(text.as_bytes());
     }
@@ -107,6 +116,11 @@ pub fn init() -> Option<PathBuf> {
     let crashed = prepare(&dir)?;
     let log = dir.join(LOG);
     let _ = DIR.set(dir);
+    append(&format!(
+        "--- quay {} started {}\n",
+        env!("CARGO_PKG_VERSION"),
+        now()
+    ));
     crashed.then_some(log)
 }
 
@@ -131,11 +145,14 @@ mod tests {
         assert_eq!(prepare(&dir), Some(false));
         fs::write(dir.join(LOG), vec![b'x'; MAX_LEN as usize + 1]).unwrap();
         assert_eq!(prepare(&dir), Some(true));
+        assert_eq!(fs::metadata(dir.join(LOG)).unwrap().len(), MAX_LEN + 1);
         fs::remove_file(dir.join(MARKER)).unwrap();
         assert_eq!(prepare(&dir), Some(false));
         assert_eq!(fs::metadata(dir.join(LOG)).unwrap().len(), 0);
+        assert_eq!(fs::metadata(dir.join(OLD_LOG)).unwrap().len(), MAX_LEN + 1);
         fs::write(dir.join(LOG), vec![b'x'; MAX_LEN as usize]).unwrap();
-        assert_eq!(prepare(&dir), Some(true));
+        fs::remove_file(dir.join(MARKER)).unwrap();
+        assert_eq!(prepare(&dir), Some(false));
         assert_eq!(fs::metadata(dir.join(LOG)).unwrap().len(), MAX_LEN);
         fs::remove_dir_all(&dir).unwrap();
         let file = std::env::temp_dir().join(format!("quay-crash-file-{}", std::process::id()));
