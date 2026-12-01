@@ -89,6 +89,11 @@ fn keys_send_xterm_bytes() {
     assert_eq!(sent("f1", true), Some(b"\x1bOP".to_vec()));
     assert_eq!(sent("shift-f4", false), Some(b"\x1b[1;2S".to_vec()));
     assert_eq!(sent("f5", false), Some(b"\x1b[15~".to_vec()));
+    assert_eq!(sent("backspace", false), Some(vec![0x7f]));
+    assert_eq!(sent("ctrl-h", false), Some(vec![8]));
+    assert_eq!(sent("ctrl-backspace", false), Some(b"\x1b\x7f".to_vec()));
+    assert_eq!(sent("delete", false), Some(b"\x1b[3~".to_vec()));
+    assert_eq!(sent("ctrl-delete", false), Some(b"\x1bd".to_vec()));
     assert_eq!(sent("ctrl-f12", false), Some(b"\x1b[24;5~".to_vec()));
     let with_text = |modifiers, text: &str| Keystroke {
         modifiers,
