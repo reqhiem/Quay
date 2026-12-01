@@ -34,7 +34,7 @@ To contribute, branch off `dev`, open PRs into `dev`, and enable the checks that
 
 ## Logs
 
-Warnings, errors and panics (with a backtrace) go to stderr and to `$XDG_STATE_HOME/quay/quay.log`, `~/.local/state/quay/quay.log` by default. The file is cut once it passes 1 MB. After a crash, the next start shows a notice with the path; attach the log to bug reports.
+Warnings and errors go to stderr and to `$XDG_STATE_HOME/quay/quay.log` (`~/.local/state/quay/quay.log` by default). Panics, with their backtrace, are appended to the same file; stderr gets the default panic message, with a backtrace only under `RUST_BACKTRACE=1`. Past 1 MB the log moves to `quay.log.1` at the next start. If Quay didn't close cleanly, the next start shows a notice with the log path; attach the log to bug reports.
 
 ## License
 
