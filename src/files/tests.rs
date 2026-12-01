@@ -420,6 +420,32 @@ fn a_deep_subtree_cannot_spend_the_cap_before_its_shallow_siblings() {
 }
 
 #[test]
+fn watch_tree_skips_a_child_that_fails_but_returns_a_root_failure() {
+    let dir = std::env::temp_dir().join(format!("quay-watch-err-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for sub in ["bad/inner", "a", "b"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let mut seen = Vec::new();
+    watch_tree(&dir, &mut Vec::new(), true, &mut |d| {
+        if d.ends_with("bad") {
+            return Err(notify::Error::generic("gone"));
+        }
+        seen.push(d.strip_prefix(&dir).unwrap().to_owned());
+        Ok(())
+    })
+    .unwrap();
+    seen.sort();
+    assert_eq!(seen, ["", "a", "b"].map(PathBuf::from));
+
+    let root = watch_tree(&dir, &mut Vec::new(), true, &mut |_| {
+        Err(notify::Error::generic("root"))
+    });
+    assert!(root.is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn new_folders_are_watched_unless_git_ignores_them() {
     let dir = std::env::temp_dir().join(format!("quay-watch-live-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
