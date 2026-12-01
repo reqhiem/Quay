@@ -183,9 +183,7 @@ pub(super) fn watch_tree(
     if plain && dir.join(".git").exists() {
         skip.extend(skipped_in(dir, false));
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
+    let entries = std::fs::read_dir(dir).map_err(notify::Error::io)?;
     for entry in entries.flatten() {
         let path = entry.path();
         if entry.file_type().is_ok_and(|t| t.is_dir())
@@ -215,6 +213,15 @@ pub(super) fn limit_note(ours: Option<usize>) -> String {
         None => "System watch limit reached (fs.inotify.max_user_watches), so some folders aren't watched"
             .to_owned(),
     }
+}
+
+/// Why [`rewatch`] left some of the worktree unwatched.
+#[derive(Debug, PartialEq)]
+pub(super) enum Unwatched {
+    /// A watch limit, as [`limit_note`] tells.
+    Limit(String),
+    /// The root itself is gone or unreadable, so nothing is watched.
+    Root(String),
 }
 
 /// The watcher and the worktree directories it watches, one inotify watch each.
@@ -359,7 +366,7 @@ pub(super) fn rewatch(
     inbox: &Mutex<Inbox>,
     skip: &Mutex<Vec<PathBuf>>,
     retry: bool,
-) -> Result<bool, String> {
+) -> Result<bool, Unwatched> {
     let (mut dirs, rescan, gone) = {
         let mut inbox = inbox.lock().unwrap();
         (
@@ -371,6 +378,10 @@ pub(super) fn rewatch(
     let mut watches = watches.lock().unwrap();
     // Before the new dirs, so one deleted and made again ends up watched.
     watches.forget(gone);
+    if !watches.dirs.contains(root) {
+        let note = format!("{}: moved or deleted", root.display());
+        return Err(Unwatched::Root(note));
+    }
     // ponytail: no retry once the cap is spent, so if the dirs it left out are all deleted the
     // warning stays until a rescan; walking up to the cap every 30 s costs too much.
     let full = rescan || (retry && !watches.spent());
@@ -424,13 +435,16 @@ pub(super) fn rewatch(
         if !full && !watchable(dir, &found, plain) {
             continue;
         }
-        match watch_tree(dir, &mut found, plain, &mut |d| watches.watch(d)) {
+        let walked = watch_tree(dir, &mut found, plain, &mut |d| watches.watch(d));
+        match walked {
+            // Only the root's own watch or listing fails a full walk, and then nothing is.
+            Err(e) if full && (!limit_hit(&e) || !watches.dirs.contains(root)) => {
+                return Err(Unwatched::Root(format!("{}: {e}", root.display())));
+            }
             Err(e) if limit_hit(&e) => {
                 hit = true;
                 break;
             }
-            // Only the root's own watch fails the walk, and then nothing is watched.
-            Err(e) if full => return Err(format!("{}: {e}", root.display())),
             _ => {}
         }
     }
@@ -443,7 +457,7 @@ pub(super) fn rewatch(
     found.dedup();
     *skip = found;
     if hit || !watches.git_dirs.is_empty() {
-        Err(watches.note())
+        Err(Unwatched::Limit(watches.note()))
     } else {
         Ok(full)
     }

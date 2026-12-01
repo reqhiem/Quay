@@ -12,7 +12,7 @@ use super::git::{
     tree_items, unstage,
 };
 use super::watch::{
-    Inbox, Watches, limit_note, on_event, relevant, rewatch, start_watching, watch_tree,
+    Inbox, Unwatched, Watches, limit_note, on_event, relevant, rewatch, start_watching, watch_tree,
 };
 use super::{Change, Kind};
 use crate::project::{Host, Location};
@@ -465,7 +465,9 @@ fn a_plain_folder_keeps_its_watches_once_its_budget_is_spent() {
         watches.cap = Some(watches.dirs.len() + 1);
     }
     inbox.lock().unwrap().new_dirs = vec![dir.join("b")];
-    let note = rewatch(&watcher, &dir, &inbox, &skip, false).unwrap_err();
+    let Err(Unwatched::Limit(note)) = rewatch(&watcher, &dir, &inbox, &skip, false) else {
+        panic!("expected a limit");
+    };
     // our own cap, not the system's limit
     assert!(note.starts_with("Over "), "{note}");
     let watches = watcher.lock().unwrap();
@@ -565,7 +567,10 @@ fn a_walk_cut_short_should_keep_what_it_did_not_reach_in_the_skip_list() {
     // Room for the root alone: the walk stops before reaching `app`.
     watches.lock().unwrap().cap = Some(1);
     inbox.lock().unwrap().rescan = true;
-    assert!(rewatch(&watches, &dir, &inbox, &skip, false).is_err());
+    assert!(matches!(
+        rewatch(&watches, &dir, &inbox, &skip, false),
+        Err(Unwatched::Limit(_))
+    ));
     assert!(skip.lock().unwrap().contains(&dir.join("app/dist")));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -607,7 +612,8 @@ fn moving_the_root_away_should_drop_its_watches() {
     // Nothing watches the root's parent, so notify sees only the root's own move.
     fs::rename(&dir, &moved).unwrap();
     assert!(wait(&inbox, |i| i.gone.contains(&dir)));
-    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
+    let lost = rewatch(&watches, &dir, &inbox, &skip, false);
+    assert!(matches!(lost, Err(Unwatched::Root(_))), "{lost:?}");
     inbox.lock().unwrap().pending = false;
     fs::create_dir(moved.join("a/x")).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -616,11 +622,46 @@ fn moving_the_root_away_should_drop_its_watches() {
 }
 
 #[test]
+fn a_root_swapped_for_another_should_be_lost_then_watched_anew() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-swap", &["a"]);
+    let (old, new) = (dir.with_extension("old"), dir.with_extension("new"));
+    let _ = fs::remove_dir_all(&old);
+    fs::create_dir_all(new.join("b")).unwrap();
+    fs::rename(&dir, &old).unwrap();
+    fs::rename(&new, &dir).unwrap();
+    assert!(wait(&inbox, |i| i.gone.contains(&dir)));
+    let lost = rewatch(&watches, &dir, &inbox, &skip, false);
+    assert!(matches!(lost, Err(Unwatched::Root(_))), "{lost:?}");
+
+    // The panel drops that watcher and starts one, with a fresh inbox, on what's there now.
+    let (inbox, skip) = (Shared::default(), Shared::default());
+    let (_watches, partial) = start_watching(&dir, Shared::clone(&inbox), skip).unwrap();
+    assert_eq!(partial, None);
+    fs::create_dir(dir.join("b/x")).unwrap();
+    assert!(wait(&inbox, arrived("x")));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&old);
+}
+
+#[test]
+fn a_retry_should_lose_a_root_deleted_unseen() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-unseen", &["a"]);
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(wait(&inbox, |i| i.gone.contains(&dir)));
+    // As if those events were lost: the root is still counted as watched.
+    inbox.lock().unwrap().gone.clear();
+    let lost = rewatch(&watches, &dir, &inbox, &skip, true);
+    assert!(matches!(lost, Err(Unwatched::Root(_))), "{lost:?}");
+}
+
+#[test]
 fn a_rescan_should_drop_the_watches_over_the_cap() {
     let (dir, watches, inbox, skip) = watched_folder("quay-watch-rescan", &["a", "b"]);
     watches.lock().unwrap().cap = Some(2);
     inbox.lock().unwrap().rescan = true;
-    let note = rewatch(&watches, &dir, &inbox, &skip, false).unwrap_err();
+    let Err(Unwatched::Limit(note)) = rewatch(&watches, &dir, &inbox, &skip, false) else {
+        panic!("expected a limit");
+    };
     assert!(note.starts_with("Over 2 "), "{note}");
     let dirs = watches.lock().unwrap().dirs.clone();
     assert_eq!(dirs.len(), 2);
@@ -679,7 +720,8 @@ fn a_full_walk_should_watch_the_root_whatever_its_name_and_fail_without_it() {
 
     fs::remove_dir_all(&dir).unwrap();
     inbox.lock().unwrap().rescan = true;
-    assert!(rewatch(&watches, &dir, &inbox, &skip, false).is_err());
+    let lost = rewatch(&watches, &dir, &inbox, &skip, false);
+    assert!(matches!(lost, Err(Unwatched::Root(_))), "{lost:?}");
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -689,7 +731,10 @@ fn a_retry_should_watch_the_folders_a_spent_cap_left_out() {
     watches.lock().unwrap().cap = Some(2);
     fs::create_dir(dir.join("b")).unwrap();
     assert!(wait(&inbox, arrived("b")));
-    assert!(rewatch(&watches, &dir, &inbox, &skip, false).is_err());
+    assert!(matches!(
+        rewatch(&watches, &dir, &inbox, &skip, false),
+        Err(Unwatched::Limit(_))
+    ));
 
     fs::remove_dir(dir.join("a")).unwrap();
     assert!(wait(&inbox, |i| i.gone.iter().any(|p| p.ends_with("a"))));
@@ -716,7 +761,10 @@ fn git_dirs_a_limit_left_out_should_be_retried_by_a_full_walk() {
         .push((git_dir.clone(), notify::RecursiveMode::NonRecursive));
     fs::create_dir(dir.join("a")).unwrap();
     assert!(wait(&inbox, arrived("a")));
-    assert!(rewatch(&watches, &dir, &inbox, &skip, false).is_err());
+    assert!(matches!(
+        rewatch(&watches, &dir, &inbox, &skip, false),
+        Err(Unwatched::Limit(_))
+    ));
 
     assert_eq!(rewatch(&watches, &dir, &inbox, &skip, true), Ok(true));
     fs::create_dir(git_dir.join("refs")).unwrap();
@@ -731,7 +779,10 @@ fn rewatch_should_tell_when_the_whole_tree_is_watched_again() {
     watches.lock().unwrap().cap = Some(2);
     fs::create_dir(dir.join("b")).unwrap();
     assert!(wait(&inbox, arrived("b")));
-    assert!(rewatch(&watches, &dir, &inbox, &skip, false).is_err());
+    assert!(matches!(
+        rewatch(&watches, &dir, &inbox, &skip, false),
+        Err(Unwatched::Limit(_))
+    ));
 
     // Watching a new folder says nothing about the ones left out.
     watches.lock().unwrap().cap = Some(10);

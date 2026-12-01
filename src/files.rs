@@ -337,7 +337,7 @@ impl FilesPanel {
         self.watch_error = None;
         self._watch = cx.spawn(async move |this, cx| {
             let local = location.host == Host::Local;
-            let inbox = Arc::new(Mutex::new(Inbox::default()));
+            let mut inbox = Arc::new(Mutex::new(Inbox::default()));
             let mut watcher = None;
             // Some folders went unwatched, so they're polled like a missing watcher.
             let mut partial = false;
@@ -359,6 +359,9 @@ impl FilesPanel {
             let later = |note: String| {
                 format!("{note}. Changes in them show when Quay regains focus, and every 30 s while it's active.")
             };
+            let cant = |e: String| {
+                format!("Can't watch for changes ({e}). They show on focus, then every 30 s.")
+            };
             loop {
                 if local && watcher.is_none() {
                     let started = cx
@@ -378,14 +381,7 @@ impl FilesPanel {
                             // Changes may have landed between the last load and the watch starting.
                             poke(&inbox);
                         }
-                        Err(e) => warn(
-                            &this,
-                            cx,
-                            &mut shown,
-                            Some(format!(
-                                "Can't watch for changes ({e}). They show on focus, then every 30 s."
-                            )),
-                        ),
+                        Err(e) => warn(&this, cx, &mut shown, Some(cant(e))),
                     }
                 }
                 if let Some(live) = watcher.clone() {
@@ -420,7 +416,15 @@ impl FilesPanel {
                         })
                         .await;
                     match rewatched {
-                        Err(note) => {
+                        Err(Unwatched::Root(e)) => {
+                            // Dropping the watcher frees the rest; it's started again like one
+                            // that failed, and a fresh inbox keeps its last events from the next.
+                            watcher = None;
+                            partial = false;
+                            inbox = Arc::default();
+                            warn(&this, cx, &mut shown, Some(cant(e)));
+                        }
+                        Err(Unwatched::Limit(note)) => {
                             if !partial {
                                 partial = true;
                                 retried = Instant::now();
@@ -1146,7 +1150,7 @@ mod source_control;
 mod watch;
 pub use git::discard;
 use git::{DirEntries, list_dir, marks, snapshot, tree_items};
-use watch::{Inbox, pending, poke, rewatch, start_watching};
+use watch::{Inbox, Unwatched, pending, poke, rewatch, start_watching};
 
 #[cfg(test)]
 mod tests;
