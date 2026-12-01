@@ -447,6 +447,28 @@ fn new_folders_are_watched_unless_git_ignores_them() {
 }
 
 #[test]
+fn a_checkout_should_watch_a_new_dir_git_no_longer_ignores() {
+    let dir = std::env::temp_dir().join(format!("quay-watch-unignored-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut init = git_cmd();
+    init.arg("-C").arg(&dir).args(["init", "-q"]);
+    assert!(init.status().unwrap().success());
+    let (inbox, skip) = (Shared::default(), Shared::default());
+    let (watches, _) = start_watching(&dir, Shared::clone(&inbox), Shared::clone(&skip)).unwrap();
+
+    // `gen/` was ignored before a branch switch, and the list from then still has it.
+    let generated = dir.join("gen");
+    *skip.lock().unwrap() = vec![generated.clone()];
+    fs::create_dir(&generated).unwrap();
+    inbox.lock().unwrap().new_dirs = vec![generated.clone()];
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
+    assert!(watches.lock().unwrap().dirs.contains(&generated));
+    assert!(!skip.lock().unwrap().contains(&generated));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_plain_folder_keeps_its_watches_once_its_budget_is_spent() {
     let dir = std::env::temp_dir().join(format!("quay-watch-plain-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

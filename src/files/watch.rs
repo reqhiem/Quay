@@ -392,16 +392,17 @@ pub(super) fn rewatch(
         return Ok(false);
     }
     let plain = watches.cap.is_some();
-    // Walked on a copy: notify's thread reads `skip`, and each watch waits on that thread.
-    let mut found = if full {
+    // Walked on a copy: notify's thread reads `skip`, and each watch waits on that thread. A
+    // checkout's comes whole from git, with any `target/` made since the last snapshot.
+    let mut found = if !plain {
+        skipped_in(root, true)
+    } else if full {
         Vec::new()
     } else {
-        skip.lock().unwrap().clone()
-    };
-    // A `node_modules/` or `target/` created since the last snapshot isn't in the list yet.
-    // ponytail: only the repos holding new dirs, so an edited `.gitignore` applies, and a watched
-    // dir it now ignores is refunded, at the next rescan; watch `.gitignore` files if that bites.
-    if plain {
+        // A `dist/` made in a nested repo since its list was read isn't in it yet.
+        // ponytail: only the repos holding new dirs, so an edited `.gitignore` applies, and a
+        // watched dir it now ignores is refunded, at the next rescan; watch `.gitignore` files
+        // if that bites.
         let repos: HashSet<_> = dirs
             .iter()
             .filter_map(|d| {
@@ -411,10 +412,10 @@ pub(super) fn rewatch(
                     .find(|a| a.join(".git").exists())
             })
             .collect();
+        let mut found = skip.lock().unwrap().clone();
         found.extend(repos.into_iter().flat_map(|repo| skipped_in(repo, false)));
-    } else {
-        found.extend(skipped_in(root, true));
-    }
+        found
+    };
     // Lost events may hide deletes and moves, so every watch goes and is made again. All go
     // first: a dir renamed since keeps its inode, so its new watch shares the old path's.
     if rescan {
@@ -450,8 +451,8 @@ pub(super) fn rewatch(
         }
     }
     let mut skip = skip.lock().unwrap();
-    // A walk cut short missed some nested repos, so it only adds to the list.
-    if hit {
+    // A plain folder's walk cut short missed some nested repos, so it only adds to the list.
+    if plain && hit {
         found.append(&mut skip);
     }
     found.sort();
