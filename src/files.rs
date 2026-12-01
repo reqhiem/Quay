@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::{Either, select};
 use gpui_kit::assets::IconName;
@@ -328,7 +328,8 @@ impl FilesPanel {
 
     /// Rereads git when the local worktree changes on disk. Where it can't watch (remote, the
     /// system refused, or a watch limit left some folders out) it also polls while the window is
-    /// active, and the panel says so when watching fell short.
+    /// active, and the panel says so when watching fell short. Each poll also retries watching
+    /// what was left out, and the warning goes once the whole tree is watched.
     fn watch(&mut self, cx: &mut Context<Self>) {
         let (location, window) = (self.worktree.clone(), self.window);
         let skip = Arc::new(Mutex::new(Vec::new()));
@@ -336,49 +337,57 @@ impl FilesPanel {
         self.watch_error = None;
         self._watch = cx.spawn(async move |this, cx| {
             let local = location.host == Host::Local;
-            let inbox = Arc::new(Mutex::new(Inbox::default()));
+            let mut inbox = Arc::new(Mutex::new(Inbox::default()));
             let mut watcher = None;
             // Some folders went unwatched, so they're polled like a missing watcher.
             let mut partial = false;
-            let warn = |this: &WeakEntity<Self>, cx: &mut AsyncApp, note: String| {
-                this.update(cx, |this, cx| {
-                    this.watch_error = Some(note);
-                    cx.notify();
-                })
-                .ok();
-            };
-            if local {
-                let (path, inbox, skip) = (location.path.clone(), inbox.clone(), skip.clone());
-                let started = cx
-                    .background_executor()
-                    .spawn(async move { start_watching(&path, inbox, skip) })
-                    .await;
-                match started {
-                    Ok((w, note)) => {
-                        watcher = Some(w);
-                        if let Some(note) = note {
-                            partial = true;
-                            warn(
-                                &this,
-                                cx,
-                                format!("{note}. Changes in them show when Quay regains focus, and every 30 s while it's active."),
-                            );
-                        }
-                    }
-                    Err(e) => warn(
-                        &this,
-                        cx,
-                        format!(
-                            "Can't watch for changes ({e}). They show on focus, then every 30 s."
-                        ),
-                    ),
+            let mut retried = Instant::now();
+            let mut shown = None;
+            let warn = |this: &WeakEntity<Self>,
+                        cx: &mut AsyncApp,
+                        shown: &mut Option<String>,
+                        note: Option<String>| {
+                if *shown != note {
+                    shown.clone_from(&note);
+                    this.update(cx, |this, cx| {
+                        this.watch_error = note;
+                        cx.notify();
+                    })
+                    .ok();
                 }
-            }
-            // Changes may have landed between the first load and the watch starting.
-            poke(&inbox);
+            };
+            let later = |note: String| {
+                format!("{note}. Changes in them show when Quay regains focus, and every 30 s while it's active.")
+            };
+            let cant = |e: String| {
+                format!("Can't watch for changes ({e}). They show on focus, then every 30 s.")
+            };
             loop {
+                if local && watcher.is_none() {
+                    let started = cx
+                        .background_executor()
+                        .spawn({
+                            let (path, inbox, skip) =
+                                (location.path.clone(), inbox.clone(), skip.clone());
+                            async move { start_watching(&path, inbox, skip) }
+                        })
+                        .await;
+                    match started {
+                        Ok((w, note)) => {
+                            watcher = Some(w);
+                            partial = note.is_some();
+                            retried = Instant::now();
+                            warn(&this, cx, &mut shown, note.map(later));
+                            // Changes may have landed between the last load and the watch starting.
+                            poke(&inbox);
+                        }
+                        Err(e) => warn(&this, cx, &mut shown, Some(cant(e))),
+                    }
+                }
                 if let Some(live) = watcher.clone() {
                     if partial {
+                        // ponytail: each event restarts the timer, so steady events delay the
+                        // poll; each of them rereads the whole tree anyway.
                         let events = pin!(pending(&inbox));
                         let tick = pin!(cx.background_executor().timer(FALLBACK_POLL));
                         if let Either::Right(_) = select(events, tick).await {
@@ -393,31 +402,51 @@ impl FilesPanel {
                     cx.background_executor().timer(DEBOUNCE).await;
                     // Events within the debounce are covered by this refresh.
                     inbox.lock().unwrap().pending = false;
+                    // Not only on the tick: steady events would keep it from ever firing.
+                    let retry = partial && retried.elapsed() >= FALLBACK_POLL;
+                    if retry {
+                        retried = Instant::now();
+                    }
                     let rewatched = cx
                         .background_executor()
                         .spawn({
                             let (root, inbox, skip) =
                                 (location.path.clone(), inbox.clone(), skip.clone());
-                            async move { rewatch(&live, &root, &inbox, &skip) }
+                            async move { rewatch(&live, &root, &inbox, &skip, retry) }
                         })
                         .await;
-                    if let Err(note) = rewatched
-                        && !partial
-                    {
-                        partial = true;
-                        warn(
-                            &this,
-                            cx,
-                            format!("{note}. Changes in them show when Quay regains focus, and every 30 s while it's active."),
-                        );
+                    match rewatched {
+                        Err(Unwatched::Root(e)) => {
+                            // Dropping the watcher frees the rest; it's started again like one
+                            // that failed, and a fresh inbox keeps its last events from the next.
+                            watcher = None;
+                            partial = false;
+                            inbox = Arc::default();
+                            warn(&this, cx, &mut shown, Some(cant(e)));
+                        }
+                        Err(Unwatched::Limit(note)) => {
+                            if !partial {
+                                partial = true;
+                                retried = Instant::now();
+                            }
+                            warn(&this, cx, &mut shown, Some(later(note)));
+                        }
+                        Ok(true) => {
+                            partial = false;
+                            warn(&this, cx, &mut shown, None);
+                        }
+                        Ok(false) => {}
                     }
                 } else {
                     let every = if local { FALLBACK_POLL } else { REMOTE_POLL };
-                    cx.background_executor().timer(every).await;
-                    match window.update(cx, |_, window, _| window.is_window_active()) {
-                        Ok(true) => {}
-                        Ok(false) => continue,
-                        Err(_) => break,
+                    // Until a tick while active, so a failed start isn't retried in the background.
+                    loop {
+                        cx.background_executor().timer(every).await;
+                        match window.update(cx, |_, window, _| window.is_window_active()) {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(_) => return,
+                        }
                     }
                 }
                 let Ok((read, show_ignored)) = this.update(cx, |this, cx| {
@@ -661,8 +690,11 @@ impl FilesPanel {
     fn apply(&mut self, result: Result<Snapshot, String>, cx: &mut Context<Self>) {
         match result {
             Ok(s) => {
-                *self.skip.lock().unwrap() =
-                    s.skip.iter().map(|d| self.worktree.path.join(d)).collect();
+                // A plain folder's list comes from the watcher, which finds its nested repos.
+                if s.git {
+                    *self.skip.lock().unwrap() =
+                        s.skip.iter().map(|d| self.worktree.path.join(d)).collect();
+                }
                 let loaded = matches!(self.state, Load::Loaded);
                 if loaded
                     && s.files == self.files
@@ -1118,7 +1150,7 @@ mod source_control;
 mod watch;
 pub use git::discard;
 use git::{DirEntries, list_dir, marks, snapshot, tree_items};
-use watch::{Inbox, pending, poke, rewatch, start_watching};
+use watch::{Inbox, Unwatched, pending, poke, rewatch, start_watching};
 
 #[cfg(test)]
 mod tests;
