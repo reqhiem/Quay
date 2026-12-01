@@ -17,12 +17,13 @@ const MAX_LEN: u64 = 1 << 20;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// `$XDG_STATE_HOME/quay`, defaulting to `~/.local/state/quay`.
+/// `$XDG_STATE_HOME/quay`, defaulting to `~/.local/state/quay`; relative or empty values are ignored.
 fn state_dir(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    let state = xdg
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.map(|home| Path::new(&home).join(".local/state")))?;
+    let absolute = |dir: &OsString| Path::new(dir).is_absolute();
+    let state = xdg.filter(absolute).map(PathBuf::from).or_else(|| {
+        home.filter(absolute)
+            .map(|home| Path::new(&home).join(".local/state"))
+    })?;
     Some(state.join("quay"))
 }
 
@@ -138,6 +139,12 @@ mod tests {
             state_dir(Some("".into()), Some("/h".into())),
             Some("/h/.local/state/quay".into())
         );
+        assert_eq!(
+            state_dir(Some("rel".into()), Some("/h".into())),
+            Some("/h/.local/state/quay".into())
+        );
+        assert_eq!(state_dir(None, Some("".into())), None);
+        assert_eq!(state_dir(None, Some("h".into())), None);
         assert_eq!(state_dir(None, None), None);
 
         let dir = std::env::temp_dir().join(format!("quay-crash-log-{}", std::process::id()));
