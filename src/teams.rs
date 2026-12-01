@@ -5,7 +5,7 @@
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -22,6 +22,10 @@ use crate::workspace::{HEADER_HEIGHT, header_bar};
 
 /// Claude rearranges panes as it spawns teammates: wait for it to settle before imposing ours.
 const SETTLE: Duration = Duration::from_millis(150);
+
+/// A team whose tmux server dies this soon starts again, once. Later, Claude would refuse its
+/// session id, already logged.
+const RESPAWN_WITHIN: Duration = Duration::from_secs(10);
 
 /// The control client for `launch`: a new session, unique to this tab, on Quay's tmux server.
 pub fn command(launch: &Launch, claude: Option<Session>) -> Command {
@@ -70,6 +74,8 @@ pub struct TeamsView {
     ended: bool,
     image_host: Option<Host>,
     settle: Option<Task<()>>,
+    respawn: Option<Command>,
+    started: Instant,
     _changes: Task<()>,
     _focus: Subscription,
 }
@@ -88,28 +94,9 @@ impl TeamsView {
         let forward = cx.on_focus(&focus, window, |this, window, cx| {
             this.focus_pane(window, cx)
         });
-        let (client, error) = match ControlClient::spawn(command) {
-            Ok(client) => (Some(Arc::new(client)), None),
-            Err(err) => (None, Some(format!("quay: cannot start tmux: {err}"))),
-        };
-        let changes = match client.clone() {
-            Some(client) => cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    let changes = client.changes().await;
-                    let ended =
-                        this.update_in(cx, |this, window, cx| this.apply(changes, window, cx));
-                    if !matches!(ended, Ok(false)) {
-                        break;
-                    }
-                }
-            }),
-            None => cx.spawn(async |this, cx| {
-                let _ = this.update(cx, |_, cx| cx.emit(TerminalEvent::Exited(None)));
-            }),
-        };
-        Self {
-            client,
-            error,
+        let mut this = Self {
+            client: None,
+            error: None,
             panes: Vec::new(),
             info: Vec::new(),
             layout: None,
@@ -122,8 +109,50 @@ impl TeamsView {
             ended: false,
             image_host: None,
             settle: None,
-            _changes: changes,
+            respawn: None,
+            started: Instant::now(),
+            _changes: Task::ready(()),
             _focus: forward,
+        };
+        this.start(command, window, cx);
+        this
+    }
+
+    /// Starts `command` if the tmux server dies within [`RESPAWN_WITHIN`].
+    pub fn with_respawn(mut self, command: Command) -> Self {
+        self.respawn = Some(command);
+        self
+    }
+
+    fn start(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.started = Instant::now();
+        self.panes.clear();
+        self.info.clear();
+        self.layout = None;
+        self.declared = None;
+        self.sent = None;
+        match ControlClient::spawn(command) {
+            Ok(client) => {
+                let client = Arc::new(client);
+                self.client = Some(Arc::clone(&client));
+                self._changes = cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        let changes = client.changes().await;
+                        let ended =
+                            this.update_in(cx, |this, window, cx| this.apply(changes, window, cx));
+                        if !matches!(ended, Ok(false)) {
+                            break;
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                self.client = None;
+                self.error = Some(format!("quay: cannot start tmux: {err}"));
+                self._changes = cx.spawn(async |this, cx| {
+                    let _ = this.update(cx, |_, cx| cx.emit(TerminalEvent::Exited(None)));
+                });
+            }
         }
     }
 
@@ -182,6 +211,17 @@ impl TeamsView {
                     self.settle(cx);
                 }
                 Change::Exit => {
+                    // tmux 3.4 segfaults on the next client after a Quay died with pane output
+                    // pending; a reopened Quay's first team is that client.
+                    let respawn = (!self.ended && self.started.elapsed() < RESPAWN_WITHIN)
+                        .then(|| self.respawn.take())
+                        .flatten();
+                    if let Some(command) = respawn {
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.start(command, window, cx)
+                        });
+                        return true;
+                    }
                     if !std::mem::replace(&mut self.ended, true) {
                         cx.emit(TerminalEvent::Exited(None));
                     }

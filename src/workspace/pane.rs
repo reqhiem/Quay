@@ -38,7 +38,10 @@ pub(super) struct Pane {
 
 impl Pane {
     pub(super) fn saved(&self) -> SavedPane {
-        let session = (self.launch.agent == Agent::ClaudeCode)
+        let session = self
+            .launch
+            .agent
+            .resumes()
             .then(|| {
                 self.tracker
                     .as_ref()?
@@ -120,10 +123,13 @@ impl Workspace {
             // ponytail: a remote team needs tmux 3.2+ on the host and isn't checked for it.
             Agent::ClaudeTeams => {
                 let command = teams::command(&launch, session);
+                let again = teams::command(&launch, session);
                 let host = launch.location.host.clone();
-                PaneView::Team(
-                    cx.new(|cx| TeamsView::new(command, window, cx).with_image_host(host)),
-                )
+                PaneView::Team(cx.new(|cx| {
+                    TeamsView::new(command, window, cx)
+                        .with_respawn(again)
+                        .with_image_host(host)
+                }))
             }
             _ => PaneView::Terminal(cx.new(|cx| {
                 // A shell's Ctrl+V is its own (quoted insert), so images go to agents only.

@@ -97,8 +97,9 @@ impl Tracker {
         })
     }
 
+    /// For a team, the lead's session: `claude --resume` doesn't bring teammates back.
     pub fn resume(launch: &Launch, id: &str) -> Option<Self> {
-        if launch.agent != Agent::ClaudeCode || launch.location.host != Host::Local {
+        if !launch.agent.resumes() || launch.location.host != Host::Local {
             return None;
         }
         // `claude --resume` fails when the session's log is gone.
@@ -107,7 +108,7 @@ impl Tracker {
         Some(Self {
             find: Find::Claude {
                 id: id.into(),
-                follows_clear: true,
+                follows_clear: launch.agent == Agent::ClaudeCode,
                 listed: None,
             },
             started: SystemTime::now(),

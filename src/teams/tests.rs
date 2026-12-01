@@ -421,3 +421,55 @@ fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
         });
     assert_eq!(seen.get(), Some((Some(3), 0)));
 }
+
+/// Runs a team whose first client ends at once, as on a tmux server that dies under it, with
+/// `respawn` as its one retry; the exits it reported and the panes it shows.
+fn respawned(respawn: Command) -> (Vec<Option<i32>>, usize) {
+    let seen: Rc<RefCell<(Vec<Option<i32>>, usize)>> = Rc::default();
+    let log = Rc::clone(&seen);
+    gpui_kit::application()
+        .with_windowing(WindowingRequest::Headless)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let (_, team) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| TeamsView::new(Command::new("true"), window, cx).with_respawn(respawn))
+            })
+            .expect("headless window");
+            let exits = Rc::clone(&log);
+            cx.subscribe(&team, move |_, TerminalEvent::Exited(code), _| {
+                exits.borrow_mut().0.push(*code);
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                for _ in 0..100 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let panes = cx.update(|cx| team.read(cx).panes.len());
+                    log.borrow_mut().1 = panes;
+                    if panes > 0 {
+                        break;
+                    }
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    seen.take()
+}
+
+#[test]
+fn team_whose_client_ends_at_once_starts_again() {
+    let _app = crate::terminal::tests::one_app_at_a_time();
+    let Some(server) = Server::new("respawn") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    assert_eq!(respawned(server.client("exec sleep 30")), (Vec::new(), 1));
+}
+
+#[test]
+fn team_starts_again_only_once() {
+    let _app = crate::terminal::tests::one_app_at_a_time();
+    assert_eq!(respawned(Command::new("true")), (vec![None], 0));
+}
