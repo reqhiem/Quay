@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures_util::future::{Either, select};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::{TreeEvent, TreeState, tree};
 use gpui_kit::component::{
@@ -24,26 +25,56 @@ use crate::path_drop::{DragLabel, DraggedPath};
 use crate::project::{Host, Location};
 use crate::theme;
 
-actions!(files, [OpenSelected, ShowMenu]);
+actions!(
+    files,
+    [
+        OpenSelected,
+        ShowMenu,
+        SearchUp,
+        SearchDown,
+        SelectPrev,
+        SelectNext,
+        ToggleStage,
+        DiscardSelected,
+        SwitchTab
+    ]
+);
 
 pub fn init(cx: &mut App) {
     // The tree's own Enter only toggles folders; this opens the selected file.
     cx.bind_keys([
         KeyBinding::new("enter", OpenSelected, Some("Tree")),
-        KeyBinding::new("enter", OpenSelected, Some("FileChange")),
+        KeyBinding::new("enter", OpenSelected, Some("SourceControl")),
+        KeyBinding::new("space", ToggleStage, Some("SourceControl")),
+        KeyBinding::new("delete", DiscardSelected, Some("SourceControl")),
+        KeyBinding::new("up", SelectPrev, Some("SourceControl")),
+        KeyBinding::new("down", SelectNext, Some("SourceControl")),
+        KeyBinding::new("menu", ShowMenu, Some("SourceControl")),
+        KeyBinding::new("shift-f10", ShowMenu, Some("SourceControl")),
+        KeyBinding::new("left", SwitchTab, Some("PanelSwitcher")),
+        KeyBinding::new("right", SwitchTab, Some("PanelSwitcher")),
         KeyBinding::new("menu", ShowMenu, Some("Tree")),
         KeyBinding::new("shift-f10", ShowMenu, Some("Tree")),
+        // A single-line input swallows the arrows; these move through the results instead.
+        KeyBinding::new("up", SearchUp, Some("FileSearch > Input")),
+        KeyBinding::new("down", SearchDown, Some("FileSearch > Input")),
     ]);
 }
 
 /// Asks the workspace to open a file of the current worktree, by absolute path.
 pub struct OpenFile(pub Location);
 
+pub struct OpenDiff {
+    pub path: String,
+    pub staged: bool,
+}
+
 pub enum FileOp {
     Rename,
     Duplicate,
     Delete,
     Download,
+    Discard,
 }
 
 pub struct FileRequest {
@@ -69,18 +100,41 @@ enum Kind {
     Conflict,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Change {
     /// M modified, A added, D deleted, R renamed, ? untracked, U unmerged.
     status: char,
     kind: Kind,
     path: String,
+    index: char,
+    worktree: char,
+    from: Option<String>,
+    stat: [Option<(u32, u32)>; 2],
+}
+
+impl Change {
+    fn staged(&self) -> bool {
+        !matches!(self.index, ' ' | '?') && self.kind != Kind::Conflict
+    }
+
+    fn unstaged(&self) -> bool {
+        self.worktree != ' ' || self.kind == Kind::Conflict
+    }
+
+    fn side(&self, staged: bool) -> (char, Kind) {
+        match self.kind {
+            Kind::Untracked | Kind::Conflict => (self.status, self.kind),
+            _ if staged => git::side(self.index, true).unwrap_or((self.status, self.kind)),
+            _ => git::side(self.worktree, false).unwrap_or((self.status, self.kind)),
+        }
+    }
 }
 
 struct Snapshot {
     /// False for a folder that isn't a checkout: no branch, no changes.
     git: bool,
     branch: Option<String>,
+    detached: Option<String>,
     files: Vec<String>,
     ignored_files: Vec<String>,
     ignored_dirs: Vec<String>,
@@ -110,6 +164,7 @@ pub struct FilesPanel {
     state: Load,
     git: bool,
     branch: Option<String>,
+    detached: Option<String>,
     files: Vec<String>,
     ignored_files: Vec<String>,
     ignored_dirs: Vec<String>,
@@ -123,6 +178,20 @@ pub struct FilesPanel {
     /// Open folders, kept across reloads since a reload rebuilds the tree.
     expanded: HashSet<SharedString>,
     changes_open: bool,
+    staged_open: bool,
+    source_control: bool,
+    selected: Option<(bool, String)>,
+    /// Where the selection was, so it stays put when its row moves to the other group.
+    last_row: usize,
+    selected_bounds: source_control::RowBounds,
+    list_focus: FocusHandle,
+    switcher_focus: FocusHandle,
+    message: Entity<TextareaState>,
+    committing: bool,
+    commit_error: Option<String>,
+    pr: Option<(u64, String)>,
+    pr_for: Option<(Location, String)>,
+    _pr: Task<()>,
     /// A file revealed before the tree loaded, selected once it has.
     revealed: Option<Location>,
     // Replacing the task cancels the previous load, so a stale result never lands.
@@ -135,12 +204,17 @@ pub struct FilesPanel {
     /// Why the disk isn't fully watched, as shown; the panel also polls.
     watch_error: Option<String>,
     menu: Option<menu::OpenMenu>,
+    search: Entity<InputState>,
+    hits: Vec<search::Hit>,
+    hit: usize,
+    hits_scroll: ScrollHandle,
     window: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<FileRequest> for FilesPanel {}
 impl EventEmitter<OpenFile> for FilesPanel {}
+impl EventEmitter<OpenDiff> for FilesPanel {}
 impl EventEmitter<Tick> for FilesPanel {}
 
 impl FilesPanel {
@@ -164,17 +238,54 @@ impl FilesPanel {
         let activated = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 cx.emit(Tick);
+                // An agent may have opened a PR meanwhile.
+                this.pr_for = None;
+                this.lookup_pr(cx);
                 if this.polling() {
                     this.load(cx);
                 }
             }
         });
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search files")
+                .clean_on_escape()
+        });
+        let searched = cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => this.update_hits(true, cx),
+            InputEvent::PressEnter { .. } => {
+                if let Some(hit) = this.hits.get(this.hit) {
+                    this.open(&hit.path.clone(), cx);
+                }
+            }
+            _ => {}
+        });
+        let message = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Commit message")
+                .auto_grow(3, 8)
+        });
+        let typed = cx.subscribe_in(
+            &message,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => this.commit(window, cx),
+                InputEvent::Change => {
+                    this.commit_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         Self {
             worktree: idle(),
             tree,
             state: Load::Loading,
             git: true,
             branch: None,
+            detached: None,
             files: Vec::new(),
             ignored_files: Vec::new(),
             ignored_dirs: Vec::new(),
@@ -186,6 +297,19 @@ impl FilesPanel {
             marks: Rc::default(),
             expanded: HashSet::new(),
             changes_open: true,
+            staged_open: true,
+            source_control: false,
+            selected: None,
+            last_row: 0,
+            selected_bounds: Rc::default(),
+            list_focus: cx.focus_handle().tab_stop(true),
+            switcher_focus: cx.focus_handle().tab_stop(true),
+            message,
+            committing: false,
+            commit_error: None,
+            pr: None,
+            pr_for: None,
+            _pr: Task::ready(()),
             revealed: None,
             _load: Task::ready(()),
             dir_loads: HashMap::new(),
@@ -193,8 +317,12 @@ impl FilesPanel {
             _watch: Task::ready(()),
             watch_error: None,
             menu: None,
+            search,
+            hits: Vec::new(),
+            hit: 0,
+            hits_scroll: ScrollHandle::new(),
             window: window.window_handle(),
-            _subscriptions: vec![expanded, activated],
+            _subscriptions: vec![expanded, activated, searched, typed],
         }
     }
 
@@ -336,10 +464,13 @@ impl FilesPanel {
         self.dir_loads.clear();
         self.revealed = None;
         self.watch_error = None;
+        self.selected = None;
+        self.commit_error = None;
         self.apply(
             Ok(Snapshot {
                 git: true,
                 branch: None,
+                detached: None,
                 files: Vec::new(),
                 ignored_files: Vec::new(),
                 ignored_dirs: Vec::new(),
@@ -483,6 +614,30 @@ impl FilesPanel {
         });
     }
 
+    fn update_hits(&mut self, reset: bool, cx: &mut Context<Self>) {
+        self.hits = search::search(&self.files, &self.search.read(cx).value());
+        self.hit = if reset {
+            0
+        } else {
+            self.hit.min(self.hits.len().saturating_sub(1))
+        };
+        self.hits_scroll.scroll_to_item(self.hit);
+        cx.notify();
+    }
+
+    fn move_hit(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.hits.is_empty() {
+            return;
+        }
+        self.hit = if down {
+            (self.hit + 1).min(self.hits.len() - 1)
+        } else {
+            self.hit.saturating_sub(1)
+        };
+        self.hits_scroll.scroll_to_item(self.hit);
+        cx.notify();
+    }
+
     fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
         let (items, dimmed) = tree_items(
             &self.files,
@@ -515,6 +670,7 @@ impl FilesPanel {
                     && s.ignored_dirs == self.ignored_dirs
                     && s.changes == self.changes
                     && s.branch == self.branch
+                    && s.detached == self.detached
                     && s.git == self.git
                 {
                     return;
@@ -528,6 +684,7 @@ impl FilesPanel {
                     self.ignored_files = s.ignored_files;
                     self.ignored_dirs = s.ignored_dirs;
                     self.rebuild_tree(cx);
+                    self.update_hits(false, cx);
                 }
                 self.marks = Rc::new(marks(&s.changes));
                 self.letters = Rc::new(
@@ -537,8 +694,12 @@ impl FilesPanel {
                         .collect(),
                 );
                 self.git = s.git;
+                self.source_control &= s.git;
                 self.branch = s.branch;
+                self.detached = s.detached;
                 self.changes = s.changes;
+                self.clamp_selection();
+                self.lookup_pr(cx);
                 self.state = Load::Loaded;
                 if let Some(file) = self.revealed.take() {
                     self.reveal(&file, cx);
@@ -622,21 +783,101 @@ fn status_mark(mark: char, kind: Kind, mono: SharedString, cx: &App) -> Div {
         .child(mark.to_string())
 }
 
+impl FilesPanel {
+    fn hits_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        if self.hits.is_empty() {
+            let query = self.search.read(cx).value();
+            return v_flex()
+                .pt_6()
+                .gap_1()
+                .items_center()
+                .text_xs()
+                .child(format!("No files match \u{201C}{}\u{201D}", query.trim()))
+                .child(div().text_color(muted).child("Esc clears the search"))
+                .into_any_element();
+        }
+        let accent = HighlightStyle {
+            color: Some(theme.link),
+            ..Default::default()
+        };
+        let rows = self.hits.iter().enumerate().map(|(ix, hit)| {
+            let icon = icon_for(hit.name(), false, false);
+            let path = hit.path.clone();
+            let selected = ix == self.hit;
+            h_flex()
+                .id(ElementId::from(SharedString::from(format!(
+                    "hit:{}",
+                    hit.path
+                ))))
+                .h(rems(1.625))
+                .flex_shrink_0()
+                .px_2()
+                .gap_1p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .text_xs()
+                .when(selected, |row| {
+                    row.bg(theme.list_active).border_color(theme.ring)
+                })
+                .when(!selected, |row| row.hover(|s| s.bg(theme.list_hover)))
+                .on_click(cx.listener(move |this, _, _, cx| this.open(&path, cx)))
+                .child(Icon::new(icon).size_4().text_color(icon_color(icon, cx)))
+                .child(
+                    div().flex_shrink_0().child(
+                        StyledText::new(hit.name().to_owned())
+                            .with_highlights([(hit.matched.clone(), accent)]),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(muted)
+                        .child(hit.folder().to_owned()),
+                )
+        });
+        // ponytail: a plain folder's listing stops at PLAIN_LIMIT, so search sees only that much.
+        let partial = !self.git && self.files.len() >= git::PLAIN_LIMIT;
+        v_flex()
+            .id("search-results")
+            .size_full()
+            .gap_px()
+            .overflow_y_scroll()
+            .track_scroll(&self.hits_scroll)
+            .children(rows)
+            .when(partial, |list| {
+                list.child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Search covers the files listed so far"),
+                )
+            })
+            .into_any_element()
+    }
+}
+
 impl Render for FilesPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source_control = (self.source_control && matches!(self.state, Load::Loaded))
+            .then(|| self.source_control_view(window, cx));
+        let switcher = self.git.then(|| self.switcher(cx));
+        let searching = !self.search.read(cx).value().trim().is_empty();
+        let hits = (searching && matches!(self.state, Load::Loaded)).then(|| self.hits_view(cx));
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
-        let hover = theme.list_hover;
 
-        let name = self.branch.clone().unwrap_or_else(|| {
-            self.worktree
-                .path
-                .file_name()
-                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-        });
+        let name = self.worktree.folder_name();
 
         let body = match &self.state {
+            _ if let Some(hits) = hits => hits,
             Load::Loading => div()
                 .px_2()
                 .text_xs()
@@ -761,7 +1002,6 @@ impl Render for FilesPanel {
         let body = div()
             .size_full()
             .on_action(cx.listener(Self::show_menu))
-            .children(self.menu.as_ref().map(menu::OpenMenu::element))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
                 let tree = this.tree.read(cx);
                 if let Some(entry) = tree
@@ -774,51 +1014,9 @@ impl Render for FilesPanel {
             }))
             .child(body);
 
-        let rows = self.changes.iter().map(|c| {
-            let path = c.path.clone();
-            h_flex()
-                .id(ElementId::from(format!("change:{}", c.path)))
-                .role(Role::Button)
-                .aria_label(c.path.clone())
-                .h(rems(1.625))
-                .px_2()
-                .gap_1p5()
-                .flex_shrink_0()
-                .rounded_sm()
-                // A deleted file has nothing to open.
-                .when(c.status != 'D', |row| {
-                    let enter = path.clone();
-                    row.focusable()
-                        .tab_stop(true)
-                        .key_context("FileChange")
-                        .hover(move |s| s.bg(hover))
-                        .focus_visible(move |s| s.bg(hover))
-                        .on_action(
-                            cx.listener(move |this, _: &OpenSelected, _, cx| this.open(&enter, cx)),
-                        )
-                        // Enter opens through the action; a keyboard click fires on key up and
-                        // the key then lands in the opened file.
-                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            if !event.is_keyboard() {
-                                this.open(&path, cx)
-                            }
-                        }))
-                })
-                .text_xs()
-                .child(status_mark(c.status, c.kind, mono.clone(), cx))
-                .child(div().flex_1().min_w_0().truncate().child(c.path.clone()))
-        });
-
-        v_flex()
-            .w_72()
-            .h_full()
-            .flex_shrink_0()
-            .p_2()
-            .gap_px()
-            .bg(theme.sidebar)
-            .text_color(theme.sidebar_foreground)
-            .border_l_1()
-            .border_color(theme.sidebar_border)
+        let files = v_flex()
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .h_8()
@@ -828,13 +1026,7 @@ impl Render for FilesPanel {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("Files · {name}")),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().child(name))
                     .children(self.watch_error.clone().map(|note| {
                         div()
                             .id("files-watch-warning")
@@ -881,63 +1073,50 @@ impl Render for FilesPanel {
                             }),
                     ),
             )
-            .child(v_flex().flex_1().min_h_0().child(body))
-            .when(self.git, |panel| {
-                panel.child(
-                    v_flex()
-                        .flex_shrink_0()
-                        .pt_2()
-                        .gap_px()
-                        .border_t_1()
-                        .border_color(theme.sidebar_border)
-                        .child(
-                            h_flex()
-                                .id("changes-toggle")
-                                .role(Role::Button)
-                                .aria_label("Changes")
-                                .h_8()
-                                .px_2()
-                                .gap_1p5()
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(move |s| s.bg(hover))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(muted)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.changes_open ^= true;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    Icon::new(if self.changes_open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .size_3p5(),
-                                )
-                                .child(div().flex_1().child("Changes"))
-                                .child(self.changes.len().to_string()),
-                        )
-                        .when(self.changes_open, |s| {
-                            s.child(
-                                v_flex()
-                                    .id("changes")
-                                    .max_h(rems(12.))
-                                    .overflow_y_scroll()
-                                    .children(rows),
-                            )
-                        }),
-                )
+            .child(
+                div()
+                    .key_context("FileSearch")
+                    .on_action(cx.listener(|this, _: &SearchUp, _, cx| this.move_hit(false, cx)))
+                    .on_action(cx.listener(|this, _: &SearchDown, _, cx| this.move_hit(true, cx)))
+                    .child(
+                        Input::new(&self.search)
+                            .small()
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).size_3p5().text_color(muted)),
+                    ),
+            )
+            .child(v_flex().flex_1().min_h_0().pt_2().child(body));
+
+        v_flex()
+            .w_72()
+            .h_full()
+            .flex_shrink_0()
+            .p_2()
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
+            .border_l_1()
+            .border_color(theme.sidebar_border)
+            .when_some(switcher, |panel, switcher| {
+                panel.child(switcher).child(div().h_2().flex_shrink_0())
             })
+            .map(|panel| match source_control {
+                Some(view) => panel.child(view),
+                None => panel.child(files),
+            })
+            .children(self.menu.as_ref().map(menu::OpenMenu::element))
     }
 }
 
+mod diff_view;
 pub mod download;
+pub use diff_view::DiffView;
 mod git;
 mod menu;
 pub mod ops;
+mod search;
+mod source_control;
 mod watch;
+pub use git::discard;
 use git::{DirEntries, list_dir, marks, snapshot, tree_items};
 use watch::{Inbox, pending, poke, rewatch, start_watching};
 

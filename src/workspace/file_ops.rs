@@ -110,6 +110,7 @@ impl Workspace {
             ),
             FileOp::Delete => self.delete_dialog(path, request.is_dir, window, cx),
             FileOp::Download => self.download(path, request.is_dir, window, cx),
+            FileOp::Discard => self.discard_dialog(path, window, cx),
         }
     }
 
@@ -200,6 +201,63 @@ impl Workspace {
             format!("Delete \"{name}\"?").into(),
             vec![body.into()],
             choices,
+        );
+    }
+
+    fn discard_dialog(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.files.read(cx);
+        let worktree = files.worktree().clone();
+        let untracked = files.status(&Location {
+            host: worktree.host.clone(),
+            path: path.clone(),
+        }) == Some('?');
+        let Ok(relative) = path
+            .strip_prefix(&worktree.path)
+            .map(|p| p.display().to_string())
+        else {
+            return;
+        };
+        let name = file_name(&path);
+        let (title, body, verb) = if untracked {
+            (
+                format!("Delete \u{201C}{name}\u{201D}?"),
+                "The file isn't tracked by git, so it can't be restored.",
+                "Delete",
+            )
+        } else {
+            (
+                format!("Discard changes to \u{201C}{name}\u{201D}?"),
+                "Your edits since the last commit are lost. This can't be undone.",
+                "Discard changes",
+            )
+        };
+        self.focus_active(window, cx);
+        let workspace = cx.weak_entity();
+        let discard = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let (worktree, relative, gone) = (worktree.clone(), relative.clone(), path.clone());
+            workspace
+                .update(cx, |this, cx| {
+                    this.run_file_op(
+                        "discard",
+                        path.clone(),
+                        window,
+                        cx,
+                        move |_| files::discard(&worktree, &relative, untracked),
+                        move |this, window, cx| {
+                            if untracked {
+                                this.close_tabs_under(&gone, window, cx)
+                            }
+                        },
+                    );
+                })
+                .ok();
+        });
+        confirm(
+            window,
+            cx,
+            title.into(),
+            vec![body.into()],
+            vec![(verb, true, discard)],
         );
     }
 
@@ -296,6 +354,10 @@ impl Workspace {
                     let file_ref = file.view.read(cx).file();
                     (file_ref.host == Host::Local && file_ref.path.starts_with(path))
                         .then_some(file.id)
+                }
+                Tab::Diff(diff) => {
+                    let file = diff.view.read(cx).file();
+                    (file.host == Host::Local && file.path.starts_with(path)).then_some(diff.id)
                 }
                 Tab::Panes(_) => None,
             })
