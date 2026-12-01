@@ -121,6 +121,7 @@ impl Workspace {
             .child(div().flex_1().min_w_0().child(message))
             .child(
                 Button::new(("restart-pane", id))
+                    .icon(IconName::RotateCcw)
                     .label("Restart")
                     .outline()
                     .small()

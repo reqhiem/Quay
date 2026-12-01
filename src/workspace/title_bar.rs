@@ -177,14 +177,31 @@ impl Workspace {
                                     .tooltip("More actions")
                                     .dropdown_menu(move |menu, _, _| {
                                         menu.action_context(pane.clone())
-                                            .menu("New tab", Box::new(NewTab))
-                                            .menu("Split right", Box::new(SplitRight))
-                                            .menu("Split down", Box::new(SplitDown))
+                                            .menu_with_icon(
+                                                "New tab",
+                                                IconName::Plus,
+                                                Box::new(NewTab),
+                                            )
+                                            .menu_with_icon(
+                                                "Split right",
+                                                IconName::Columns2,
+                                                Box::new(SplitRight),
+                                            )
+                                            .menu_with_icon(
+                                                "Split down",
+                                                IconName::Rows2,
+                                                Box::new(SplitDown),
+                                            )
                                             .separator()
-                                            .menu("Close pane", Box::new(ClosePane))
+                                            .menu_with_icon(
+                                                "Close pane",
+                                                IconName::Close,
+                                                Box::new(ClosePane),
+                                            )
                                             .separator()
-                                            .menu(
+                                            .menu_with_icon(
                                                 "Preferences…",
+                                                IconName::Settings,
                                                 Box::new(crate::preferences::OpenPreferences),
                                             )
                                     }),
