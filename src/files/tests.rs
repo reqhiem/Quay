@@ -10,7 +10,7 @@ use super::git::{
     DirEntries, find_command, list_dir, marks, parse_branch, parse_find, parse_ignored, parse_ls,
     parse_status, snapshot, tree_items,
 };
-use super::watch::{Inbox, on_event, relevant, rewatch, start_watching, watch_tree};
+use super::watch::{Inbox, limit_note, on_event, relevant, rewatch, start_watching, watch_tree};
 use super::{Change, Kind};
 use crate::project::{Host, Location};
 
@@ -372,7 +372,8 @@ fn new_folders_are_watched_unless_git_ignores_them() {
 
     let inbox = std::sync::Arc::<std::sync::Mutex<Inbox>>::default();
     let skip = std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default();
-    let watcher = start_watching(&dir, inbox.clone(), skip.clone()).unwrap();
+    let (watcher, partial) = start_watching(&dir, inbox.clone(), skip.clone()).unwrap();
+    assert_eq!(partial, None);
     let wait = |until: &dyn Fn(&Inbox) -> bool| {
         for _ in 0..40 {
             if until(&inbox.lock().unwrap()) {
@@ -409,14 +410,15 @@ fn new_folders_are_watched_unless_git_ignores_them() {
 }
 
 #[test]
-fn a_plain_folder_stops_watching_new_dirs_once_its_budget_is_spent() {
+fn a_plain_folder_keeps_its_watches_once_its_budget_is_spent() {
     let dir = std::env::temp_dir().join(format!("quay-watch-plain-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("a")).unwrap();
 
     let inbox = std::sync::Arc::<std::sync::Mutex<Inbox>>::default();
     let skip = std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default();
-    let watcher = start_watching(&dir, inbox.clone(), skip.clone()).unwrap();
+    let (watcher, partial) = start_watching(&dir, inbox.clone(), skip.clone()).unwrap();
+    assert_eq!(partial, None);
     // a checkout has no budget at all
     assert!(inbox.lock().unwrap().budget.is_some());
 
@@ -426,7 +428,23 @@ fn a_plain_folder_stops_watching_new_dirs_once_its_budget_is_spent() {
         inbox.budget = Some(1);
         inbox.new_dirs = vec![dir.join("b")];
     }
-    assert!(rewatch(&watcher, &dir, &inbox, &skip).is_err());
+    let note = rewatch(&watcher, &dir, &inbox, &skip).unwrap_err();
+    // our own cap, not the system's limit
+    assert!(note.starts_with("Over "), "{note}");
+    assert_eq!(inbox.lock().unwrap().budget, Some(0));
+
+    // what was watched before the cap still reports changes
+    inbox.lock().unwrap().pending = false;
+    fs::write(dir.join("a/f.txt"), "x").unwrap();
+    let mut seen = false;
+    for _ in 0..40 {
+        seen = inbox.lock().unwrap().pending;
+        if seen {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(seen);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -484,4 +502,33 @@ fn kinds_rank_conflict_over_deleted_over_modified_over_staged_over_renamed_over_
         Conflict, Deleted, Modified, Staged, Renamed, Added, Untracked,
     ];
     assert!(ranked.windows(2).all(|w| w[0] > w[1]));
+}
+
+#[test]
+fn limit_note_should_blame_the_system_only_when_our_budget_is_left() {
+    assert!(limit_note(Some(0)).starts_with("Over "));
+    for left in [None, Some(5)] {
+        assert!(limit_note(left).contains("max_user_watches"));
+    }
+}
+
+#[test]
+fn a_new_symlink_to_a_dir_should_not_be_walked_for_watches() {
+    let dir = std::env::temp_dir().join(format!("quay-watch-link-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink("/", dir.join("root-link")).unwrap();
+    let created = notify::EventKind::Create(notify::event::CreateKind::Any);
+    let inbox = std::sync::Arc::default();
+    for name in ["real", "root-link"] {
+        let path = dir.join(name);
+        on_event(
+            event(created, path.to_str().unwrap()),
+            &dir,
+            &std::sync::Mutex::new(Vec::new()),
+            &inbox,
+        );
+    }
+    assert_eq!(inbox.lock().unwrap().new_dirs, [dir.join("real")]);
+    let _ = fs::remove_dir_all(&dir);
 }

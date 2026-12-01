@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::future::{Either, select};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::{TreeEvent, TreeState, tree};
@@ -12,6 +14,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -129,7 +132,7 @@ pub struct FilesPanel {
     skip: Arc<Mutex<Vec<PathBuf>>>,
     // Replacing the task drops its watcher.
     _watch: Task<()>,
-    /// Why the disk isn't watched; the panel falls back to polling.
+    /// Why the disk isn't fully watched, as shown; the panel also polls.
     watch_error: Option<String>,
     menu: Option<menu::OpenMenu>,
     window: AnyWindowHandle,
@@ -195,9 +198,9 @@ impl FilesPanel {
         }
     }
 
-    /// Rereads git when the local worktree changes on disk. Without a watcher (remote, or the
-    /// system refused one) it polls while the window is active, and the panel says so when
-    /// watching failed.
+    /// Rereads git when the local worktree changes on disk. Where it can't watch (remote, the
+    /// system refused, or a watch limit left some folders out) it also polls while the window is
+    /// active, and the panel says so when watching fell short.
     fn watch(&mut self, cx: &mut Context<Self>) {
         let (location, window) = (self.worktree.clone(), self.window);
         let skip = Arc::new(Mutex::new(Vec::new()));
@@ -207,6 +210,15 @@ impl FilesPanel {
             let local = location.host == Host::Local;
             let inbox = Arc::new(Mutex::new(Inbox::default()));
             let mut watcher = None;
+            // Some folders went unwatched, so they're polled like a missing watcher.
+            let mut partial = false;
+            let warn = |this: &WeakEntity<Self>, cx: &mut AsyncApp, note: String| {
+                this.update(cx, |this, cx| {
+                    this.watch_error = Some(note);
+                    cx.notify();
+                })
+                .ok();
+            };
             if local {
                 let (path, inbox, skip) = (location.path.clone(), inbox.clone(), skip.clone());
                 let started = cx
@@ -214,20 +226,41 @@ impl FilesPanel {
                     .spawn(async move { start_watching(&path, inbox, skip) })
                     .await;
                 match started {
-                    Ok(w) => watcher = Some(w),
-                    Err(e) => {
-                        this.update(cx, |this, cx| {
-                            this.watch_error = Some(e);
-                            cx.notify();
-                        })
-                        .ok();
+                    Ok((w, note)) => {
+                        watcher = Some(w);
+                        if let Some(note) = note {
+                            partial = true;
+                            warn(
+                                &this,
+                                cx,
+                                format!("{note}. Changes in them show when Quay regains focus, and every 30 s while it's active."),
+                            );
+                        }
                     }
+                    Err(e) => warn(
+                        &this,
+                        cx,
+                        format!(
+                            "Can't watch for changes ({e}). They show on focus, then every 30 s."
+                        ),
+                    ),
                 }
             }
             // Changes may have landed between the first load and the watch starting.
             poke(&inbox);
             loop {
                 if let Some(live) = watcher.clone() {
+                    if partial {
+                        let events = pin!(pending(&inbox));
+                        let tick = pin!(cx.background_executor().timer(FALLBACK_POLL));
+                        if let Either::Right(_) = select(events, tick).await {
+                            match window.update(cx, |_, window, _| window.is_window_active()) {
+                                Ok(true) => poke(&inbox),
+                                Ok(false) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    }
                     pending(&inbox).await;
                     cx.background_executor().timer(DEBOUNCE).await;
                     // Events within the debounce are covered by this refresh.
@@ -240,13 +273,15 @@ impl FilesPanel {
                             async move { rewatch(&live, &root, &inbox, &skip) }
                         })
                         .await;
-                    if let Err(e) = rewatched {
-                        watcher = None;
-                        this.update(cx, |this, cx| {
-                            this.watch_error = Some(e);
-                            cx.notify();
-                        })
-                        .ok();
+                    if let Err(note) = rewatched
+                        && !partial
+                    {
+                        partial = true;
+                        warn(
+                            &this,
+                            cx,
+                            format!("{note}. Changes in them show when Quay regains focus, and every 30 s while it's active."),
+                        );
                     }
                 } else {
                     let every = if local { FALLBACK_POLL } else { REMOTE_POLL };
@@ -800,6 +835,23 @@ impl Render for FilesPanel {
                             .truncate()
                             .child(format!("Files · {name}")),
                     )
+                    .children(self.watch_error.clone().map(|note| {
+                        div()
+                            .id("files-watch-warning")
+                            .role(Role::Image)
+                            .size_5()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .aria_label(note.clone())
+                            .tooltip(move |window, cx| Tooltip::new(note.clone()).build(window, cx))
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size_3p5()
+                                    .text_color(theme.warning),
+                            )
+                    }))
                     .child(
                         Button::new("files-options")
                             .ghost()
@@ -829,16 +881,6 @@ impl Render for FilesPanel {
                             }),
                     ),
             )
-            .children(self.watch_error.as_ref().map(|e| {
-                div()
-                    .px_2()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(theme.warning)
-                    .child(format!(
-                        "Can't watch for changes ({e}); refreshing on focus"
-                    ))
-            }))
             .child(v_flex().flex_1().min_h_0().child(body))
             .when(self.git, |panel| {
                 panel.child(
