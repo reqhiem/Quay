@@ -27,7 +27,7 @@ Use the skills in `.agents/skills/` before writing code in their area:
 ## Code
 
 - Keep it brief and direct. Smallest change that works; no speculative abstractions.
-- No over-commenting. Comment only the non-obvious why, never the what.
+- No comments unless strictly necessary: only a short non-obvious why the code can't say. Never the what, no narration, no notes about the change or its history (that goes in the commit or PR).
 - `cargo fmt`, `cargo clippy` and `cargo check` pass before a PR.
 
 ## Git
