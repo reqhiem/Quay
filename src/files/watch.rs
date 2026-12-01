@@ -113,9 +113,13 @@ pub(super) fn on_event(
             | EventKind::Modify(ModifyKind::Name(_))
     );
     if arrived {
-        inbox
-            .new_dirs
-            .extend(paths.into_iter().filter(|p| p.is_dir()).cloned());
+        inbox.new_dirs.extend(
+            paths
+                .into_iter()
+                // Not through symlinks: one to `/` would watch the whole disk.
+                .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+                .cloned(),
+        );
     }
     inbox.wake();
 }
@@ -166,33 +170,54 @@ pub(super) fn watch_tree(
     Ok(())
 }
 
-/// Most directories watched in a folder that isn't a checkout.
-const PLAIN_DIRS: usize = 1_000;
+/// Most directories watched in a folder that isn't a checkout: an eighth of the user's inotify
+/// limit, which other apps (an editor, say) share. A home folder would otherwise take it all.
+fn plain_dirs() -> usize {
+    std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        .ok()
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .map_or(8_192, |n| n / 8)
+}
 
-/// Takes one watch from a plain folder's budget. A home folder would otherwise take the
-/// user's whole inotify limit; hitting the cap makes the panel poll instead.
-fn spend(left: &mut Option<usize>) -> notify::Result<()> {
-    match left {
-        Some(0) => Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)),
-        Some(n) => {
-            *n -= 1;
-            Ok(())
-        }
-        None => Ok(()),
+/// Why some directories went unwatched: our own cap once the budget is spent, else the system's.
+pub(super) fn limit_note(left: Option<usize>) -> String {
+    if left == Some(0) {
+        format!("Over {} folders, so some aren't watched", plain_dirs())
+    } else {
+        "System watch limit reached (fs.inotify.max_user_watches), so some folders aren't watched"
+            .to_owned()
     }
+}
+
+/// Watches `dir` within a plain folder's budget; only a watch actually made spends it, so an
+/// exhausted budget is always ours and any other limit error is the system's.
+fn watch_within(
+    watcher: &mut RecommendedWatcher,
+    dir: &Path,
+    left: &mut Option<usize>,
+) -> notify::Result<()> {
+    if *left == Some(0) {
+        return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+    }
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    if let Some(n) = left {
+        *n -= 1;
+    }
+    Ok(())
 }
 
 /// Watches the worktree directory by directory, so ignored ones (`target/`, `node_modules/`)
 /// cost no inotify watches, plus the git dirs of a linked worktree that live outside it. A
 /// folder that isn't a checkout has no git dirs, skips [`HEAVY_DIRS`] and is capped at
-/// [`PLAIN_DIRS`] watches (past that the panel polls). Events under `skip` are dropped; this fills
-/// it from git, and every snapshot refreshes it. Directories created later are watched by
-/// [`rewatch`].
+/// [`plain_dirs`] watches. Events under `skip` are dropped; this fills it from git, and every
+/// snapshot refreshes it. Directories created later are watched by [`rewatch`].
+///
+/// Hitting a watch limit keeps the watches made so far and returns why the rest are missing.
 pub(super) fn start_watching(
     root: &Path,
     inbox: Arc<Mutex<Inbox>>,
     skip: Arc<Mutex<Vec<PathBuf>>>,
-) -> Result<Arc<Mutex<RecommendedWatcher>>, String> {
+) -> Result<(Arc<Mutex<RecommendedWatcher>>, Option<String>), String> {
     let location = Location {
         host: Host::Local,
         path: root.to_owned(),
@@ -211,7 +236,7 @@ pub(super) fn start_watching(
     let (git_dir, common_dir) = (git.next(), git.next());
     let skipped: Vec<PathBuf> = skip_dirs(&location).iter().map(|d| root.join(d)).collect();
     skip.lock().unwrap().clone_from(&skipped);
-    let mut left = git_dir.is_none().then_some(PLAIN_DIRS);
+    let mut left = git_dir.is_none().then(plain_dirs);
 
     let own_root = root.to_owned();
     let handler = inbox.clone();
@@ -219,25 +244,40 @@ pub(super) fn start_watching(
         notify::recommended_watcher(move |event| on_event(event, &own_root, &skip, &handler))
             .map_err(|e| e.to_string())?;
     let at = |path: &Path, e: notify::Error| format!("{}: {e}", path.display());
-    watch_tree(root, &skipped, left.is_some(), &mut |dir| {
-        spend(&mut left)?;
-        watcher.watch(dir, RecursiveMode::NonRecursive)
-    })
-    .map_err(|e| at(root, e))?;
-    inbox.lock().unwrap().budget = left;
+    let mut partial = None;
+    // Git's dirs first: missing them would hide commits and branch switches.
     for (dir, mode) in [
         (git_dir, RecursiveMode::NonRecursive),
         (common_dir.map(|d| d.join("refs")), RecursiveMode::Recursive),
     ] {
         if let Some(dir) = dir.filter(|d| !d.starts_with(root)) {
-            watcher.watch(&dir, mode).map_err(|e| at(&dir, e))?;
+            match watcher.watch(&dir, mode) {
+                Err(e) if limit_hit(&e) => partial = Some(limit_note(left)),
+                Err(e) => return Err(at(&dir, e)),
+                Ok(()) => {}
+            }
         }
     }
-    Ok(Arc::new(Mutex::new(watcher)))
+    let mut root_watched = false;
+    let watched = watch_tree(root, &skipped, left.is_some(), &mut |dir| {
+        watch_within(&mut watcher, dir, &mut left)?;
+        root_watched = true;
+        Ok(())
+    });
+    match watched {
+        // Not even the root: nothing is watched, so it's a failure, not a partial watch.
+        Err(e) if !root_watched => return Err(at(root, e)),
+        Err(e) if limit_hit(&e) => partial = Some(limit_note(left)),
+        Err(e) => return Err(at(root, e)),
+        Ok(()) => {}
+    }
+    inbox.lock().unwrap().budget = left;
+    Ok((Arc::new(Mutex::new(watcher)), partial))
 }
 
 /// Watches the directories events reported since the last call, or the whole tree again after
 /// lost events. Run it before rereading the disk, so nothing created in between is missed.
+/// Hitting a watch limit keeps the watches made and returns why the rest are missing.
 pub(super) fn rewatch(
     watcher: &Mutex<RecommendedWatcher>,
     root: &Path,
@@ -255,11 +295,14 @@ pub(super) fn rewatch(
     if rescan {
         dirs = vec![root.to_owned()];
         // The whole tree is watched again, so none of the old watches count.
-        left = left.map(|_| PLAIN_DIRS);
+        left = left.map(|_| plain_dirs());
     }
     let plain = left.is_some();
     if dirs.is_empty() {
         return Ok(());
+    }
+    if left == Some(0) {
+        return Err(limit_note(left));
     }
     // A `node_modules/` or `target/` created since the last snapshot isn't in the list yet.
     let fresh = skip_dirs(&Location {
@@ -274,13 +317,13 @@ pub(super) fn rewatch(
     let mut watcher = watcher.lock().unwrap();
     for dir in dirs.iter().filter(|d| watchable(d, &skip, plain)) {
         let watched = watch_tree(dir, &skip, plain, &mut |d| {
-            spend(&mut left)?;
-            watcher.watch(d, RecursiveMode::NonRecursive)
+            watch_within(&mut watcher, d, &mut left)
         });
         if let Err(e) = watched
             && limit_hit(&e)
         {
-            return Err(format!("{}: {e}", dir.display()));
+            inbox.lock().unwrap().budget = left;
+            return Err(limit_note(left));
         }
     }
     inbox.lock().unwrap().budget = left;
