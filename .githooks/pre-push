@@ -1,16 +1,26 @@
 #!/bin/sh
-# Runs CI's checks on the working tree before any branch push; tag pushes and deletions skip them.
 check=
-while read -r _ sha ref _; do
+while read -r local sha ref _; do
     case $ref in
     refs/heads/main)
         echo "pre-push: main is release-only; push a branch and open a PR into dev." >&2
         exit 1
         ;;
-    refs/heads/*) case $sha in *[!0]*) check=1 ;; esac ;;
+    refs/heads/*)
+        case $sha in *[!0]*) ;; *) continue ;; esac
+        if [ "$sha" != "$(git rev-parse HEAD)" ]; then
+            echo "pre-push: checks run on the working tree; check out ${local#refs/heads/} to push it." >&2
+            exit 1
+        fi
+        check=1
+        ;;
     esac
 done
 [ -n "$check" ] || exit 0
+if ! git diff --quiet HEAD; then
+    echo "pre-push: commit or stash your changes first; checks run on the working tree." >&2
+    exit 1
+fi
 cargo fmt --check &&
     cargo clippy --locked --all-targets -- -D warnings &&
     cargo test --locked

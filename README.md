@@ -30,6 +30,8 @@ cargo run --release
 
 The toolchain is pinned in `rust-toolchain.toml`; rustup installs it on first build.
 
+To contribute, branch off `dev`, open PRs into `dev`, and enable the checks that run before each push: `git config core.hooksPath .githooks`.
+
 ## License
 
 [MIT](LICENSE)

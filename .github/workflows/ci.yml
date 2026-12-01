@@ -4,6 +4,8 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    # Retargeting a PR onto main only emits `edited`.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read

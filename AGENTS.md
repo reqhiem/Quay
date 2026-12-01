@@ -33,9 +33,9 @@ Use the skills in `.agents/skills/` before writing code in their area:
 ## Git
 
 - `main` is release-only: never commit to, push or check it out locally. Branch off `dev` and open PRs into it (`gh pr create --base dev`).
-- Enable the hooks once per clone: `git config core.hooksPath .githooks`. Never `--no-verify`. CI runs only on `dev` → `main` PRs.
+- Enable the hooks once per clone: `git config core.hooksPath .githooks`. Never `--no-verify`. `pre-push` runs fmt, clippy and tests on the checked-out branch with a clean tree; CI runs only on `dev` → `main` PRs.
 - `main` is the default branch, so merging into `dev` doesn't close issues: close them by hand.
-- Release: bump `Cargo.toml` on a branch off `dev` → PR into `dev` → PR `dev` → `main` → tag `vX.Y.Z` on `origin/main`.
+- Release: bump `Cargo.toml` and `Cargo.lock` on a branch off `dev` → PR into `dev` → PR `dev` → `main`, merged with a merge commit (never squash or rebase, never delete `dev`) → `git fetch` and tag `vX.Y.Z` on `origin/main`.
 - Atomic commits: one logical change each, building and passing checks on its own.
 - Conventional Commits: `type(scope): subject` (`feat`, `fix`, `refactor`, `docs`, `test`, `chore`, …), imperative, short subject, body only when the why isn't obvious.
 - PRs use `.github/pull_request_template.md`; issues use `.github/ISSUE_TEMPLATE/`.

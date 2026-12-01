@@ -3,4 +3,3 @@ if [ "$(git symbolic-ref --short -q HEAD)" = main ]; then
     echo "pre-commit: main is release-only; commit on a branch off dev." >&2
     exit 1
 fi
-exec cargo fmt --check
