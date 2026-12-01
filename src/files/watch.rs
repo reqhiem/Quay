@@ -427,7 +427,8 @@ pub(super) fn rewatch(
         let Watches {
             watcher, git_dirs, ..
         } = &mut *watches;
-        git_dirs.retain(|(dir, mode)| watcher.watch(dir, *mode).is_err_and(|e| limit_hit(&e)));
+        // Any failure keeps one pending: dropped, the tree would pass for fully watched.
+        git_dirs.retain(|(dir, mode)| watcher.watch(dir, *mode).is_err());
     }
     let mut hit = false;
     for dir in &dirs {

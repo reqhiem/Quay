@@ -752,7 +752,6 @@ fn git_dirs_a_limit_left_out_should_be_retried_by_a_full_walk() {
     let (dir, watches, inbox, skip) = watched_folder("quay-watch-git-dirs", &[]);
     let git_dir = dir.with_extension("git");
     let _ = fs::remove_dir_all(&git_dir);
-    fs::create_dir(&git_dir).unwrap();
     // As if the limit hit on a linked worktree's git dir outside it at the start.
     watches
         .lock()
@@ -765,7 +764,13 @@ fn git_dirs_a_limit_left_out_should_be_retried_by_a_full_walk() {
         rewatch(&watches, &dir, &inbox, &skip, false),
         Err(Unwatched::Limit(_))
     ));
+    // Missing for now, which isn't a limit: it stays pending all the same.
+    assert!(matches!(
+        rewatch(&watches, &dir, &inbox, &skip, true),
+        Err(Unwatched::Limit(_))
+    ));
 
+    fs::create_dir(&git_dir).unwrap();
     assert_eq!(rewatch(&watches, &dir, &inbox, &skip, true), Ok(true));
     fs::create_dir(git_dir.join("refs")).unwrap();
     assert!(wait(&inbox, arrived("refs")));
