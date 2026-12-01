@@ -182,6 +182,11 @@ impl Workspace {
                                             .menu("Split down", Box::new(SplitDown))
                                             .separator()
                                             .menu("Close pane", Box::new(ClosePane))
+                                            .separator()
+                                            .menu(
+                                                "Preferences…",
+                                                Box::new(crate::preferences::OpenPreferences),
+                                            )
                                     }),
                             )
                             .child(

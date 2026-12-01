@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::project::{Host, Location};
 use crate::terminal::shell;
-use crate::theme::ANSI;
+use crate::theme::palette;
 use crate::worktree::remote_path;
 
 /// In the order of the new-tab picker (keys 1-5).
@@ -62,7 +62,7 @@ impl Agent {
         match self {
             Agent::ClaudeCode | Agent::ClaudeTeams => theme.warning,
             Agent::Codex => theme.foreground,
-            Agent::Antigravity => rgb(ANSI[4]).into(),
+            Agent::Antigravity => rgb(palette().ansi[4]).into(),
             Agent::Shell => theme.muted_foreground,
         }
     }
@@ -116,7 +116,8 @@ impl Agent {
 
     /// The argv for a terminal pane, `None` to run the local `$SHELL` in the pane's cwd.
     /// `path` is a path on `location`'s host. Agents run through the login shell so PATH and
-    /// version managers apply; the agent exiting ends the pane, which offers Restart.
+    /// version managers apply; the agent exiting ends the pane, which the workspace turns into
+    /// a shell when the user ended it.
     pub fn command(
         self,
         location: &Location,

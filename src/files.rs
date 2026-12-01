@@ -753,9 +753,9 @@ pub fn icon_for(name: &str, is_folder: bool, expanded: bool) -> IconName {
 
 pub fn icon_color(icon: IconName, cx: &App) -> Hsla {
     match icon {
-        IconName::FileCode => gpui_kit::rgb(theme::ICON_CODE).into(),
-        IconName::FileImage => gpui_kit::rgb(theme::ICON_IMAGE).into(),
-        IconName::FileSpreadsheet => gpui_kit::rgb(theme::ICON_SHEET).into(),
+        IconName::FileCode => gpui_kit::rgb(theme::palette().icon_code).into(),
+        IconName::FileImage => gpui_kit::rgb(theme::palette().icon_image).into(),
+        IconName::FileSpreadsheet => gpui_kit::rgb(theme::palette().icon_sheet).into(),
         _ => cx.theme().muted_foreground,
     }
 }
@@ -765,9 +765,9 @@ fn status_color(kind: Kind, cx: &App) -> Hsla {
     let theme = cx.theme();
     match kind {
         Kind::Untracked => theme.success,
-        Kind::Added => gpui_kit::rgb(theme::STATUS_ADDED).into(),
+        Kind::Added => gpui_kit::rgb(theme::palette().status_added()).into(),
         Kind::Renamed => theme.info,
-        Kind::Staged => gpui_kit::rgb(theme::STATUS_STAGED).into(),
+        Kind::Staged => gpui_kit::rgb(theme::palette().status_staged()).into(),
         Kind::Modified => theme.warning,
         Kind::Deleted | Kind::Conflict => theme.danger,
     }
