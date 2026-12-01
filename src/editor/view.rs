@@ -35,6 +35,7 @@ impl FileView {
                 .when(found.is_some(), |row| {
                     row.child(
                         Button::new("reload")
+                            .icon(IconName::RefreshCw)
                             .label("Reload")
                             .outline()
                             .xsmall()
@@ -45,6 +46,7 @@ impl FileView {
                 })
                 .child(
                     Button::new("keep-mine")
+                        .icon(IconName::Check)
                         .label("Keep mine")
                         .outline()
                         .xsmall()
@@ -95,8 +97,10 @@ impl FileView {
         let toggle = match &self.body {
             Body::Text {
                 preview: Some(_), ..
-            } => Some("Edit source"),
-            Body::Text { preview: None, .. } if self.kind != Kind::Text => Some("Preview"),
+            } => Some(("Edit source", IconName::Code)),
+            Body::Text { preview: None, .. } if self.kind != Kind::Text => {
+                Some(("Preview", IconName::Eye))
+            }
             _ => None,
         };
         h_flex()
@@ -119,9 +123,10 @@ impl FileView {
                 row.child(div().text_color(color).child(word))
             })
             .child(div().flex_1())
-            .when_some(toggle, |row, label| {
+            .when_some(toggle, |row, (label, icon)| {
                 row.child(
                     Button::new("toggle-preview")
+                        .icon(icon)
                         .label(label)
                         .ghost()
                         .xsmall()
