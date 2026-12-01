@@ -11,7 +11,9 @@ use super::git::{
     parse_ignored, parse_ls, parse_numstat, parse_pull_request, parse_status, snapshot, stage,
     tree_items, unstage,
 };
-use super::watch::{Inbox, limit_note, on_event, relevant, rewatch, start_watching, watch_tree};
+use super::watch::{
+    Inbox, Watches, limit_note, on_event, relevant, rewatch, start_watching, watch_tree,
+};
 use super::{Change, Kind};
 use crate::project::{Host, Location};
 use crate::worktree::git_cmd;
@@ -416,19 +418,21 @@ fn a_plain_folder_keeps_its_watches_once_its_budget_is_spent() {
     let skip = std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default();
     let (watcher, partial) = start_watching(&dir, inbox.clone(), skip.clone()).unwrap();
     assert_eq!(partial, None);
-    // a checkout has no budget at all
-    assert!(inbox.lock().unwrap().budget.is_some());
+    // a checkout has no cap at all
+    assert!(watcher.lock().unwrap().cap.is_some());
 
     fs::create_dir_all(dir.join("b/c")).unwrap();
     {
-        let mut inbox = inbox.lock().unwrap();
-        inbox.budget = Some(1);
-        inbox.new_dirs = vec![dir.join("b")];
+        let mut watches = watcher.lock().unwrap();
+        watches.cap = Some(watches.dirs.len() + 1);
     }
+    inbox.lock().unwrap().new_dirs = vec![dir.join("b")];
     let note = rewatch(&watcher, &dir, &inbox, &skip).unwrap_err();
     // our own cap, not the system's limit
     assert!(note.starts_with("Over "), "{note}");
-    assert_eq!(inbox.lock().unwrap().budget, Some(0));
+    let watches = watcher.lock().unwrap();
+    assert_eq!(Some(watches.dirs.len()), watches.cap);
+    drop(watches);
 
     // what was watched before the cap still reports changes
     inbox.lock().unwrap().pending = false;
@@ -442,6 +446,98 @@ fn a_plain_folder_keeps_its_watches_once_its_budget_is_spent() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(seen);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
+
+/// A fresh folder `name` under the temp dir holding `dirs`, and its watcher.
+fn watched_folder(
+    name: &str,
+    dirs: &[&str],
+) -> (
+    PathBuf,
+    Shared<Watches>,
+    Shared<Inbox>,
+    Shared<Vec<PathBuf>>,
+) {
+    let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for sub in dirs {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let (inbox, skip) = (Shared::default(), Shared::default());
+    let (watches, partial) =
+        start_watching(&dir, Shared::clone(&inbox), Shared::clone(&skip)).unwrap();
+    assert_eq!(partial, None);
+    (dir, watches, inbox, skip)
+}
+
+fn wait(inbox: &std::sync::Mutex<Inbox>, until: impl Fn(&Inbox) -> bool) -> bool {
+    for _ in 0..40 {
+        if until(&inbox.lock().unwrap()) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+fn arrived(name: &'static str) -> impl Fn(&Inbox) -> bool {
+    move |i| i.new_dirs.iter().any(|d| d.ends_with(name))
+}
+
+#[test]
+fn deleted_and_renamed_folders_should_give_their_watches_back() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-refund", &["a"]);
+    // room for one more folder
+    watches.lock().unwrap().cap = Some(3);
+    fs::create_dir(dir.join("b")).unwrap();
+    assert!(wait(&inbox, arrived("b")));
+    rewatch(&watches, &dir, &inbox, &skip).unwrap();
+
+    // Renamed, it's the same folder.
+    fs::rename(dir.join("b"), dir.join("c")).unwrap();
+    assert!(wait(&inbox, arrived("c")));
+    rewatch(&watches, &dir, &inbox, &skip).unwrap();
+
+    // Deleted, its watch pays for the next one.
+    fs::remove_dir(dir.join("c")).unwrap();
+    fs::create_dir(dir.join("d")).unwrap();
+    assert!(wait(&inbox, arrived("d")));
+    rewatch(&watches, &dir, &inbox, &skip).unwrap();
+    assert_eq!(
+        watches.lock().unwrap().dirs,
+        HashSet::from([dir.clone(), dir.join("a"), dir.join("d")])
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_rescan_should_drop_the_watches_over_the_cap() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-rescan", &["a", "b"]);
+    watches.lock().unwrap().cap = Some(2);
+    inbox.lock().unwrap().rescan = true;
+    let note = rewatch(&watches, &dir, &inbox, &skip).unwrap_err();
+    assert!(note.starts_with("Over 2 "), "{note}");
+    let dirs = watches.lock().unwrap().dirs.clone();
+    assert_eq!(dirs.len(), 2);
+    let (kept, dropped) = if dirs.contains(&dir.join("a")) {
+        (dir.join("a"), dir.join("b"))
+    } else {
+        (dir.join("b"), dir.join("a"))
+    };
+
+    // One inotify queue: once the kept folder's event is in, the dropped one's would be too.
+    fs::create_dir(dropped.join("x")).unwrap();
+    fs::create_dir(kept.join("x")).unwrap();
+    assert!(wait(&inbox, |i| i
+        .new_dirs
+        .iter()
+        .any(|d| d.starts_with(&kept))));
+    let new_dirs = inbox.lock().unwrap().new_dirs.clone();
+    assert!(!new_dirs.iter().any(|d| d.starts_with(&dropped)));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -506,11 +602,9 @@ fn kinds_rank_conflict_over_deleted_over_modified_over_staged_over_renamed_over_
 }
 
 #[test]
-fn limit_note_should_blame_the_system_only_when_our_budget_is_left() {
-    assert!(limit_note(Some(0)).starts_with("Over "));
-    for left in [None, Some(5)] {
-        assert!(limit_note(left).contains("max_user_watches"));
-    }
+fn limit_note_should_blame_the_system_only_when_our_cap_is_not_spent() {
+    assert!(limit_note(Some(8)).starts_with("Over 8 "));
+    assert!(limit_note(None).contains("max_user_watches"));
 }
 
 #[test]
