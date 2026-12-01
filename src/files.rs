@@ -373,6 +373,7 @@ impl FilesPanel {
                         Ok((w, note)) => {
                             watcher = Some(w);
                             partial = note.is_some();
+                            retried = Instant::now();
                             warn(&this, cx, &mut shown, note.map(later));
                             // Changes may have landed between the last load and the watch starting.
                             poke(&inbox);
@@ -417,15 +418,18 @@ impl FilesPanel {
                         })
                         .await;
                     match rewatched {
-                        Err(note) if !partial => {
-                            partial = true;
+                        Err(note) => {
+                            if !partial {
+                                partial = true;
+                                retried = Instant::now();
+                            }
                             warn(&this, cx, &mut shown, Some(later(note)));
                         }
-                        Ok(true) if partial => {
+                        Ok(true) => {
                             partial = false;
                             warn(&this, cx, &mut shown, None);
                         }
-                        _ => {}
+                        Ok(false) => {}
                     }
                 } else {
                     let every = if local { FALLBACK_POLL } else { REMOTE_POLL };
