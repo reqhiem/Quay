@@ -62,6 +62,13 @@ pub(super) fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u
         _ => format!("\x1b[1;{code}{end}"),
     };
     let key = keystroke.key.as_str();
+    if held.control && !held.shift && !held.alt {
+        match key {
+            "backspace" => return Some(b"\x1b\x7f".to_vec()),
+            "delete" => return Some(b"\x1bd".to_vec()),
+            _ => {}
+        }
+    }
     let modified = match key {
         "up" => Some(cursor('A')),
         "down" => Some(cursor('B')),
