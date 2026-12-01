@@ -172,6 +172,7 @@ impl DiffView {
                 Button::new("open-file")
                     .ghost()
                     .small()
+                    .icon(IconName::File)
                     .label("Open file")
                     .disabled(deleted)
                     .on_click({

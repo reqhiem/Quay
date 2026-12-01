@@ -293,6 +293,8 @@ impl Render for AddSshForm {
                                 Button::new(ElementId::from(format!("ssh-alias:{alias}")))
                                     .ghost()
                                     .xsmall()
+                                    .max_w_full()
+                                    .icon(IconName::Server)
                                     .label(alias)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.host.update(cx, |input, cx| {

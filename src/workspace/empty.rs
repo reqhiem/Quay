@@ -27,6 +27,7 @@ impl Workspace {
             .child(
                 Button::new("no-tabs-new-tab")
                     .primary()
+                    .icon(IconName::Plus)
                     .label("New tab")
                     .children(shortcut("ctrl-shift-t"))
                     .on_click(cx.listener(|this, _, window, cx| this.new_tab_dialog(window, cx))),
@@ -62,6 +63,7 @@ impl Workspace {
                         .child(
                             Button::new("add-local-folder")
                                 .primary()
+                                .icon(IconName::FolderPlus)
                                 .label("Add local folder")
                                 .children(shortcut("ctrl-o"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -72,6 +74,7 @@ impl Workspace {
                         .child(
                             Button::new("add-ssh-location")
                                 .outline()
+                                .icon(IconName::Server)
                                 .label("Add SSH location")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     // The form opens in the sidebar.

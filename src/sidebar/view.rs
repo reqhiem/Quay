@@ -321,8 +321,8 @@ impl ProjectsSidebar {
     /// "Can't reach <host> · Retry", with the error as its tooltip.
     fn retry_line(&self, id: String, loc: &Location, error: String, cx: &mut Context<Self>) -> Div {
         let text = match &loc.host {
-            Host::Ssh(host) => format!("Can't reach {host} · Retry"),
-            Host::Local => "Can't read folder · Retry".to_owned(),
+            Host::Ssh(host) => format!("Can't reach {host}"),
+            Host::Local => "Can't read folder".to_owned(),
         };
         let retry = loc.clone();
         h_flex()
@@ -332,18 +332,26 @@ impl ProjectsSidebar {
             .text_color(cx.theme().danger)
             .child(Icon::new(IconName::TriangleAlert).size_3p5())
             .child(
-                div()
+                h_flex()
                     .id(ElementId::from(format!("retry:{id}")))
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .gap_1()
                     .cursor_pointer()
                     .tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.retry(&retry, cx)
                     }))
-                    .child(text),
+                    .child(div().min_w_0().truncate().child(text))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .child("·")
+                            .child(Icon::new(IconName::RotateCcw).size_3p5())
+                            .child("Retry"),
+                    ),
             )
     }
 
