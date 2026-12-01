@@ -2,7 +2,7 @@ use super::avatar::{AVATAR_SLOTS, color, letter};
 use super::{
     Host, Load, Location, LocationState, Worktree, WorktreeStatus, first_selection, location_status,
 };
-use crate::theme::ANSI;
+use crate::theme::palette;
 use std::collections::HashMap;
 
 fn worktree(path: &str) -> Worktree {
@@ -149,13 +149,13 @@ fn letter_should_fall_back_when_no_alphanumeric() {
 
 #[test]
 fn color_should_be_stable_across_runs() {
-    assert_eq!(color("a"), ANSI[4]);
+    assert_eq!(color("a"), palette().ansi[4]);
     assert_eq!(color("quay"), color("quay"));
 }
 
 #[test]
 fn color_should_use_only_avatar_slots() {
-    let allowed: Vec<u32> = AVATAR_SLOTS.iter().map(|&s| ANSI[s]).collect();
+    let allowed: Vec<u32> = AVATAR_SLOTS.iter().map(|&s| palette().ansi[s]).collect();
     for name in ["quay", "api", "web", "docs", "infra", "mobile", "cli", "ui"] {
         assert!(allowed.contains(&color(name)));
     }

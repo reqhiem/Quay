@@ -9,8 +9,10 @@ mod instance;
 mod new_tab;
 mod path_drop;
 mod ports;
+mod preferences;
 mod project;
 mod quota;
+mod settings;
 mod sidebar;
 mod teams;
 mod terminal;
@@ -38,7 +40,8 @@ fn main() {
     };
     application().with_assets(assets::Assets).run(|cx| {
         gpui_kit::init(cx);
-        theme::apply_theme(cx);
+        theme::load_fonts(cx);
+        preferences::init(cx);
         workspace::init(cx);
         let options = WindowOptions {
             // Matches StartupWMClass in quay.desktop so docks show the app icon.

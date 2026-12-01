@@ -1,6 +1,6 @@
 use super::*;
 use crate::project::display_name;
-use crate::theme::TEXT_SUBTLE;
+use crate::theme::palette;
 
 fn display_path(location: &Location) -> String {
     match &location.host {
@@ -355,7 +355,7 @@ impl ProjectsSidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let (muted, subtle) = (theme.muted_foreground, rgb(TEXT_SUBTLE));
+        let (muted, subtle) = (theme.muted_foreground, rgb(palette().text_subtle));
         let ring = theme.ring;
         let (project, state) = (&self.projects[p], &self.projects[p].locations[l]);
         let (key, loc) = (folder.key, &state.location);
