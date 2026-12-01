@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures_util::future::{Either, select};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::{TreeEvent, TreeState, tree};
 use gpui_kit::component::{
@@ -24,7 +25,7 @@ use crate::path_drop::{DragLabel, DraggedPath};
 use crate::project::{Host, Location};
 use crate::theme;
 
-actions!(files, [OpenSelected, ShowMenu]);
+actions!(files, [OpenSelected, ShowMenu, SearchUp, SearchDown]);
 
 pub fn init(cx: &mut App) {
     // The tree's own Enter only toggles folders; this opens the selected file.
@@ -33,6 +34,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("enter", OpenSelected, Some("FileChange")),
         KeyBinding::new("menu", ShowMenu, Some("Tree")),
         KeyBinding::new("shift-f10", ShowMenu, Some("Tree")),
+        // A single-line input swallows the arrows; these move through the results instead.
+        KeyBinding::new("up", SearchUp, Some("FileSearch > Input")),
+        KeyBinding::new("down", SearchDown, Some("FileSearch > Input")),
     ]);
 }
 
@@ -135,6 +139,11 @@ pub struct FilesPanel {
     /// Why the disk isn't fully watched, as shown; the panel also polls.
     watch_error: Option<String>,
     menu: Option<menu::OpenMenu>,
+    search: Entity<InputState>,
+    hits: Vec<search::Hit>,
+    /// The result Enter opens.
+    hit: usize,
+    hits_scroll: ScrollHandle,
     window: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -169,6 +178,20 @@ impl FilesPanel {
                 }
             }
         });
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search files")
+                .clean_on_escape()
+        });
+        let searched = cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => this.update_hits(true, cx),
+            InputEvent::PressEnter { .. } => {
+                if let Some(hit) = this.hits.get(this.hit) {
+                    this.open(&hit.path.clone(), cx);
+                }
+            }
+            _ => {}
+        });
         Self {
             worktree: idle(),
             tree,
@@ -193,8 +216,12 @@ impl FilesPanel {
             _watch: Task::ready(()),
             watch_error: None,
             menu: None,
+            search,
+            hits: Vec::new(),
+            hit: 0,
+            hits_scroll: ScrollHandle::new(),
             window: window.window_handle(),
-            _subscriptions: vec![expanded, activated],
+            _subscriptions: vec![expanded, activated, searched],
         }
     }
 
@@ -483,6 +510,31 @@ impl FilesPanel {
         });
     }
 
+    /// Reruns the search over the listed files; `reset` puts the cursor back on the first hit.
+    fn update_hits(&mut self, reset: bool, cx: &mut Context<Self>) {
+        self.hits = search::search(&self.files, &self.search.read(cx).value());
+        self.hit = if reset {
+            0
+        } else {
+            self.hit.min(self.hits.len().saturating_sub(1))
+        };
+        self.hits_scroll.scroll_to_item(self.hit);
+        cx.notify();
+    }
+
+    fn move_hit(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.hits.is_empty() {
+            return;
+        }
+        self.hit = if down {
+            (self.hit + 1).min(self.hits.len() - 1)
+        } else {
+            self.hit.saturating_sub(1)
+        };
+        self.hits_scroll.scroll_to_item(self.hit);
+        cx.notify();
+    }
+
     fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
         let (items, dimmed) = tree_items(
             &self.files,
@@ -528,6 +580,7 @@ impl FilesPanel {
                     self.ignored_files = s.ignored_files;
                     self.ignored_dirs = s.ignored_dirs;
                     self.rebuild_tree(cx);
+                    self.update_hits(false, cx);
                 }
                 self.marks = Rc::new(marks(&s.changes));
                 self.letters = Rc::new(
@@ -622,21 +675,100 @@ fn status_mark(mark: char, kind: Kind, mono: SharedString, cx: &App) -> Div {
         .child(mark.to_string())
 }
 
+impl FilesPanel {
+    /// The flat list of search results, or why there are none.
+    fn hits_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        if self.hits.is_empty() {
+            let query = self.search.read(cx).value();
+            return v_flex()
+                .pt_6()
+                .gap_1()
+                .items_center()
+                .text_xs()
+                .child(format!("No files match \u{201C}{}\u{201D}", query.trim()))
+                .child(div().text_color(muted).child("Esc clears the search"))
+                .into_any_element();
+        }
+        let accent = HighlightStyle {
+            color: Some(theme.link),
+            ..Default::default()
+        };
+        let rows = self.hits.iter().enumerate().map(|(ix, hit)| {
+            let icon = icon_for(hit.name(), false, false);
+            let path = hit.path.clone();
+            let selected = ix == self.hit;
+            h_flex()
+                .id(ElementId::from(SharedString::from(format!(
+                    "hit:{}",
+                    hit.path
+                ))))
+                .h(rems(1.625))
+                .flex_shrink_0()
+                .px_2()
+                .gap_1p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .text_xs()
+                .when(selected, |row| {
+                    row.bg(theme.list_active).border_color(theme.ring)
+                })
+                .when(!selected, |row| row.hover(|s| s.bg(theme.list_hover)))
+                .on_click(cx.listener(move |this, _, _, cx| this.open(&path, cx)))
+                .child(Icon::new(icon).size_4().text_color(icon_color(icon, cx)))
+                .child(
+                    div().flex_shrink_0().child(
+                        StyledText::new(hit.name().to_owned())
+                            .with_highlights([(hit.matched.clone(), accent)]),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(muted)
+                        .child(hit.folder().to_owned()),
+                )
+        });
+        // ponytail: a plain folder's listing stops at PLAIN_LIMIT, so search sees only that much.
+        let partial = !self.git && self.files.len() >= git::PLAIN_LIMIT;
+        v_flex()
+            .id("search-results")
+            .size_full()
+            .gap_px()
+            .overflow_y_scroll()
+            .track_scroll(&self.hits_scroll)
+            .children(rows)
+            .when(partial, |list| {
+                list.child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Search covers the files listed so far"),
+                )
+            })
+            .into_any_element()
+    }
+}
+
 impl Render for FilesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let searching = !self.search.read(cx).value().trim().is_empty();
+        let hits = (searching && matches!(self.state, Load::Loaded)).then(|| self.hits_view(cx));
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
         let hover = theme.list_hover;
 
-        let name = self.branch.clone().unwrap_or_else(|| {
-            self.worktree
-                .path
-                .file_name()
-                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-        });
+        let name = self.worktree.folder_name();
 
         let body = match &self.state {
+            _ if let Some(hits) = hits => hits,
             Load::Loading => div()
                 .px_2()
                 .text_xs()
@@ -828,13 +960,7 @@ impl Render for FilesPanel {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("Files · {name}")),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().child(name))
                     .children(self.watch_error.clone().map(|note| {
                         div()
                             .id("files-watch-warning")
@@ -881,7 +1007,19 @@ impl Render for FilesPanel {
                             }),
                     ),
             )
-            .child(v_flex().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .key_context("FileSearch")
+                    .on_action(cx.listener(|this, _: &SearchUp, _, cx| this.move_hit(false, cx)))
+                    .on_action(cx.listener(|this, _: &SearchDown, _, cx| this.move_hit(true, cx)))
+                    .child(
+                        Input::new(&self.search)
+                            .small()
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).size_3p5().text_color(muted)),
+                    ),
+            )
+            .child(v_flex().flex_1().min_h_0().pt_2().child(body))
             .when(self.git, |panel| {
                 panel.child(
                     v_flex()
@@ -937,6 +1075,7 @@ pub mod download;
 mod git;
 mod menu;
 pub mod ops;
+mod search;
 mod watch;
 use git::{DirEntries, list_dir, marks, snapshot, tree_items};
 use watch::{Inbox, pending, poke, rewatch, start_watching};

@@ -107,7 +107,7 @@ pub(super) fn skip_dirs(location: &Location) -> Vec<String> {
 
 /// Most files a plain folder lists, so a stray home directory can't stall the panel.
 /// ponytail: truncated silently (the remote listing at 4 MB); list folders lazily if that bites.
-const PLAIN_LIMIT: usize = 20_000;
+pub(super) const PLAIN_LIMIT: usize = 20_000;
 
 /// Directories a plain folder's listing skips, so the cut-off at [`PLAIN_LIMIT`] isn't arbitrary.
 pub(super) const HEAVY_DIRS: [&str; 5] = [".git", "node_modules", "target", ".venv", "__pycache__"];
