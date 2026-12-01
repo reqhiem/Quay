@@ -334,7 +334,7 @@ fn watch_tree_skips_ignored_dirs_and_git_objects() {
         fs::create_dir_all(dir.join(sub)).unwrap();
     }
     let mut seen = Vec::new();
-    watch_tree(&dir, &[dir.join("target")], false, &mut |d| {
+    watch_tree(&dir, &mut vec![dir.join("target")], false, &mut |d| {
         seen.push(d.strip_prefix(&dir).unwrap().to_owned());
         Ok(())
     })
@@ -346,7 +346,7 @@ fn watch_tree_skips_ignored_dirs_and_git_objects() {
     // outside a checkout, heavy dirs go unwatched wherever they sit
     fs::create_dir_all(dir.join("src/node_modules/x")).unwrap();
     let mut plain = Vec::new();
-    watch_tree(&dir, &[], true, &mut |d| {
+    watch_tree(&dir, &mut Vec::new(), true, &mut |d| {
         plain.push(d.strip_prefix(&dir).unwrap().to_owned());
         Ok(())
     })
@@ -486,6 +486,31 @@ fn wait(inbox: &std::sync::Mutex<Inbox>, until: impl Fn(&Inbox) -> bool) -> bool
 
 fn arrived(name: &'static str) -> impl Fn(&Inbox) -> bool {
     move |i| i.new_dirs.iter().any(|d| d.ends_with(name))
+}
+
+#[test]
+fn a_plain_folder_should_not_watch_what_its_nested_repos_ignore() {
+    let (dir, watches, inbox, skip) = watched_folder("quay-watch-nested", &[]);
+    for sub in ["app/src", "app/dist/assets"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let mut init = git_cmd();
+    init.arg("-C").arg(dir.join("app")).args(["init", "-q"]);
+    assert!(init.status().unwrap().success());
+    fs::write(dir.join("app/.gitignore"), "dist/\nout/\n").unwrap();
+    inbox.lock().unwrap().rescan = true;
+    rewatch(&watches, &dir, &inbox, &skip).unwrap();
+    let watched = |d: &str| watches.lock().unwrap().dirs.contains(&dir.join(d));
+    assert!(watched("app/src"));
+    assert!(!watched("app/dist") && !watched("app/dist/assets"));
+
+    // A build makes another ignored folder: no watch, and its churn wakes nothing.
+    fs::create_dir_all(dir.join("app/out/chunks")).unwrap();
+    assert!(wait(&inbox, arrived("out")));
+    rewatch(&watches, &dir, &inbox, &skip).unwrap();
+    assert!(!watched("app/out"));
+    assert!(skip.lock().unwrap().contains(&dir.join("app/out")));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

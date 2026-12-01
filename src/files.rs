@@ -661,8 +661,11 @@ impl FilesPanel {
     fn apply(&mut self, result: Result<Snapshot, String>, cx: &mut Context<Self>) {
         match result {
             Ok(s) => {
-                *self.skip.lock().unwrap() =
-                    s.skip.iter().map(|d| self.worktree.path.join(d)).collect();
+                // A plain folder's list comes from the watcher, which finds its nested repos.
+                if s.git {
+                    *self.skip.lock().unwrap() =
+                        s.skip.iter().map(|d| self.worktree.path.join(d)).collect();
+                }
                 let loaded = matches!(self.state, Load::Loaded);
                 if loaded
                     && s.files == self.files

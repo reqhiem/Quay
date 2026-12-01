@@ -7,7 +7,7 @@ use std::task::{Poll, Waker};
 use notify::event::{CreateKind, ModifyKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use super::git::{HEAVY_DIRS, skip_dirs};
+use super::git::{HEAVY_DIRS, ignored_dirs, skip_dirs};
 use crate::project::{Host, Location};
 use crate::worktree;
 
@@ -151,15 +151,34 @@ fn limit_hit(e: &notify::Error) -> bool {
     matches!(e.kind, notify::ErrorKind::MaxFilesWatch)
 }
 
-/// Gives `dir` and its watchable subdirectories one watch each. Only hitting the system's
-/// watch limit is an error for a subdirectory; one that vanished or can't be read is skipped.
+/// Directories under `repo` the watcher skips: those git ignores, plus nested repos when `repo`
+/// is the worktree. Absolute; empty outside a checkout.
+fn skipped_in(repo: &Path, worktree: bool) -> Vec<PathBuf> {
+    let location = Location {
+        host: Host::Local,
+        path: repo.to_owned(),
+    };
+    let dirs = if worktree {
+        skip_dirs(&location)
+    } else {
+        ignored_dirs(&location)
+    };
+    dirs.iter().map(|d| repo.join(d)).collect()
+}
+
+/// Gives `dir` and its watchable subdirectories one watch each. Only hitting a watch limit is an
+/// error for a subdirectory; one that vanished or can't be read is skipped. In a folder that
+/// isn't a checkout, a nested repo's ignored dirs join `skip` as the walk finds it.
 pub(super) fn watch_tree(
     dir: &Path,
-    skip: &[PathBuf],
+    skip: &mut Vec<PathBuf>,
     plain: bool,
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
 ) -> notify::Result<()> {
     watch(dir)?;
+    if plain && dir.join(".git").exists() {
+        skip.extend(skipped_in(dir, false));
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(());
     };
@@ -238,9 +257,10 @@ impl Watches {
 
 /// Watches the worktree directory by directory, so ignored ones (`target/`, `node_modules/`)
 /// cost no inotify watches, plus the git dirs of a linked worktree that live outside it. A
-/// folder that isn't a checkout has no git dirs, skips [`HEAVY_DIRS`] and is capped at
-/// [`plain_dirs`] watches. Events under `skip` are dropped; this fills it from git, and every
-/// snapshot refreshes it. Directories created later are watched by [`rewatch`].
+/// folder that isn't a checkout has no git dirs, skips [`HEAVY_DIRS`] and what its nested repos
+/// ignore, and is capped at [`plain_dirs`] watches. Events under `skip` are dropped; this fills
+/// it, and every snapshot of a checkout refreshes it. Directories created later are watched by
+/// [`rewatch`].
 ///
 /// Hitting a watch limit keeps the watches made so far and returns why the rest are missing.
 pub(super) fn start_watching(
@@ -265,14 +285,18 @@ pub(super) fn start_watching(
     let mut git = git.lines().map(PathBuf::from);
     let (git_dir, common_dir) = (git.next(), git.next());
     let plain = git_dir.is_none();
-    let skipped: Vec<PathBuf> = skip_dirs(&location).iter().map(|d| root.join(d)).collect();
+    let mut skipped = if plain {
+        Vec::new()
+    } else {
+        skipped_in(root, true)
+    };
     skip.lock().unwrap().clone_from(&skipped);
 
-    let own_root = root.to_owned();
-    let handler = inbox.clone();
-    let watcher =
-        notify::recommended_watcher(move |event| on_event(event, &own_root, &skip, &handler))
-            .map_err(|e| e.to_string())?;
+    let (own_root, handler, events_skip) = (root.to_owned(), inbox.clone(), skip.clone());
+    let watcher = notify::recommended_watcher(move |event| {
+        on_event(event, &own_root, &events_skip, &handler)
+    })
+    .map_err(|e| e.to_string())?;
     let mut watches = Watches {
         watcher,
         dirs: HashSet::new(),
@@ -293,7 +317,7 @@ pub(super) fn start_watching(
             }
         }
     }
-    let watched = watch_tree(root, &skipped, plain, &mut |dir| watches.watch(dir));
+    let watched = watch_tree(root, &mut skipped, plain, &mut |dir| watches.watch(dir));
     match watched {
         // Not even the root: nothing is watched, so it's a failure, not a partial watch.
         Err(e) if watches.dirs.is_empty() => return Err(at(root, e)),
@@ -301,6 +325,7 @@ pub(super) fn start_watching(
         Err(e) => return Err(at(root, e)),
         Ok(()) => {}
     }
+    *skip.lock().unwrap() = skipped;
     Ok((Arc::new(Mutex::new(watches)), partial))
 }
 
@@ -331,16 +356,27 @@ pub(super) fn rewatch(
         return Ok(());
     }
     let plain = watches.cap.is_some();
-    // A `node_modules/` or `target/` created since the last snapshot isn't in the list yet.
-    let fresh = skip_dirs(&Location {
-        host: Host::Local,
-        path: root.to_owned(),
-    });
-    let skip = {
-        let mut skip = skip.lock().unwrap();
-        skip.extend(fresh.iter().map(|d| root.join(d)));
-        skip.clone()
+    // Walked on a copy: notify's thread reads `skip`, and each watch waits on that thread.
+    let mut found = if rescan {
+        Vec::new()
+    } else {
+        skip.lock().unwrap().clone()
     };
+    // A `node_modules/` or `target/` created since the last snapshot isn't in the list yet.
+    if plain {
+        let repos: HashSet<_> = dirs
+            .iter()
+            .filter_map(|d| {
+                d.ancestors()
+                    .skip(1)
+                    .take_while(|a| a.starts_with(root))
+                    .find(|a| a.join(".git").exists())
+            })
+            .collect();
+        found.extend(repos.into_iter().flat_map(|repo| skipped_in(repo, false)));
+    } else {
+        found.extend(skipped_in(root, true));
+    }
     // Lost events may hide deletes and moves, so every watch is made again and stale ones go.
     let old = if rescan {
         std::mem::take(&mut watches.dirs)
@@ -348,8 +384,9 @@ pub(super) fn rewatch(
         HashSet::new()
     };
     let mut hit = false;
-    for dir in dirs.iter().filter(|d| watchable(d, &skip, plain)) {
-        if let Err(e) = watch_tree(dir, &skip, plain, &mut |d| watches.watch(d))
+    for dir in &dirs {
+        if watchable(dir, &found, plain)
+            && let Err(e) = watch_tree(dir, &mut found, plain, &mut |d| watches.watch(d))
             && limit_hit(&e)
         {
             hit = true;
@@ -361,5 +398,8 @@ pub(super) fn rewatch(
         // Most are deleted dirs, whose watches are gone already.
         let _ = watches.watcher.unwatch(dir);
     }
+    found.sort();
+    found.dedup();
+    *skip.lock().unwrap() = found;
     if hit { Err(watches.note()) } else { Ok(()) }
 }

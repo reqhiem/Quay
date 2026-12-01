@@ -112,16 +112,25 @@ pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapsh
 /// Repo-relative directories whose changes the watcher ignores and doesn't watch: ignored ones
 /// and nested repos. Empty outside a checkout.
 pub(super) fn skip_dirs(location: &Location) -> Vec<String> {
-    let ls = |args: &[&str]| {
-        let mut all = vec!["--no-optional-locks", "ls-files", "-z"];
-        all.extend(args);
-        worktree::run(location, &all).unwrap_or_default()
-    };
-    let nested = ls(&["--cached", "--others", "--exclude-standard"]);
-    let ignored = ls(&["--others", "--ignored", "--exclude-standard", "--directory"]);
-    nested
+    let mut dirs = ls_dirs(location, &["--cached", "--others", "--exclude-standard"]);
+    dirs.extend(ignored_dirs(location));
+    dirs
+}
+
+/// Repo-relative directories git ignores. Empty outside a checkout.
+pub(super) fn ignored_dirs(location: &Location) -> Vec<String> {
+    ls_dirs(
+        location,
+        &["--others", "--ignored", "--exclude-standard", "--directory"],
+    )
+}
+
+fn ls_dirs(location: &Location, args: &[&str]) -> Vec<String> {
+    let mut all = vec!["--no-optional-locks", "ls-files", "-z"];
+    all.extend(args);
+    worktree::run(location, &all)
+        .unwrap_or_default()
         .split('\0')
-        .chain(ignored.split('\0'))
         .filter(|p| p.ends_with('/'))
         .map(str::to_owned)
         .collect()
