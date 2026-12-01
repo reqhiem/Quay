@@ -398,6 +398,54 @@ fn watch_tree_skips_ignored_dirs_and_git_objects() {
 }
 
 #[test]
+fn a_deep_subtree_cannot_spend_the_cap_before_its_shallow_siblings() {
+    let dir = std::env::temp_dir().join(format!("quay-watch-bfs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("deep/1/2/3/4/5/6")).unwrap();
+    for sib in ["a/x", "b/x", "c/x"] {
+        fs::create_dir_all(dir.join(sib)).unwrap();
+    }
+    let mut seen = Vec::new();
+    let walked = watch_tree(&dir, &mut Vec::new(), true, &mut |d| {
+        if seen.len() == 5 {
+            return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+        }
+        seen.push(d.strip_prefix(&dir).unwrap().to_owned());
+        Ok(())
+    });
+    assert!(walked.is_err_and(|e| matches!(e.kind, notify::ErrorKind::MaxFilesWatch)));
+    seen.sort();
+    assert_eq!(seen, ["", "a", "b", "c", "deep"].map(PathBuf::from));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watch_tree_skips_a_child_that_fails_but_returns_a_root_failure() {
+    let dir = std::env::temp_dir().join(format!("quay-watch-err-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for sub in ["bad/inner", "a", "b"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let mut seen = Vec::new();
+    watch_tree(&dir, &mut Vec::new(), true, &mut |d| {
+        if d.ends_with("bad") {
+            return Err(notify::Error::generic("gone"));
+        }
+        seen.push(d.strip_prefix(&dir).unwrap().to_owned());
+        Ok(())
+    })
+    .unwrap();
+    seen.sort();
+    assert_eq!(seen, ["", "a", "b"].map(PathBuf::from));
+
+    let root = watch_tree(&dir, &mut Vec::new(), true, &mut |_| {
+        Err(notify::Error::generic("root"))
+    });
+    assert!(root.is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn new_folders_are_watched_unless_git_ignores_them() {
     let dir = std::env::temp_dir().join(format!("quay-watch-live-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::future::poll_fn;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -168,31 +168,40 @@ fn skipped_in(repo: &Path, worktree: bool) -> Vec<PathBuf> {
     dirs.iter().map(|d| repo.join(d)).collect()
 }
 
-/// Gives `dir` and its watchable subdirectories one watch each. Only hitting a watch limit is an
-/// error for a subdirectory; one that vanished or can't be read is skipped. In a folder that
-/// isn't a checkout, a nested repo's ignored dirs join `skip` as the walk finds it.
+/// Gives `dir` and its watchable subdirectories one watch each, breadth first so a watch limit
+/// leaves the deepest dirs unwatched, not a shallow sibling. Only hitting a limit is an error for
+/// a subdirectory; one that vanished or can't be read is skipped. In a folder that isn't a
+/// checkout, a nested repo's ignored dirs join `skip` as the walk finds it.
 pub(super) fn watch_tree(
     dir: &Path,
     skip: &mut Vec<PathBuf>,
     plain: bool,
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
 ) -> notify::Result<()> {
-    watch(dir)?;
-    // ponytail: one `git ls-files` per nested repo on each full walk, so every 30 s while the
-    // system limit holds; cache it per repo if that shows.
-    if plain && dir.join(".git").exists() {
-        skip.extend(skipped_in(dir, false));
-    }
-    let entries = std::fs::read_dir(dir).map_err(notify::Error::io)?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|t| t.is_dir())
-            && watchable(&path, skip, plain)
-            && let Err(e) = watch_tree(&path, skip, plain, watch)
-            && limit_hit(&e)
-        {
-            return Err(e);
+    let mut queue = VecDeque::from([dir.to_owned()]);
+    while let Some(next) = queue.pop_front() {
+        let root = next == dir;
+        if let Err(e) = watch(&next) {
+            if root || limit_hit(&e) {
+                return Err(e);
+            }
+            continue;
         }
+        // ponytail: one `git ls-files` per nested repo on each full walk, so every 30 s while the
+        // system limit holds; cache it per repo if that shows.
+        if plain && next.join(".git").exists() {
+            skip.extend(skipped_in(&next, false));
+        }
+        let entries = match std::fs::read_dir(&next) {
+            Ok(entries) => entries,
+            Err(e) if root => return Err(notify::Error::io(e)),
+            Err(_) => continue,
+        };
+        queue.extend(entries.flatten().filter_map(|entry| {
+            let path = entry.path();
+            (entry.file_type().is_ok_and(|t| t.is_dir()) && watchable(&path, skip, plain))
+                .then_some(path)
+        }));
     }
     Ok(())
 }
