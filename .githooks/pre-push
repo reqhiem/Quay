@@ -21,6 +21,8 @@ if ! git diff --quiet HEAD; then
     echo "pre-push: commit or stash your changes first; checks run on the working tree." >&2
     exit 1
 fi
+# Git exports GIT_DIR and friends to hooks; tests that run git in temp repos would act on this one.
+unset $(git rev-parse --local-env-vars)
 cargo fmt --check &&
     cargo clippy --locked --all-targets -- -D warnings &&
     cargo test --locked
