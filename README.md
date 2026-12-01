@@ -32,6 +32,10 @@ The toolchain is pinned in `rust-toolchain.toml`; rustup installs it on first bu
 
 To contribute, branch off `dev`, open PRs into `dev`, and enable the checks that run before each push: `git config core.hooksPath .githooks`.
 
+## Logs
+
+Warnings, errors and panics (with a backtrace) go to stderr and to `$XDG_STATE_HOME/quay/quay.log`, `~/.local/state/quay/quay.log` by default. The file is cut once it passes 1 MB. After a crash, the next start shows a notice with the path; attach the log to bug reports.
+
 ## License
 
 [MIT](LICENSE)

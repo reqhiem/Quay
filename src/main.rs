@@ -1,6 +1,7 @@
 mod agent;
 mod assets;
 mod clipboard_image;
+mod crash_log;
 mod editor;
 mod files;
 mod history;
@@ -38,6 +39,7 @@ fn main() {
             None
         }
     };
+    let crashed = crash_log::init();
     application().with_assets(assets::Assets).run(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
@@ -70,6 +72,12 @@ fn main() {
                 async {}
             })
             .detach();
+        }
+        if let Some(log) = crashed {
+            let message = format!("Quay closed unexpectedly last time. Log: {}", log.display());
+            let _ = window.update(cx, |_, window, cx| {
+                window.push_notification(Notification::error(message), cx)
+            });
         }
         hotkey::start(cx.background_executor(), sender);
         cx.spawn(async move |cx| {
