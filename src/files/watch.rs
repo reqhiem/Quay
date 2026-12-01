@@ -54,6 +54,7 @@ pub(super) async fn pending(inbox: &Mutex<Inbox>) {
 /// Whether a change at `path` can alter git status, the tree or an open file. A false
 /// positive costs one refresh, a false negative a stale panel, so this only drops known noise.
 pub(super) fn relevant(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
+    // ponytail: a linear scan of the skip list per event; a sorted prefix lookup if lists grow.
     if ignored.iter().any(|dir| path.starts_with(dir)) {
         return false;
     }
@@ -177,6 +178,8 @@ pub(super) fn watch_tree(
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
 ) -> notify::Result<()> {
     watch(dir)?;
+    // ponytail: one `git ls-files` per nested repo on each full walk, so every 30 s while the
+    // system limit holds; cache it per repo if that shows.
     if plain && dir.join(".git").exists() {
         skip.extend(skipped_in(dir, false));
     }
@@ -368,6 +371,8 @@ pub(super) fn rewatch(
     let mut watches = watches.lock().unwrap();
     // Before the new dirs, so one deleted and made again ends up watched.
     watches.forget(gone);
+    // ponytail: no retry once the cap is spent, so if the dirs it left out are all deleted the
+    // warning stays until a rescan; walking up to the cap every 30 s costs too much.
     let full = rescan || (retry && !watches.spent());
     if full {
         dirs = vec![root.to_owned()];
@@ -383,6 +388,8 @@ pub(super) fn rewatch(
         skip.lock().unwrap().clone()
     };
     // A `node_modules/` or `target/` created since the last snapshot isn't in the list yet.
+    // ponytail: only the repos holding new dirs, so an edited `.gitignore` applies, and a watched
+    // dir it now ignores is refunded, at the next rescan; watch `.gitignore` files if that bites.
     if plain {
         let repos: HashSet<_> = dirs
             .iter()

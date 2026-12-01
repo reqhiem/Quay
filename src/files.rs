@@ -390,6 +390,8 @@ impl FilesPanel {
                 }
                 if let Some(live) = watcher.clone() {
                     if partial {
+                        // ponytail: each event restarts the timer, so steady events delay the
+                        // poll; each of them rereads the whole tree anyway.
                         let events = pin!(pending(&inbox));
                         let tick = pin!(cx.background_executor().timer(FALLBACK_POLL));
                         if let Either::Right(_) = select(events, tick).await {
