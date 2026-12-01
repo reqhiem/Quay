@@ -6,6 +6,7 @@ use gpui_kit::*;
 
 use super::{Change, Kind, Snapshot};
 use crate::project::{Host, Location};
+use crate::terminal::without_inherited_env;
 use crate::worktree;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,16 +112,25 @@ pub(super) fn snapshot(location: &Location, show_ignored: bool) -> Result<Snapsh
 /// Repo-relative directories whose changes the watcher ignores and doesn't watch: ignored ones
 /// and nested repos. Empty outside a checkout.
 pub(super) fn skip_dirs(location: &Location) -> Vec<String> {
-    let ls = |args: &[&str]| {
-        let mut all = vec!["--no-optional-locks", "ls-files", "-z"];
-        all.extend(args);
-        worktree::run(location, &all).unwrap_or_default()
-    };
-    let nested = ls(&["--cached", "--others", "--exclude-standard"]);
-    let ignored = ls(&["--others", "--ignored", "--exclude-standard", "--directory"]);
-    nested
+    let mut dirs = ls_dirs(location, &["--cached", "--others", "--exclude-standard"]);
+    dirs.extend(ignored_dirs(location));
+    dirs
+}
+
+/// Repo-relative directories git ignores. Empty outside a checkout.
+pub(super) fn ignored_dirs(location: &Location) -> Vec<String> {
+    ls_dirs(
+        location,
+        &["--others", "--ignored", "--exclude-standard", "--directory"],
+    )
+}
+
+fn ls_dirs(location: &Location, args: &[&str]) -> Vec<String> {
+    let mut all = vec!["--no-optional-locks", "ls-files", "-z"];
+    all.extend(args);
+    worktree::run(location, &all)
+        .unwrap_or_default()
         .split('\0')
-        .chain(ignored.split('\0'))
         .filter(|p| p.ends_with('/'))
         .map(str::to_owned)
         .collect()
@@ -559,7 +569,8 @@ pub(super) fn diff(location: &Location, change: &Change, staged: bool) -> Result
 /// The open pull request for the checked-out branch, as its number and URL. `None` without one,
 /// or without `gh` or its login.
 pub(super) fn pull_request(path: &Path) -> Option<(u64, String)> {
-    let out = std::process::Command::new("gh")
+    let mut cmd = std::process::Command::new("gh");
+    let out = without_inherited_env(&mut cmd)
         .current_dir(path)
         .args(["pr", "view", "--json", "number,url,state"])
         .output()

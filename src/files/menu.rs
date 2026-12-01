@@ -49,7 +49,7 @@ pub(super) fn file_menu(
     };
     let menu = menu
         .item(copy("Copy path", path.display().to_string()).icon(IconName::Copy))
-        .item(copy("Copy relative path", id.to_owned()));
+        .item(copy("Copy relative path", id.to_owned()).icon(IconName::Link));
     let menu = if local {
         menu
     } else {

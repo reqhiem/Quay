@@ -24,8 +24,10 @@ pub(crate) use emulator::Emulator;
 use emulator::paint;
 use keys::{button_code, key_bytes, modifier_bits, mouse_report, paste_bytes};
 use links::{HoveredLink, link_at};
+#[cfg(test)]
+pub(crate) use pty::INHERITED;
 pub use pty::shell;
-pub(crate) use pty::{INBOX_LIMIT, INHERITED, Inbox};
+pub(crate) use pty::{INBOX_LIMIT, Inbox, without_inherited_env};
 use pty::{pump, read, spawn, window_size, writer};
 
 /// Where a terminal's typed and reported bytes go.

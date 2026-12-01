@@ -1,0 +1,28 @@
+#!/bin/sh
+check=
+while read -r local sha ref _; do
+    case $ref in
+    refs/heads/main)
+        echo "pre-push: main is release-only; push a branch and open a PR into dev." >&2
+        exit 1
+        ;;
+    refs/heads/*)
+        case $sha in *[!0]*) ;; *) continue ;; esac
+        if [ "$sha" != "$(git rev-parse HEAD)" ]; then
+            echo "pre-push: checks run on the working tree; check out ${local#refs/heads/} to push it." >&2
+            exit 1
+        fi
+        check=1
+        ;;
+    esac
+done
+[ -n "$check" ] || exit 0
+if ! git diff --quiet HEAD; then
+    echo "pre-push: commit or stash your changes first; checks run on the working tree." >&2
+    exit 1
+fi
+# Git exports GIT_DIR and friends to hooks; tests that run git in temp repos would act on this one.
+unset $(git rev-parse --local-env-vars)
+cargo fmt --check &&
+    cargo clippy --locked --all-targets -- -D warnings &&
+    cargo test --locked

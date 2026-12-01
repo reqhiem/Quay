@@ -3,7 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, ThemeMode, TitleBar, h_flex, link::Link,
-    v_flex,
+    v_flex, window_paddings,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -47,7 +47,7 @@ fn open(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            window_size(cx),
+            outer_size(size(SHADOW * 2., SHADOW * 2.), cx),
             cx,
         ))),
         titlebar: Some(TitlebarOptions {
@@ -68,10 +68,32 @@ fn open(cx: &mut App) {
     }
 }
 
-/// 640 × 440 at Medium, growing with the interface size so the rows keep their layout.
-fn window_size(cx: &App) -> Size<Pixels> {
+/// gpui-component's client-side shadow, the open-time guess for the padding `window_paddings` gives
+/// once the window exists.
+// ponytail: a window with server-side decorations opens 40 px larger, once; `fit` corrects it on
+// the next size change.
+#[cfg(target_os = "linux")]
+const SHADOW: Pixels = px(20.);
+#[cfg(not(target_os = "linux"))]
+const SHADOW: Pixels = px(0.);
+
+/// Both the open bounds and `Window::resize` take the outer size, so the padding is added here:
+/// 640 × 440 inside it at Medium, growing with the interface size so the rows keep their layout.
+fn outer_size(padding: Size<Pixels>, cx: &App) -> Size<Pixels> {
     let rem = cx.global::<Appearance>().size.rem();
-    size(px(40. * rem), px(27.5 * rem))
+    size(px(40. * rem), px(27.5 * rem)) + padding
+}
+
+fn fit(window: &mut Window, cx: &App) -> bool {
+    let pad = window_paddings(window);
+    let want = outer_size(size(pad.left + pad.right, pad.top + pad.bottom), cx);
+    let have = window.bounds().size;
+    let off =
+        (have.width - want.width).abs() > px(1.) || (have.height - want.height).abs() > px(1.);
+    if off {
+        window.resize(want);
+    }
+    off
 }
 
 fn set(appearance: Appearance, cx: &mut App) {
@@ -96,7 +118,9 @@ struct Preferences {
     nav: FocusHandle,
     theme: FocusHandle,
     size: FocusHandle,
+    interface: InterfaceSize,
     _resize: Subscription,
+    first_bounds: Option<Subscription>,
 }
 
 impl Preferences {
@@ -108,11 +132,20 @@ impl Preferences {
             nav,
             theme: cx.focus_handle().tab_index(1).tab_stop(true),
             size: cx.focus_handle().tab_index(2).tab_stop(true),
-            // Unlike the size a window opens at, `resize` takes the outer size, shadow included.
-            _resize: cx.observe_global_in::<Appearance>(window, |_, window, cx| {
-                let shadow = window.client_inset().unwrap_or_default() * 2.;
-                window.resize(window_size(cx) + size(shadow, shadow));
+            interface: cx.global::<Appearance>().size,
+            _resize: cx.observe_global_in::<Appearance>(window, |this, window, cx| {
+                let interface = cx.global::<Appearance>().size;
+                if std::mem::replace(&mut this.interface, interface) != interface {
+                    fit(window, cx);
+                }
             }),
+            // ponytail: Muffin sometimes grows the window by the shadow right after it maps; correct
+            // it once. Cause unknown (extents are set before map); drop this once found.
+            first_bounds: Some(cx.observe_window_bounds(window, |this, window, cx| {
+                if fit(window, cx) {
+                    this.first_bounds = None;
+                }
+            })),
         }
     }
 
@@ -225,8 +258,11 @@ impl Preferences {
         let theme = cx.theme();
         let current = *cx.global::<Appearance>();
         let divider = || div().h_px().w_full().bg(theme.border);
-        let modes = [(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")];
-        let sizes = InterfaceSize::ALL.map(|size| (size, size.label()));
+        let modes = [
+            (ThemeMode::Dark, "Dark", Some(IconName::Moon)),
+            (ThemeMode::Light, "Light", Some(IconName::Sun)),
+        ];
+        let sizes = InterfaceSize::ALL.map(|size| (size, size.label(), None));
         let keyboard = window.last_input_was_keyboard();
         v_flex()
             .flex_1()
@@ -298,7 +334,7 @@ fn row(title: &str, help: &str, control: impl IntoElement, cx: &App) -> impl Int
 fn segmented<T: Copy + PartialEq + 'static>(
     id: &'static str,
     focus: &FocusHandle,
-    options: &[(T, &'static str)],
+    options: &[(T, &'static str, Option<IconName>)],
     selected: T,
     ring: bool,
     cx: &App,
@@ -316,7 +352,7 @@ fn segmented<T: Copy + PartialEq + 'static>(
         .border_1()
         .border_color(theme.border)
         .bg(theme.background)
-        .children(options.iter().map(|&(value, label)| {
+        .children(options.iter().map(|&(value, label, icon)| {
             let on_select = on_select.clone();
             let active = value == selected;
             div()
@@ -326,6 +362,7 @@ fn segmented<T: Copy + PartialEq + 'static>(
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap_1p5()
                 .rounded_sm()
                 .border_1()
                 .border_color(transparent_black())
@@ -343,6 +380,7 @@ fn segmented<T: Copy + PartialEq + 'static>(
                 .when(active, |segment| segment.bg(theme.list_active))
                 .when(active && ring, |segment| segment.border_color(theme.ring))
                 .on_click(move |_, _, cx| on_select(value, cx))
+                .children(icon.map(|icon| Icon::new(icon).size_3p5()))
                 .child(label)
         }))
 }

@@ -5253,7 +5253,7 @@ dependencies = [
 
 [[package]]
 name = "quay"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "alacritty_terminal",
  "ashpd",
@@ -5261,9 +5261,11 @@ dependencies = [
  "futures-util",
  "gpui-kit",
  "image",
+ "log",
  "notify",
  "serde",
  "serde_json",
+ "signal-hook",
  "x11rb",
 ]
 

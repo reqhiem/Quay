@@ -1,6 +1,7 @@
 mod agent;
 mod assets;
 mod clipboard_image;
+mod crash_log;
 mod editor;
 mod files;
 mod history;
@@ -24,6 +25,9 @@ mod worktree;
 
 use gpui_kit::component::{TitleBar, WindowExt as _, notification::Notification};
 use gpui_kit::*;
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use signal_hook::low_level::emulate_default_handler;
 
 use instance::Command;
 use workspace::Workspace;
@@ -38,6 +42,8 @@ fn main() {
             None
         }
     };
+    let crashed = crash_log::init();
+    let quit = quit_signals();
     application().with_assets(assets::Assets).run(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
@@ -71,6 +77,26 @@ fn main() {
             })
             .detach();
         }
+        cx.on_app_quit(|_| {
+            crash_log::quit();
+            async {}
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            if quit.recv().await.is_ok() {
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        if let Some(log) = crashed {
+            let message = format!(
+                "Quay didn't close cleanly last time. Log: {}",
+                log.display()
+            );
+            let _ = window.update(cx, |_, window, cx| {
+                window.push_notification(Notification::error(message).autohide(false), cx)
+            });
+        }
         hotkey::start(cx.background_executor(), sender);
         cx.spawn(async move |cx| {
             while let Ok(command) = requests.recv().await {
@@ -89,4 +115,35 @@ fn main() {
         })
         .detach();
     });
+}
+
+/// Yields once on the first SIGTERM or SIGINT; another one ends Quay at once.
+fn quit_signals() -> async_channel::Receiver<()> {
+    let (sender, receiver) = async_channel::bounded(1);
+    match Signals::new([SIGTERM, SIGINT]) {
+        Ok(mut signals) => {
+            std::thread::spawn(move || {
+                for (n, signal) in signals.forever().enumerate() {
+                    if n > 0 || sender.send_blocking(()).is_err() {
+                        let _ = emulate_default_handler(signal);
+                    }
+                }
+            });
+        }
+        Err(e) => eprintln!("quay: SIGTERM won't quit cleanly: {e}"),
+    }
+    receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use signal_hook::consts::SIGTERM;
+    use signal_hook::low_level::raise;
+
+    #[test]
+    fn the_first_signal_asks_to_quit() {
+        let quit = super::quit_signals();
+        raise(SIGTERM).unwrap();
+        assert!(quit.recv_blocking().is_ok());
+    }
 }
