@@ -788,6 +788,13 @@ fn slots_should_hold_a_third_render_back_until_one_ends() {
 }
 
 #[test]
+fn page_size_should_scale_an_oversized_page_down_whole() {
+    assert_eq!(pdf::page_size((612., 792.)), size(612., 792.));
+    assert_eq!(pdf::page_size((28_800., 100.)), size(14_400., 50.));
+    assert_eq!(pdf::page_size((f32::INFINITY, 10.)), size(612., 792.));
+}
+
+#[test]
 fn parse_page_should_clamp_to_the_pages_and_ignore_anything_else() {
     let parse = |text| pdf::parse_page(text, 12);
     assert_eq!(parse(" 3 "), Some(2));

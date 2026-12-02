@@ -476,13 +476,14 @@ pub(super) fn why(error: LoadPdfError) -> Option<&'static str> {
     }
 }
 
-/// A page's size in points; a malformed one shows as US Letter.
-fn page_size((width, height): (f32, f32)) -> Size<f32> {
-    if width >= 1. && height >= 1. && width.is_finite() && height.is_finite() {
-        size(width.min(MAX_PAGE), height.min(MAX_PAGE))
-    } else {
-        LETTER
+/// A page's size in points, scaled down whole to the largest the format allows. hayro makes each
+/// side at least 1 point; one too large for `f32` shows as US Letter.
+pub(super) fn page_size((width, height): (f32, f32)) -> Size<f32> {
+    if !(width.is_finite() && height.is_finite()) {
+        return LETTER;
     }
+    let fit = (MAX_PAGE / width.max(height)).min(1.);
+    size(width * fit, height * fit)
 }
 
 /// The page typed in the go-to field, numbered from 1 and clamped to the `count` pages; `None`
@@ -501,9 +502,9 @@ pub(super) fn parse_page(text: &str, count: usize) -> Option<usize> {
 fn render_page(pdf: &Pdf, index: usize, scale: f32) -> Option<Arc<RenderImage>> {
     let page = pdf.pages().get(index)?;
     let pixmap = panic::catch_unwind(AssertUnwindSafe(|| {
-        // The page's own size, not the sanitized one: the renderer sizes the bitmap from it.
+        // The page's own size, not the one shown: the renderer sizes the bitmap from it.
         let (width, height) = page.render_dimensions();
-        let scale = scale
+        let scale = (scale * page_size((width, height)).width / width)
             .min(MAX_SIDE as f32 / width.max(height))
             .min((MAX_PAGE_PIXELS / (width * height)).sqrt());
         let settings = PixmapSettings {
