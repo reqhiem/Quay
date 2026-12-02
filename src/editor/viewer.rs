@@ -24,9 +24,9 @@ pub(super) const MAX_IMAGE_BYTES: u64 = 32 << 20;
 const MAX_PIXELS: u64 = 64 << 20;
 /// The longest side the GPU atlas takes everywhere; gpui caps SVGs the same. Longer images are
 /// scaled down to it.
-const MAX_SIDE: u32 = 8192;
+pub(super) const MAX_SIDE: u32 = 8192;
 /// Between the pane's edge and a fitted image.
-const MARGIN: Pixels = px(16.);
+pub(super) const MARGIN: Pixels = px(16.);
 const ZOOM_STEP: f32 = 1.25;
 /// Zooming out stops here, or at what fits if that's smaller.
 const MIN_ZOOM: f32 = 0.1;
@@ -42,8 +42,6 @@ pub(super) struct Viewer {
     pub(super) zoom: Option<f32>,
     /// The image centre's distance from the pane's.
     pub(super) offset: Point<Pixels>,
-    /// Where a drag to pan last was.
-    drag: Option<Point<Pixels>>,
     /// The pane, as last painted.
     pub(super) pane: Rc<Cell<Bounds<Pixels>>>,
     clock: Clock,
@@ -96,7 +94,6 @@ impl Viewer {
             state,
             zoom: None,
             offset: Point::default(),
-            drag: None,
             pane: Rc::default(),
             clock: Clock::Paused(Duration::ZERO),
         }
@@ -153,15 +150,54 @@ impl Viewer {
         }
     }
 
-    /// The scale shown, or the one that fits the pane.
+    fn pannable(&self) -> bool {
+        let pane = self.pane.get().size;
+        self.picture().is_some_and(|picture| {
+            let shown = place(picture.size, self.zoom, self.offset, self.pane.get()).size;
+            shown.width > pane.width || shown.height > pane.height
+        })
+    }
+}
+
+/// What the zoom controls, keys and pointer act on.
+pub(super) trait Zoomable {
+    /// None fits.
+    fn zoom(&self) -> Option<f32>;
+
+    /// The scale at `zoom`, once something shows.
+    fn scale(&self, zoom: Option<f32>) -> Option<f32>;
+
+    /// Zooms to `zoom`, or to fit, keeping still the point under `anchor`, which is relative to
+    /// the pane's centre.
+    fn zoom_to(&mut self, zoom: Option<f32>, anchor: Point<Pixels>);
+
+    /// Moves the content by `by`, as far as it overflows the pane.
+    fn pan(&mut self, by: Point<Pixels>);
+
+    /// The pane, as last painted.
+    fn pane(&self) -> Bounds<Pixels>;
+
+    /// Zooms by `factor`, at most down to what fits or the minimum, whichever is smaller.
+    fn zoom_by(&mut self, factor: f32, anchor: Point<Pixels>) {
+        let (Some(scale), Some(fitted)) = (self.scale(self.zoom()), self.scale(None)) else {
+            return;
+        };
+        let zoom = (scale * factor).clamp(MIN_ZOOM.min(fitted), MAX_ZOOM.max(fitted));
+        self.zoom_to(Some(zoom), anchor);
+    }
+}
+
+impl Zoomable for Viewer {
+    fn zoom(&self) -> Option<f32> {
+        self.zoom
+    }
+
     fn scale(&self, zoom: Option<f32>) -> Option<f32> {
         let picture = self.picture()?;
         Some(zoom.unwrap_or_else(|| fit(picture.size, room(self.pane.get().size))))
     }
 
-    /// Zooms to `zoom`, or to fit, keeping still the image point under `anchor`, which is relative
-    /// to the pane's centre.
-    pub(super) fn zoom_to(&mut self, zoom: Option<f32>, anchor: Point<Pixels>) {
+    fn zoom_to(&mut self, zoom: Option<f32>, anchor: Point<Pixels>) {
         let (Some(old), Some(new)) = (self.scale(self.zoom), self.scale(zoom)) else {
             return;
         };
@@ -173,17 +209,7 @@ impl Viewer {
         self.pan(Point::default());
     }
 
-    /// Zooms by `factor`, at most down to what fits or the minimum, whichever is smaller.
-    pub(super) fn zoom_by(&mut self, factor: f32, anchor: Point<Pixels>) {
-        let (Some(scale), Some(fitted)) = (self.scale(self.zoom), self.scale(None)) else {
-            return;
-        };
-        let zoom = (scale * factor).clamp(MIN_ZOOM.min(fitted), MAX_ZOOM);
-        self.zoom_to(Some(zoom), anchor);
-    }
-
-    /// Moves the image by `by`, as far as it overflows the pane.
-    pub(super) fn pan(&mut self, by: Point<Pixels>) {
+    fn pan(&mut self, by: Point<Pixels>) {
         let Some(picture) = self.picture() else {
             return;
         };
@@ -192,12 +218,8 @@ impl Viewer {
         self.offset = placed.center() - pane.center();
     }
 
-    fn pannable(&self) -> bool {
-        let pane = self.pane.get().size;
-        self.picture().is_some_and(|picture| {
-            let shown = place(picture.size, self.zoom, self.offset, self.pane.get()).size;
-            shown.width > pane.width || shown.height > pane.height
-        })
+    fn pane(&self) -> Bounds<Pixels> {
+        self.pane.get()
     }
 }
 
@@ -206,23 +228,23 @@ pub(super) fn open_local(
     path: &Path,
     svg: Option<&SvgRenderer>,
 ) -> (Option<u64>, Result<Picture, State>) {
-    match read_capped(path) {
+    match read_capped(path, MAX_IMAGE_BYTES) {
         Err(e) => (None, Err(failed(e))),
         Ok((len, _)) if len > MAX_IMAGE_BYTES => (Some(len), Err(too_large(len))),
         Ok((len, bytes)) => (Some(len), decode(&bytes, svg)),
     }
 }
 
-/// The file's length and, within the cap, its bytes.
-fn read_capped(path: &Path) -> std::io::Result<(u64, Vec<u8>)> {
+/// The file's length and, within `cap`, its bytes.
+pub(super) fn read_capped(path: &Path, cap: u64) -> std::io::Result<(u64, Vec<u8>)> {
     let file = fs::File::open(path)?;
     let len = file.metadata()?.len();
-    if len > MAX_IMAGE_BYTES {
+    if len > cap {
         return Ok((len, Vec::new()));
     }
     let mut bytes = Vec::new();
     // One byte past the cap catches a file that grew since its size was read.
-    file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    file.take(cap + 1).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64, bytes))
 }
 
@@ -374,7 +396,7 @@ pub(super) fn within(w: u32, h: u32, frames: usize) -> Result<(), State> {
     ))
 }
 
-fn bgra(pixels: &mut [u8]) {
+pub(super) fn bgra(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -463,8 +485,27 @@ pub(super) fn place(
 }
 
 impl FileView {
-    fn update_viewer(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Viewer)) {
-        if let Some(viewer) = self.viewer_mut() {
+    pub(super) fn zoomable(&self) -> Option<&dyn Zoomable> {
+        match &self.body {
+            Body::Pdf(doc) => Some(doc),
+            _ => self.viewer().map(|viewer| viewer as _),
+        }
+    }
+
+    fn zoomable_mut(&mut self) -> Option<&mut dyn Zoomable> {
+        match &mut self.body {
+            Body::Pdf(doc) => Some(doc),
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => Some(viewer),
+            _ => None,
+        }
+    }
+
+    fn update_viewer(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut dyn Zoomable)) {
+        if let Some(viewer) = self.zoomable_mut() {
             update(viewer);
             cx.notify();
         }
@@ -473,7 +514,7 @@ impl FileView {
     /// Zoom and pan by key, while an image shows.
     pub(super) fn on_image_actions(root: Div, cx: &mut Context<Self>) -> Div {
         let center = Point::default();
-        let pan = |by: Point<Pixels>| move |viewer: &mut Viewer| viewer.pan(by);
+        let pan = |by: Point<Pixels>| move |viewer: &mut dyn Zoomable| viewer.pan(by);
         root.on_action(cx.listener(move |this, _: &ZoomIn, _, cx| {
             this.update_viewer(cx, |v| v.zoom_by(ZOOM_STEP, center))
         }))
@@ -500,14 +541,17 @@ impl FileView {
         }))
     }
 
-    /// Play or pause, Fit | 100%, then − 66% +, once the image shows.
+    /// Play or pause, Fit | 100%, then − 66% +, once something shows.
     pub(super) fn image_controls(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let viewer = self.viewer()?;
-        let scale = viewer.scale(viewer.zoom)?;
+        let zoomable = self.zoomable()?;
+        let (zoom, scale) = (zoomable.zoom(), zoomable.scale(zoomable.zoom())?);
+        let (animated, playing) = self
+            .viewer()
+            .map_or((false, false), |v| (v.animated(), v.playing()));
         let entity = cx.entity();
         let presets = [(None, "Fit", None), (Some(1.), "100%", None)];
         let center = Point::default();
-        let (icon, play) = if viewer.playing() {
+        let (icon, play) = if playing {
             (IconName::Pause, "Pause")
         } else {
             (IconName::Play, "Play")
@@ -515,7 +559,7 @@ impl FileView {
         Some(
             h_flex()
                 .gap_1()
-                .when(viewer.animated(), |row| {
+                .when(animated, |row| {
                     row.child(
                         Button::new("play")
                             .icon(icon)
@@ -524,24 +568,19 @@ impl FileView {
                             .accessibility_label(play)
                             .tooltip(play)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.update_viewer(cx, Viewer::toggle_play)
+                                if let Some(viewer) = this.viewer_mut() {
+                                    viewer.toggle_play();
+                                    cx.notify();
+                                }
                             })),
                     )
                 })
                 .child(
-                    segmented(
-                        "zoom",
-                        None,
-                        &presets,
-                        viewer.zoom,
-                        false,
-                        cx,
-                        move |zoom, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.update_viewer(cx, |v| v.zoom_to(zoom, center))
-                            })
-                        },
-                    )
+                    segmented("zoom", None, &presets, zoom, false, cx, move |zoom, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.update_viewer(cx, |v| v.zoom_to(zoom, center))
+                        })
+                    })
                     .h_6()
                     .w(rems(6.5)),
                 )
@@ -577,11 +616,16 @@ impl FileView {
     }
 
     /// Ctrl+scroll zooms at the pointer; scrolling alone pans.
-    fn scroll_image(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn scroll_image(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let delta = event.delta.pixel_delta(window.line_height());
         self.update_viewer(cx, |viewer| {
             if event.modifiers.control {
-                let anchor = event.position - viewer.pane.get().center();
+                let anchor = event.position - viewer.pane().center();
                 viewer.zoom_by(2f32.powf(delta.y.as_f32() / 200.), anchor);
             } else {
                 viewer.pan(delta);
@@ -589,22 +633,37 @@ impl FileView {
         });
     }
 
-    fn drag_image(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(Viewer {
-            drag: Some(last), ..
-        }) = self.viewer()
-        else {
+    pub(super) fn drag_image(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(last) = self.drag else {
             return;
         };
-        let last = *last;
-        self.update_viewer(cx, |viewer| {
-            if event.pressed_button == Some(MouseButton::Left) {
-                viewer.pan(event.position - last);
-                viewer.drag = Some(event.position);
-            } else {
-                viewer.drag = None;
-            }
-        });
+        if event.pressed_button == Some(MouseButton::Left) {
+            self.drag = Some(event.position);
+            self.update_viewer(cx, |viewer| viewer.pan(event.position - last));
+        } else {
+            self.drag = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn start_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag = Some(event.position);
+        cx.notify();
+    }
+
+    pub(super) fn end_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.drag = None;
+        cx.notify();
     }
 
     /// "Too large to preview", and a way to open the file outside Quay.
@@ -657,24 +716,16 @@ impl FileView {
                 body.border_1()
                     .when(ring, |body| body.border_color(cx.theme().ring))
                     .when(viewer.pannable(), |body| {
-                        if viewer.drag.is_some() {
+                        if self.drag.is_some() {
                             body.cursor_grabbing()
                         } else {
                             body.cursor_grab()
                         }
                     })
                     .on_scroll(cx.listener(Self::scroll_image))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.update_viewer(cx, |v| v.drag = Some(event.position))
-                        }),
-                    )
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::start_drag))
                     .on_mouse_move(cx.listener(Self::drag_image))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.update_viewer(cx, |v| v.drag = None)),
-                    )
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::end_drag))
                     .child(
                         canvas(
                             |_, _, _| {},
