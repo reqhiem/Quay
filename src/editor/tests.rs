@@ -522,6 +522,39 @@ fn check_disk_should_not_restart_an_image_reload_still_running(cx: &mut TestAppC
     assert!(recorded, "the next tick would start the decode again");
 }
 
+#[gpui_kit::test]
+fn keys_should_zoom_an_image_but_type_in_text(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("quay-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (picture, text) = (dir.join("a.png"), dir.join("a.txt"));
+    std::fs::write(&picture, png(3, 2)).unwrap();
+    std::fs::write(&text, "").unwrap();
+    cx.update(super::init);
+
+    let (window, image) = open_file(&picture, cx);
+    cx.update_window(window, |_, window, cx| {
+        let focus = image.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(window, "1");
+    let zoom = image.read_with(cx, |view, _| view.viewer().and_then(|v| v.zoom));
+
+    let (window, editor) = open_file(&text, cx);
+    cx.update_window(window, |_, window, cx| {
+        let focus = gpui_kit::Focusable::focus_handle(editor.read(cx), cx);
+        window.focus(&focus, cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(window, "1 0 - =");
+    let typed = editor.read_with(cx, |view, cx| match &view.body {
+        super::Body::Text { editor, .. } => editor.read(cx).value().to_string(),
+        _ => String::new(),
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!((zoom, typed.as_str()), (Some(1.), "10-="));
+}
+
 /// Runs [`remote_fetch`] through a local shell, as ssh would on the host.
 fn fetch_locally(
     path: &Path,

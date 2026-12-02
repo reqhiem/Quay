@@ -23,7 +23,15 @@ use crate::workspace::HEADER_HEIGHT;
 actions!(
     editor,
     [
-        Save, ZoomIn, ZoomOut, ZoomToFit, PanLeft, PanRight, PanUp, PanDown
+        Save,
+        ZoomIn,
+        ZoomOut,
+        ZoomToFit,
+        ZoomToActualSize,
+        PanLeft,
+        PanRight,
+        PanUp,
+        PanDown
     ]
 );
 
@@ -39,6 +47,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("=", ZoomIn, image),
         KeyBinding::new("-", ZoomOut, image),
         KeyBinding::new("0", ZoomToFit, image),
+        KeyBinding::new("1", ZoomToActualSize, image),
         KeyBinding::new("left", PanLeft, image),
         KeyBinding::new("right", PanRight, image),
         KeyBinding::new("up", PanUp, image),

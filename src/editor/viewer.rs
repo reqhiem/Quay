@@ -469,6 +469,9 @@ impl FileView {
         .on_action(cx.listener(move |this, _: &ZoomToFit, _, cx| {
             this.update_viewer(cx, |v| v.zoom_to(None, center))
         }))
+        .on_action(cx.listener(move |this, _: &ZoomToActualSize, _, cx| {
+            this.update_viewer(cx, |v| v.zoom_to(Some(1.), center))
+        }))
         .on_action(cx.listener(move |this, _: &PanLeft, _, cx| {
             this.update_viewer(cx, pan(point(PAN_STEP, px(0.))))
         }))
