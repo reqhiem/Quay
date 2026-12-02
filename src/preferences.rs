@@ -73,9 +73,9 @@ fn open(cx: &mut App) {
 // ponytail: a window with server-side decorations opens 40 px larger, once; `fit` corrects it on
 // the next size change.
 #[cfg(target_os = "linux")]
-const SHADOW: Pixels = px(20.);
+pub(crate) const SHADOW: Pixels = px(20.);
 #[cfg(not(target_os = "linux"))]
-const SHADOW: Pixels = px(0.);
+pub(crate) const SHADOW: Pixels = px(0.);
 
 /// Both the open bounds and `Window::resize` take the outer size, so the padding is added here:
 /// 640 × 440 inside it at Medium, growing with the interface size so the rows keep their layout.
