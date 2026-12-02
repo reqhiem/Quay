@@ -504,6 +504,7 @@ impl FileView {
                             .icon(icon)
                             .ghost()
                             .xsmall()
+                            .accessibility_label(play)
                             .tooltip(play)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.update_viewer(cx, Viewer::toggle_play)
@@ -532,6 +533,7 @@ impl FileView {
                         .icon(IconName::Minus)
                         .ghost()
                         .xsmall()
+                        .accessibility_label("Zoom out")
                         .tooltip_with_action("Zoom out", &ZoomOut, Some(IMAGE_CONTEXT))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.update_viewer(cx, |v| v.zoom_by(ZOOM_STEP.recip(), center))
@@ -548,6 +550,7 @@ impl FileView {
                         .icon(IconName::Plus)
                         .ghost()
                         .xsmall()
+                        .accessibility_label("Zoom in")
                         .tooltip_with_action("Zoom in", &ZoomIn, Some(IMAGE_CONTEXT))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.update_viewer(cx, |v| v.zoom_by(ZOOM_STEP, center))
