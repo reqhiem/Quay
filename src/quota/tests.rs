@@ -6,8 +6,8 @@ use std::{fs, thread};
 use super::fetch::{
     AGY_MIN, FetchOutcome, agy_version, antigravity, antigravity_limits, claude_limits,
     claude_ssh_command, codex_limits, codex_reading_from_line, codex_ssh_command, fetch,
-    kill_running, login_shell_command, parse_antigravity_output, parse_claude_ssh, ran_model_turn,
-    rfc3339, run, should_poll_local_agy,
+    kill_running, login_shell_command, no_browser_path, parse_antigravity_output, parse_claude_ssh,
+    ran_model_turn, rfc3339, run, should_poll_local_agy,
 };
 use super::{
     HostSwitch, Level, Limit, PROVIDERS, QuotaCache, Reading, STALE_SECS, plan_name, until,
@@ -347,6 +347,23 @@ fn login_shell_command_passes_env_and_runs_under_shell() {
         .unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true");
+}
+
+#[test]
+fn no_browser_path_puts_a_failing_xdg_open_first() {
+    let runtime = std::env::temp_dir().join(format!("quay-no-browser-{}", std::process::id()));
+    let path = no_browser_path(&runtime).unwrap();
+    let out = Command::new("sh")
+        .args(["-c", "command -v xdg-open && xdg-open https://example.com"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&runtime).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        runtime.join("quay/no-browser/xdg-open").to_string_lossy()
+    );
 }
 
 /// Runs `sh` that starts a background `sleep` and waits on it, returning the `sleep`'s pid.
