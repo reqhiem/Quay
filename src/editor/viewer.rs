@@ -254,18 +254,36 @@ fn failed(error: impl std::fmt::Display) -> State {
 /// Decodes `bytes` into BGRA frames as gpui's `img` does, within the pixel budget. An SVG is
 /// rasterized with `svg`.
 pub(super) fn decode(bytes: &[u8], svg: Option<&SvgRenderer>) -> Result<Picture, State> {
-    if let Some(svg) = svg {
-        let image = svg.render_single_frame(bytes, 1.).map_err(failed)?;
-        // Rasterized at twice its size, for a sharp result on HiDPI screens.
-        let device = image.size(0);
-        let size = size(
-            px(device.width.0 as f32 / SMOOTH_SVG_SCALE_FACTOR),
-            px(device.height.0 as f32 / SMOOTH_SVG_SCALE_FACTOR),
-        );
-        return Ok(Picture::new(image, size));
-    }
-    let format = image::guess_format(bytes)
-        .map_err(|_| failed("It isn't in an image format Quay can read."))?;
+    let (format, picture) = match svg {
+        Some(svg) => ("SVG".to_owned(), rasterize(bytes, svg)),
+        None => {
+            let format = image::guess_format(bytes)
+                .map_err(|_| failed("It isn't in an image format Quay can read."))?;
+            let name = format.extensions_str().first().copied().unwrap_or("image");
+            (name.to_uppercase(), decode_as(bytes, format))
+        }
+    };
+    picture.map_err(|state| match state {
+        State::Failed(why) => failed(format!(
+            "Not a valid {format}: {}.",
+            why.trim_end_matches('.')
+        )),
+        state => state,
+    })
+}
+
+fn rasterize(bytes: &[u8], svg: &SvgRenderer) -> Result<Picture, State> {
+    let image = svg.render_single_frame(bytes, 1.).map_err(failed)?;
+    // Rasterized at twice its size, for a sharp result on HiDPI screens.
+    let device = image.size(0);
+    let size = size(
+        px(device.width.0 as f32 / SMOOTH_SVG_SCALE_FACTOR),
+        px(device.height.0 as f32 / SMOOTH_SVG_SCALE_FACTOR),
+    );
+    Ok(Picture::new(image, size))
+}
+
+fn decode_as(bytes: &[u8], format: image::ImageFormat) -> Result<Picture, State> {
     let (frames, size) = match format {
         image::ImageFormat::Gif => animation(GifDecoder::new(Cursor::new(bytes)).map_err(failed)?)?,
         image::ImageFormat::WebP => {

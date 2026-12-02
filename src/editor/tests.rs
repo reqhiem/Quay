@@ -238,7 +238,7 @@ fn decode_should_explain_a_broken_image() {
     broken.truncate(40);
     assert!(matches!(
         viewer::decode(&broken, None),
-        Err(State::Failed(_))
+        Err(State::Failed(why)) if why.starts_with("Not a valid PNG: ")
     ));
     assert!(matches!(
         viewer::decode(b"<html>", None),
