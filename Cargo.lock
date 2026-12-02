@@ -5629,10 +5629,14 @@ dependencies = [
  "image",
  "log",
  "notify",
+ "raw-window-handle",
  "rustix",
  "serde",
  "serde_json",
  "signal-hook",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "x11rb",
 ]
 

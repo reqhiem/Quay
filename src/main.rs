@@ -1,3 +1,4 @@
+mod activation;
 mod agent;
 mod assets;
 mod clipboard_image;
@@ -37,6 +38,9 @@ use workspace::Workspace;
 const APP_ID: &str = "io.github.reqhiem.Quay";
 
 fn main() {
+    // The launcher's startup id is spent on Quay; a program Quay opens must not reuse it.
+    // SAFETY: no other thread runs yet.
+    unsafe { std::env::remove_var("DESKTOP_STARTUP_ID") };
     let path = instance::socket_path();
     let listener = match instance::claim(&path, &instance::request_line()) {
         Ok(Some(listener)) => Some(listener),
@@ -105,9 +109,13 @@ fn main() {
         cx.spawn(async move |cx| {
             while let Ok(command) = requests.recv().await {
                 let _ = window.update(cx, |_, window, cx| match command {
-                    // ponytail: gpui can't use a Wayland activation token, so GNOME may show
-                    // "Quay is ready" instead of raising the window.
-                    Command::Focus => window.activate_window(),
+                    Command::Focus(token) => {
+                        if let Some(token) = token {
+                            activation::activate(window, &token);
+                        }
+                        // Without a valid token, GNOME shows "Quay is ready" instead of raising.
+                        window.activate_window();
+                    }
                     Command::Quota(focused) => workspace.update(cx, |workspace, cx| {
                         workspace.toggle_quota(focused, window, cx)
                     }),
