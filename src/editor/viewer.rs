@@ -333,8 +333,9 @@ fn animation<'a>(
         ));
     }
     let mut frames = Vec::new();
-    // Like gpui, a frame that fails to decode is skipped.
-    for mut frame in decoder.into_frames().flatten() {
+    // A bad frame ends the animation: the GIF decoder can't step past one, and yields its error
+    // again forever.
+    for mut frame in decoder.into_frames().map_while(Result::ok) {
         within(w, h, frames.len() + 1)?;
         bgra(frame.buffer_mut());
         frames.push(frame);

@@ -200,6 +200,16 @@ fn gif(w: u32, h: u32) -> Vec<u8> {
 }
 
 #[test]
+fn decode_should_end_on_a_truncated_gif() {
+    let mut bytes = gif(64, 64);
+    bytes.truncate(bytes.len() / 2);
+    let (done, decoded) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(viewer::decode(&bytes, None).is_ok()));
+    let decoded = decoded.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(decoded.is_ok(), "decode never returned");
+}
+
+#[test]
 fn decode_should_refuse_an_animation_wider_than_the_gpu_takes() {
     assert!(matches!(
         viewer::decode(&gif(8193, 1), None),
