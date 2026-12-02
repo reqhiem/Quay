@@ -56,6 +56,8 @@ pub(super) struct Document {
     pub(super) copy: Option<CacheCopy>,
     pub(super) page_field: Entity<InputState>,
     pub(super) password_field: Entity<InputState>,
+    /// Trying a password, apart from loading so neither cancels the other.
+    _unlock: Task<()>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -243,6 +245,7 @@ impl Document {
             copy: None,
             page_field,
             password_field,
+            _unlock: Task::ready(()),
             _subscriptions: subscriptions,
         }
     }
@@ -616,22 +619,27 @@ impl FileView {
 
     /// Tries the typed password in the background, without reading the file again.
     pub(super) fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc) = self.document() else {
+        let Some(doc) = self.document_mut() else {
             return;
         };
         let Doc::Locked { data, .. } = &doc.state else {
             return;
         };
-        let data = data.clone();
+        let (data, bytes) = (data.clone(), data.clone());
         let password = doc.password_field.read(cx).value().to_string();
         let tried = password.clone();
-        let open = cx.background_spawn(async move { open(data, &tried) });
-        self._load = cx.spawn_in(window, async move |this, cx| {
+        let open = cx.background_spawn(async move { open(bytes, &tried) });
+        doc._unlock = cx.spawn_in(window, async move |this, cx| {
             let state = open.await;
             this.update_in(cx, |this, window, cx| {
                 let Some(doc) = this.document_mut() else {
                     return;
                 };
+                // A reload brought other bytes meanwhile.
+                let same = |now: &PdfData| std::ptr::eq::<[u8]>(now.as_ref(), data.as_ref());
+                if !matches!(&doc.state, Doc::Locked { data: now, .. } if same(now)) {
+                    return;
+                }
                 let shown = matches!(state, Doc::Shown(_));
                 if shown {
                     doc.password = password;

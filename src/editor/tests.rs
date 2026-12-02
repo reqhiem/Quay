@@ -950,6 +950,31 @@ fn zoom_should_keep_the_point_under_the_pointer_and_pan_should_turn_pages(cx: &m
 }
 
 #[gpui_kit::test]
+fn unlock_should_leave_bytes_a_reload_replaced(cx: &mut TestAppContext) {
+    let (dir, window, view) = open_pdf(LOCKED, "pdf-unlock-reload", cx);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            let doc = view.document_mut().unwrap();
+            doc.password_field
+                .update(cx, |field, cx| field.set_value("secret", window, cx));
+            view.unlock(window, cx);
+            let reloaded = Doc::Locked {
+                data: LOCKED.to_vec().into(),
+                wrong: false,
+            };
+            view.document_mut().unwrap().set_state(reloaded, window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let locked = view.read_with(cx, |view, _| {
+        matches!(view.document().unwrap().state, Doc::Locked { .. })
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(locked);
+}
+
+#[gpui_kit::test]
 fn unlock_should_flag_a_wrong_password_then_open_with_the_right_one(cx: &mut TestAppContext) {
     let (dir, window, view) = open_pdf(LOCKED, "pdf-unlock", cx);
     cx.update(super::init);
