@@ -61,12 +61,18 @@ impl Render for QuotaWindow {
             .track_focus(&self.focus)
             .key_context(CONTEXT)
             .on_action(cx.listener(|_, _: &Close, window, _| window.remove_window()))
+            .on_children_prepainted(|cards, window, _| {
+                if let Some(card) = cards.first() {
+                    fit(card.size, window);
+                }
+            })
             .child(self.quota.read(cx).card(cx))
     }
 }
 
 /// The card's height, from its padding, header, and per block a rule, a title and its rows.
-/// Estimated because the window must be sized before the card has been laid out.
+/// Estimated at Medium for the open bounds, because the card hasn't been laid out yet; `fit`
+/// corrects it from the first frame.
 fn height(quota: &QuotaSummary) -> Pixels {
     let rows = quota.cache.active_entry().map_or(0, |entry| {
         entry
@@ -86,6 +92,16 @@ fn outer_size(card: Size<Pixels>, pad: Edges<Pixels>) -> Size<Pixels> {
         side(pad.left) + side(pad.right),
         side(pad.top) + side(pad.bottom),
     )
+}
+
+/// Resizes the window to the laid-out card. Rounded up, as the window is whole pixels while text
+/// heights in rem are not.
+fn fit(card: Size<Pixels>, window: &mut Window) {
+    let want = outer_size(card, window_paddings(window)).map(|side| side.ceil());
+    let have = window.bounds().size;
+    if (have.width - want.width).abs() > px(0.5) || (have.height - want.height).abs() > px(0.5) {
+        window.resize(want);
+    }
 }
 
 /// Opens the card centred where the platform allows (X11; Wayland compositors place it). On
@@ -109,10 +125,6 @@ pub fn open_window(
     gpui_kit::open_window(options, cx, |window, cx| {
         if let Some(token) = token {
             crate::activation::activate(window, &token);
-        }
-        let outer = outer_size(card, window_paddings(window));
-        if window.bounds().size != outer {
-            window.resize(outer);
         }
         cx.new(|cx| QuotaWindow::new(quota, window, cx))
     })
