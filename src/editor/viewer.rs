@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -206,17 +206,24 @@ pub(super) fn open_local(
     path: &Path,
     svg: Option<&SvgRenderer>,
 ) -> (Option<u64>, Result<Picture, State>) {
-    let len = match fs::metadata(path) {
-        Ok(meta) => meta.len(),
-        Err(e) => return (None, Err(failed(e))),
-    };
-    if len > MAX_IMAGE_BYTES {
-        return (Some(len), Err(too_large(len)));
+    match read_capped(path) {
+        Err(e) => (None, Err(failed(e))),
+        Ok((len, _)) if len > MAX_IMAGE_BYTES => (Some(len), Err(too_large(len))),
+        Ok((len, bytes)) => (Some(len), decode(&bytes, svg)),
     }
-    let picture = fs::read(path)
-        .map_err(failed)
-        .and_then(|bytes| decode(&bytes, svg));
-    (Some(len), picture)
+}
+
+/// The file's length and, within the cap, its bytes.
+fn read_capped(path: &Path) -> std::io::Result<(u64, Vec<u8>)> {
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > MAX_IMAGE_BYTES {
+        return Ok((len, Vec::new()));
+    }
+    let mut bytes = Vec::new();
+    // One byte past the cap catches a file that grew since its size was read.
+    file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64, bytes))
 }
 
 /// Fetches a remote image into the cache, then decodes it.
