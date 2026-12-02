@@ -4,7 +4,8 @@ use super::io::{
     save_file, transfer, write_atomic,
 };
 use super::viewer::{
-    self, MAX_IMAGE_BYTES, Picture, State, Viewer, fit, frame_at, human, open_local, place, within,
+    self, MAX_IMAGE_BYTES, Picture, State, Viewer, Zoomable as _, fit, frame_at, human, open_local,
+    place, within,
 };
 use super::{FileView, Fingerprint, Kind, kind};
 use crate::files::FilesPanel;

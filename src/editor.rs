@@ -153,6 +153,8 @@ pub struct FileView {
     /// The disk now, when it differs from `disk` and the buffer has unsaved edits or the file
     /// is gone: shown as a banner. `Some(None)` is a deleted file.
     stale: Option<Option<Identity>>,
+    /// Where a drag to pan last was.
+    drag: Option<Point<Pixels>>,
     files: Entity<FilesPanel>,
     focus: FocusHandle,
     _load: Task<()>,
@@ -191,6 +193,7 @@ impl FileView {
             saved: Fingerprint::default(),
             disk: None,
             stale: None,
+            drag: None,
             files,
             focus: cx.focus_handle(),
             _load: Task::ready(()),

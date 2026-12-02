@@ -225,19 +225,22 @@ impl Render for FileView {
                 ..
             } => DataTable::new(table).stripe(true).into_any_element(),
         };
-        let mut context = KeyContext::default();
-        context.add(CONTEXT);
-        if self.picture().is_some() {
-            context.add(IMAGE_CONTEXT);
-        }
+        // On the body, not the root: a viewer's keys mustn't reach a field in the header.
+        let viewer = self.picture().is_some();
         v_flex()
             .size_full()
-            .key_context(context)
-            .track_focus(&self.focus)
+            .key_context(CONTEXT)
             .on_action(cx.listener(Self::save))
             .map(|root| Self::on_image_actions(root, cx))
             .child(self.header(cx))
             .children(self.banner(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .when(viewer, |body| body.key_context(IMAGE_CONTEXT))
+                    .child(body),
+            )
     }
 }
