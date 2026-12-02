@@ -171,10 +171,10 @@ impl Agent {
         }
     }
 
-    /// The argv of a tmux control client (`-C`, on plain pipes) for a new session `session`
-    /// on Quay's own tmux server (`-L quay`), running the agent in `path`; over `ssh -T` for a
-    /// remote location. No config file (`-f /dev/null`): a user's hooks or options would fight
-    /// the layout and pane handling Quay imposes.
+    /// The argv of a tmux control client (`-C`, on plain pipes) attached to session `session`
+    /// on Quay's own tmux server (`-L quay`), or to a new one running the agent in `path` when
+    /// there is none; over `ssh -T` for a remote location. No config file (`-f /dev/null`): a
+    /// user's hooks or options would fight the layout and pane handling Quay imposes.
     pub fn tmux_control(
         self,
         location: &Location,
@@ -183,7 +183,16 @@ impl Agent {
         claude: Option<Session>,
         yolo: bool,
     ) -> Vec<String> {
-        let tmux = ["tmux", "-L", "quay", "-f", "/dev/null", "-C", "new-session"];
+        let tmux = [
+            "tmux",
+            "-L",
+            "quay",
+            "-f",
+            "/dev/null",
+            "-C",
+            "new-session",
+            "-A",
+        ];
         let tmux = tmux
             .into_iter()
             .chain(["-s", session, "-x", "80", "-y", "24"])
@@ -270,11 +279,11 @@ mod tests {
     }
 
     #[test]
-    fn tmux_control_should_start_teams_on_the_quay_socket() {
+    fn tmux_control_should_attach_or_start_teams_on_the_quay_socket() {
         let argv =
             Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1", None, true);
         assert_eq!(
-            argv[..16],
+            argv[..17],
             [
                 "tmux",
                 "-L",
@@ -283,6 +292,7 @@ mod tests {
                 "/dev/null",
                 "-C",
                 "new-session",
+                "-A",
                 "-s",
                 "s1",
                 "-x",
@@ -294,9 +304,9 @@ mod tests {
                 "--"
             ]
         );
-        assert_eq!(argv[17], "-lic");
+        assert_eq!(argv[18], "-lic");
         assert_eq!(
-            argv[18],
+            argv[19],
             format!(
                 "exec {} --dangerously-skip-permissions",
                 Agent::ClaudeTeams.line().unwrap()
@@ -314,7 +324,7 @@ mod tests {
         assert_eq!(
             remote[4],
             format!(
-                "cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 {}",
+                "cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -A -s s1 -x 80 -y 24 {}",
                 quote(&format!(
                     r#"exec "$SHELL" -lic {}"#,
                     quote(&format!("exec {line} --dangerously-skip-permissions"))
