@@ -266,8 +266,14 @@ impl ProjectsSidebar {
             project.aliases.retain(|(key, _)| !state.owns(key));
             state
         };
-        // Don't stay on a worktree that is no longer listed, or on the location itself.
-        if self.selected.as_ref().is_some_and(|sel| state.owns(sel)) {
+        // Don't stay on a worktree that is no longer listed, or on the location itself, nor
+        // wait for a saved selection it held.
+        if self.selected.as_ref().is_some_and(|sel| state.owns(sel))
+            || self
+                .restore
+                .as_ref()
+                .is_some_and(|r| r.location == state.location)
+        {
             let next = self
                 .projects
                 .iter()

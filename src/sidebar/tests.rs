@@ -1,6 +1,8 @@
 use super::avatar::{AVATAR_SLOTS, color, letter};
+use super::state::first_selection;
 use super::{
-    Host, Load, Location, LocationState, Worktree, WorktreeStatus, first_selection, location_status,
+    Host, Load, Location, LocationState, Selection, Worktree, WorktreeStatus, location_status,
+    start_selection,
 };
 use crate::theme::palette;
 use std::collections::HashMap;
@@ -175,4 +177,72 @@ fn first_selection_should_take_a_remote_folder_that_isnt_a_checkout() {
         path: "~/notes".into(),
     };
     assert_eq!(first_selection(&location, &Ok(Vec::new())), Some(location));
+}
+
+fn saved(host: Host) -> (Location, Selection) {
+    let location = Location {
+        host: host.clone(),
+        path: "/repo".into(),
+    };
+    let worktree = Location {
+        host,
+        path: "/repo-wt".into(),
+    };
+    (location.clone(), Selection { location, worktree })
+}
+
+#[test]
+fn start_selection_should_restore_the_saved_worktree_once_listed() {
+    let (location, saved) = saved(Host::Local);
+    let listed = Ok(vec![worktree("/repo"), worktree("/repo-wt")]);
+    assert_eq!(
+        start_selection(Some(&saved), &location, &listed),
+        Some(saved.worktree)
+    );
+}
+
+#[test]
+fn start_selection_should_fall_back_when_the_saved_worktree_is_gone() {
+    let (location, saved) = saved(Host::Local);
+    let listed = Ok(vec![worktree("/repo")]);
+    assert_eq!(
+        start_selection(Some(&saved), &location, &listed).map(|l| l.path),
+        Some("/repo".into())
+    );
+}
+
+#[test]
+fn start_selection_should_keep_the_saved_worktree_while_its_host_is_unreachable() {
+    let (location, saved) = saved(Host::Ssh("box".into()));
+    assert_eq!(
+        start_selection(Some(&saved), &location, &Err("timeout".into())),
+        Some(saved.worktree)
+    );
+}
+
+#[test]
+fn start_selection_should_ignore_a_selection_saved_for_another_location() {
+    let (_, saved) = saved(Host::Local);
+    let other = Location {
+        host: Host::Local,
+        path: "/other".into(),
+    };
+    let listed = Ok(vec![worktree("/other"), worktree("/repo-wt")]);
+    assert_eq!(start_selection(Some(&saved), &other, &listed), Some(other));
+}
+
+#[test]
+fn start_selection_should_take_the_first_listing_without_a_saved_selection() {
+    let (location, _) = saved(Host::Local);
+    let listed = Ok(vec![worktree("/repo"), worktree("/repo-wt")]);
+    assert_eq!(start_selection(None, &location, &listed), Some(location));
+}
+
+#[test]
+fn start_selection_should_fall_back_to_a_local_location_that_cant_be_listed() {
+    let (location, saved) = saved(Host::Local);
+    assert_eq!(
+        start_selection(Some(&saved), &location, &Err("gone".into())),
+        Some(location)
+    );
 }
