@@ -78,6 +78,7 @@ fn main() {
             .detach();
         }
         cx.on_app_quit(|_| {
+            quota::kill_running();
             crash_log::quit();
             async {}
         })
@@ -125,6 +126,7 @@ fn quit_signals() -> async_channel::Receiver<()> {
             std::thread::spawn(move || {
                 for (n, signal) in signals.forever().enumerate() {
                     if n > 0 || sender.send_blocking(()).is_err() {
+                        quota::kill_running();
                         let _ = emulate_default_handler(signal);
                     }
                 }

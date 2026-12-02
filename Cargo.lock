@@ -5629,6 +5629,7 @@ dependencies = [
  "image",
  "log",
  "notify",
+ "rustix",
  "serde",
  "serde_json",
  "signal-hook",

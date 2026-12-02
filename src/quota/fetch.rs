@@ -1,10 +1,14 @@
+use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
-use std::{env, fs, thread};
+use std::{env, fs, iter, thread};
 
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 
 use super::{Limit, Reading, Readings, plan_name};
@@ -52,6 +56,27 @@ pub(super) fn config_dir(var: &str, default: &str) -> Option<PathBuf> {
         .or_else(|| Some(home()?.join(default)))
 }
 
+/// Process groups of commands still running, killed when Quay quits. A group leaves before its
+/// leader is reaped, so a recycled pid is never signalled.
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn running() -> MutexGuard<'static, Vec<u32>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn kill_group(pid: u32) {
+    if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+}
+
+/// Kills every command still running, with whatever it started.
+pub(crate) fn kill_running() {
+    for pid in running().drain(..) {
+        kill_group(pid);
+    }
+}
+
 /// Runs `command` with `input` on stdin, returning stdout unless it outlives `timeout`.
 pub(super) fn run(command: &mut Command, input: Option<&str>, timeout: Duration) -> Option<String> {
     let stdin = if input.is_some() {
@@ -63,13 +88,18 @@ pub(super) fn run(command: &mut Command, input: Option<&str>, timeout: Duration)
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        // agy starts MCP servers and a browser opener; a kill must reach them too.
+        .process_group(0)
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let pid = child.id();
+    running().push(pid);
+    let forget = || running().retain(|&p| p != pid);
     if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
         // Dropped right after, so the child sees EOF.
         let _ = pipe.write_all(input.as_bytes());
     }
-    let mut stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut out = String::new();
@@ -78,11 +108,13 @@ pub(super) fn run(command: &mut Command, input: Option<&str>, timeout: Duration)
     });
     match rx.recv_timeout(timeout) {
         Ok(out) => {
+            forget();
             thread::spawn(move || child.wait());
             Some(out)
         }
         Err(_) => {
-            let _ = child.kill();
+            kill_group(pid);
+            forget();
             let _ = child.wait();
             None
         }
@@ -374,10 +406,18 @@ pub(super) fn antigravity(host: &Host, billed: bool) -> (Option<Reading>, bool) 
             if !should_poll_local_agy(home().as_deref()) {
                 return (None, false);
             }
+            // Never a shared /tmp dir: whoever owns it could put their own `xdg-open` on agy's PATH.
+            let Some(path) = env::var_os("XDG_RUNTIME_DIR")
+                .filter(|dir| !dir.is_empty())
+                .and_then(|dir| no_browser_path(Path::new(&dir)))
+            else {
+                return (None, false);
+            };
             antigravity_with(|args, timeout| {
                 let mut command = Command::new("agy");
                 // A quota read must not start agy's background updater.
                 command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+                command.env("PATH", &path);
                 command.args(args);
                 run(&mut command, None, timeout)
             })
@@ -390,13 +430,30 @@ pub(super) fn antigravity(host: &Host, billed: bool) -> (Option<Reading>, bool) 
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            run(
-                &mut worktree::ssh(dest, &login_shell_command(&cmd)),
-                None,
-                timeout,
-            )
+            let mut ssh = Command::new("ssh");
+            // -x: a forwarded display would let the remote agy's login open a local browser.
+            ssh.args(worktree::SSH_OPTIONS)
+                .args(["-x", "--", dest, &login_shell_command(&cmd)]);
+            run(&mut ssh, None, timeout)
         }),
     }
+}
+
+/// `PATH` with a private dir first whose `xdg-open` fails. agy runs `xdg-open` for a browser
+/// login whenever it can't refresh its token, ignoring `BROWSER`, and has no option against it.
+pub(super) fn no_browser_path(runtime: &Path) -> Option<OsString> {
+    let dir = runtime.join("quay/no-browser");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .ok()?;
+    let opener = dir.join("xdg-open");
+    fs::write(&opener, "#!/bin/sh\nexit 1\n").ok()?;
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).ok()?;
+    // On a noexec mount, agy's PATH lookup would skip it for the real one.
+    Command::new(&opener).status().ok()?;
+    env::join_paths(iter::once(dir).chain(env::split_paths(&env::var_os("PATH")?))).ok()
 }
 
 pub(super) fn login_shell_command(cmd: &str) -> String {
