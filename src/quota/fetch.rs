@@ -1,10 +1,12 @@
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 use std::{env, fs, thread};
 
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 
 use super::{Limit, Reading, Readings, plan_name};
@@ -52,6 +54,27 @@ pub(super) fn config_dir(var: &str, default: &str) -> Option<PathBuf> {
         .or_else(|| Some(home()?.join(default)))
 }
 
+/// Process groups of commands still running, killed when Quay quits. A group leaves before its
+/// leader is reaped, so a recycled pid is never signalled.
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn running() -> MutexGuard<'static, Vec<u32>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn kill_group(pid: u32) {
+    if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+}
+
+/// Kills every command still running, with whatever it started.
+pub(crate) fn kill_running() {
+    for pid in running().drain(..) {
+        kill_group(pid);
+    }
+}
+
 /// Runs `command` with `input` on stdin, returning stdout unless it outlives `timeout`.
 pub(super) fn run(command: &mut Command, input: Option<&str>, timeout: Duration) -> Option<String> {
     let stdin = if input.is_some() {
@@ -63,13 +86,18 @@ pub(super) fn run(command: &mut Command, input: Option<&str>, timeout: Duration)
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        // agy starts MCP servers and a browser opener; a kill must reach them too.
+        .process_group(0)
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let pid = child.id();
+    running().push(pid);
+    let forget = || running().retain(|&p| p != pid);
     if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
         // Dropped right after, so the child sees EOF.
         let _ = pipe.write_all(input.as_bytes());
     }
-    let mut stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut out = String::new();
@@ -78,11 +106,13 @@ pub(super) fn run(command: &mut Command, input: Option<&str>, timeout: Duration)
     });
     match rx.recv_timeout(timeout) {
         Ok(out) => {
+            forget();
             thread::spawn(move || child.wait());
             Some(out)
         }
         Err(_) => {
-            let _ = child.kill();
+            kill_group(pid);
+            forget();
             let _ = child.wait();
             None
         }
