@@ -555,6 +555,27 @@ fn keys_should_zoom_an_image_but_type_in_text(cx: &mut TestAppContext) {
     assert_eq!((zoom, typed.as_str()), (Some(1.), "10-="));
 }
 
+#[gpui_kit::test]
+fn check_disk_should_keep_the_zoom_of_a_rewritten_image(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("quay-keep-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let picture = dir.join("a.png");
+    std::fs::write(&picture, png(3, 2)).unwrap();
+    let (window, view) = open_file(&picture, cx);
+    view.update(cx, |view, _| view.viewer_mut().unwrap().zoom = Some(2.));
+
+    std::fs::write(&picture, png(5, 4)).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.check_disk(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let zoom = view.read_with(cx, |view, _| view.viewer().and_then(|v| v.zoom));
+    let label = image_label(&view, cx).unwrap_or_default();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!((zoom, label.starts_with("5 × 4 · ")), (Some(2.), true));
+}
+
 /// Runs [`remote_fetch`] through a local shell, as ssh would on the host.
 fn fetch_locally(
     path: &Path,

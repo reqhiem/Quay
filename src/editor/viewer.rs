@@ -111,6 +111,14 @@ impl Viewer {
         self.animated() && matches!(self.clock, Clock::Playing(_))
     }
 
+    /// Takes over `old`'s zoom, pan and playback, for the same file read again.
+    pub(super) fn keep_view(&mut self, old: &Viewer) {
+        self.zoom = old.zoom;
+        self.offset = old.offset;
+        self.clock = old.clock;
+        self.pane = old.pane.clone();
+    }
+
     pub(super) fn toggle_play(&mut self) {
         self.clock = match self.clock {
             Clock::Playing(start) => Clock::Paused(start.elapsed()),

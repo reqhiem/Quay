@@ -282,6 +282,10 @@ impl FileView {
                 if !cx.reduce_motion() {
                     viewer.toggle_play();
                 }
+                // An agent rewriting a screenshot shouldn't reset the view.
+                if let Some(old) = this.viewer().filter(|_| this.picture().is_some()) {
+                    viewer.keep_view(old);
+                }
                 this.replace_body(Body::Image(viewer), window, cx);
                 cx.notify();
             })
@@ -495,13 +499,19 @@ impl FileView {
                     ..
                 } = &mut this.body
                 {
-                    *viewer = Viewer::new(len, picture);
+                    let mut rendered = Viewer::new(len, picture);
+                    rendered.keep_view(viewer);
+                    *viewer = rendered;
                     cx.notify();
                 }
             })
             .ok();
         });
-        Viewer::new(len, Err(State::Rendering))
+        let mut rendering = Viewer::new(len, Err(State::Rendering));
+        if let Some(old) = self.viewer() {
+            rendering.keep_view(old);
+        }
+        rendering
     }
 
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
