@@ -46,13 +46,16 @@ unsafe fn send(
     let backend = unsafe { Backend::from_foreign_display(display.cast()) };
     let connection = Connection::from_backend(backend);
     let (globals, queue) = registry_queue_init::<Globals>(&connection)?;
-    let activation: XdgActivationV1 = globals.bind(&queue.handle(), 1..=1, ())?;
-    let surface = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) }?;
-    let surface = WlSurface::from_id(&connection, surface)?;
-    activation.activate(token.to_owned(), &surface);
-    activation.destroy();
-    connection.flush()?;
-    Ok(())
+    let sent = (|| -> Result<(), Box<dyn Error>> {
+        let activation: XdgActivationV1 = globals.bind(&queue.handle(), 1..=1, ())?;
+        let surface = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) }?;
+        let surface = WlSurface::from_id(&connection, surface)?;
+        activation.activate(token.to_owned(), &surface);
+        activation.destroy();
+        Ok(())
+    })();
+    globals.destroy();
+    sent.and(connection.flush().map_err(Into::into))
 }
 
 /// A string Wayland can't carry (a NUL, over its message size) would end gpui's connection.
