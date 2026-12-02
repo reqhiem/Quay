@@ -276,7 +276,7 @@ impl Preferences {
                 "Window, panels and terminal colours.",
                 segmented(
                     "theme",
-                    &self.theme,
+                    Some(&self.theme),
                     &modes,
                     current.mode,
                     keyboard && self.theme.is_focused(window),
@@ -292,7 +292,7 @@ impl Preferences {
                 "Panels, tabs and menus. Terminal and editor text keep their size.",
                 segmented(
                     "size",
-                    &self.size,
+                    Some(&self.size),
                     &sizes,
                     current.size,
                     keyboard && self.size.is_focused(window),
@@ -331,9 +331,9 @@ fn row(title: &str, help: &str, control: impl IntoElement, cx: &App) -> impl Int
 }
 
 /// Options that apply on click; arrow keys move focus and selection together.
-fn segmented<T: Copy + PartialEq + 'static>(
+pub(crate) fn segmented<T: Copy + PartialEq + 'static>(
     id: &'static str,
-    focus: &FocusHandle,
+    focus: Option<&FocusHandle>,
     options: &[(T, &'static str, Option<IconName>)],
     selected: T,
     ring: bool,
@@ -343,7 +343,7 @@ fn segmented<T: Copy + PartialEq + 'static>(
     let theme = cx.theme();
     h_flex()
         .id(id)
-        .track_focus(focus)
+        .when_some(focus, |row, focus| row.track_focus(focus))
         .flex_shrink_0()
         .h_7()
         .p_0p5()

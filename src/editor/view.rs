@@ -44,19 +44,21 @@ impl FileView {
                             ),
                     )
                 })
-                .child(
-                    Button::new("keep-mine")
-                        .icon(IconName::Check)
-                        .label("Keep mine")
-                        .outline()
-                        .xsmall()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            // Acknowledged: the disk's state is now the baseline.
-                            this.disk = found;
-                            this.stale = None;
-                            cx.notify();
-                        })),
-                ),
+                .when(matches!(self.body, Body::Text { .. }), |row| {
+                    row.child(
+                        Button::new("keep-mine")
+                            .icon(IconName::Check)
+                            .label("Keep mine")
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // Acknowledged: the disk's state is now the baseline.
+                                this.disk = found;
+                                this.stale = None;
+                                cx.notify();
+                            })),
+                    )
+                }),
         )
     }
 
@@ -87,6 +89,11 @@ impl FileView {
                 _ => ("Modified", theme.warning),
             });
         let format = match &self.body {
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => viewer.label(),
             Body::Text { crlf, .. } => Some(format!(
                 "{} · UTF-8 · {}",
                 language_label(&self.file.path),
@@ -103,6 +110,9 @@ impl FileView {
             }
             _ => None,
         };
+        // A remote image isn't watched: fetching it again is up to the user.
+        let reload = self.is_readonly()
+            && matches!(self.viewer(), Some(v) if !matches!(v.state, State::Fetching(_)));
         h_flex()
             .h(HEADER_HEIGHT)
             .flex_shrink_0()
@@ -135,8 +145,19 @@ impl FileView {
                         ),
                 )
             })
+            .children(self.image_controls(cx))
             .when_some(format, |row, format| {
                 row.child(div().text_color(muted).child(format))
+            })
+            .when(reload, |row| {
+                row.child(
+                    Button::new("reload-image")
+                        .icon(IconName::RefreshCw)
+                        .label("Reload")
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, window, cx| this.load(true, window, cx))),
+                )
             })
             .when(self.is_readonly(), |row| {
                 row.child(Icon::new(IconName::Lock).size_3p5().text_color(muted))
@@ -159,9 +180,14 @@ impl Focusable for FileView {
 }
 
 impl Render for FileView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let body = match &self.body {
+            Body::Loading if matches!(self.kind, Kind::Image | Kind::Svg) => div()
+                .size_full()
+                .bg(cx.theme().sidebar)
+                .child(viewer::opening(self.name(), cx))
+                .into_any_element(),
             Body::Loading => div().into_any_element(),
             Body::Notice(notice) => v_flex()
                 .size_full()
@@ -172,21 +198,11 @@ impl Render for FileView {
                 .child(Icon::new(IconName::File).size_8())
                 .child(notice.clone())
                 .into_any_element(),
-            Body::Image => div()
-                .size_full()
-                .p_4()
-                .child(
-                    img(self.file.path.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .with_fallback(move || {
-                            div()
-                                .text_color(muted)
-                                .child("Can't preview this image.")
-                                .into_any_element()
-                        }),
-                )
-                .into_any_element(),
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => self.image_body(viewer, window, cx),
             Body::Text {
                 editor,
                 preview: None,
@@ -209,11 +225,17 @@ impl Render for FileView {
                 ..
             } => DataTable::new(table).stripe(true).into_any_element(),
         };
+        let mut context = KeyContext::default();
+        context.add(CONTEXT);
+        if self.picture().is_some() {
+            context.add(IMAGE_CONTEXT);
+        }
         v_flex()
             .size_full()
-            .key_context(CONTEXT)
+            .key_context(context)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::save))
+            .map(|root| Self::on_image_actions(root, cx))
             .child(self.header(cx))
             .children(self.banner(cx))
             .child(div().flex_1().min_h_0().child(body))
