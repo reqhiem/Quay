@@ -1,5 +1,6 @@
 //! Single instance: the first Quay listens on a Unix socket, later ones hand it a request and exit.
-//! One request per line, the command name; unknown commands are ignored.
+//! One request per line: the command name, then the sender's XDG activation token if it has one.
+//! Unknown commands are ignored.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt as _;
@@ -8,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub enum Command {
-    Focus,
+    /// The activation token the sender's launcher gave it, if any.
+    Focus(Option<String>),
     /// `Some` when the sender knows whether Quay has focus, as the X11 hotkey does.
     Quota(Option<bool>),
     /// Never on the wire: a failure from inside this process to show the user.
@@ -17,19 +19,37 @@ pub enum Command {
 
 impl Command {
     fn parse(line: &str) -> Option<Self> {
-        match line.trim() {
-            "focus" => Some(Self::Focus),
+        let mut words = line.split_whitespace();
+        let command = words.next()?;
+        // A string Wayland can't carry (a NUL, over its message size) would end gpui's connection.
+        let token = words
+            .next()
+            .filter(|token| token.len() <= 256 && token.bytes().all(|b| b.is_ascii_graphic()))
+            .map(str::to_owned);
+        match command {
+            "focus" => Some(Self::Focus(token)),
             "quota" => Some(Self::Quota(None)),
             _ => None,
         }
     }
 }
 
-/// The request line for what this process was started with: `quay quota` or plain `quay`.
+/// The request line for what this process was started with, `quay quota` or plain `quay`, and
+/// the activation token its launcher gave it.
 pub fn request_line() -> String {
-    match std::env::args().nth(1).as_deref() {
-        Some("quota") => "quota\n".into(),
-        _ => "focus\n".into(),
+    let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    line(std::env::args().nth(1).as_deref(), token.as_deref())
+}
+
+fn line(argument: Option<&str>, token: Option<&str>) -> String {
+    let command = if argument == Some("quota") {
+        "quota"
+    } else {
+        "focus"
+    };
+    match token.filter(|token| !token.is_empty()) {
+        Some(token) => format!("{command} {token}\n"),
+        None => format!("{command}\n"),
     }
 }
 
@@ -119,13 +139,50 @@ mod tests {
     fn second_instance_reaches_the_first() {
         let path = socket("live");
         let listener = claim(&path, "focus\n").unwrap().unwrap();
-        assert!(claim(&path, "focus\n").unwrap().is_none());
+        assert!(claim(&path, "focus abc\n").unwrap().is_none());
         assert!(claim(&path, "quota\n").unwrap().is_none());
         let (sender, receiver) = async_channel::unbounded();
         serve(listener, sender);
-        assert!(matches!(receiver.recv_blocking(), Ok(Command::Focus)));
+        assert!(matches!(receiver.recv_blocking(), Ok(Command::Focus(Some(t))) if t == "abc"));
         assert!(matches!(receiver.recv_blocking(), Ok(Command::Quota(None))));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_request_line_carries_the_launchers_token() {
+        assert_eq!(line(None, Some("abc")), "focus abc\n");
+        assert_eq!(line(Some("quota"), Some("abc")), "quota abc\n");
+        assert_eq!(line(Some("quota"), None), "quota\n");
+        assert_eq!(line(None, Some("")), "focus\n");
+    }
+
+    #[test]
+    fn commands_parse_with_and_without_a_token() {
+        assert!(matches!(
+            Command::parse("focus\n"),
+            Some(Command::Focus(None))
+        ));
+        assert!(
+            matches!(Command::parse("focus a/b_TIME1\n"), Some(Command::Focus(Some(t))) if t == "a/b_TIME1")
+        );
+        assert!(matches!(
+            Command::parse("quota\n"),
+            Some(Command::Quota(None))
+        ));
+        assert!(matches!(
+            Command::parse("quota abc\n"),
+            Some(Command::Quota(None))
+        ));
+    }
+
+    #[test]
+    fn tokens_wayland_cant_carry_are_dropped() {
+        assert!(matches!(
+            Command::parse("focus a\0b\n"),
+            Some(Command::Focus(None))
+        ));
+        let long = format!("focus {}\n", "a".repeat(257));
+        assert!(matches!(Command::parse(&long), Some(Command::Focus(None))));
     }
 
     #[test]
