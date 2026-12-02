@@ -1,6 +1,7 @@
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
@@ -8,7 +9,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
@@ -19,12 +20,49 @@ use crate::files::{FilesPanel, Tick};
 use crate::project::{Host, Location};
 use crate::workspace::HEADER_HEIGHT;
 
-actions!(editor, [Save]);
+actions!(
+    editor,
+    [
+        Save,
+        ZoomIn,
+        ZoomOut,
+        ZoomToFit,
+        ZoomToActualSize,
+        PanLeft,
+        PanRight,
+        PanUp,
+        PanDown,
+        NextPage,
+        PreviousPage,
+        FirstPage,
+        LastPage
+    ]
+);
 
 const CONTEXT: &str = "FileView";
+/// Added to the file view's body while an image or a PDF's pages show.
+const IMAGE_CONTEXT: &str = "ImageViewer";
+/// Added with the image's context while a PDF's pages show.
+const PDF_CONTEXT: &str = "PdfViewer";
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("ctrl-s", Save, Some(CONTEXT))]);
+    let image = Some(IMAGE_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-s", Save, Some(CONTEXT)),
+        KeyBinding::new("+", ZoomIn, image),
+        KeyBinding::new("=", ZoomIn, image),
+        KeyBinding::new("-", ZoomOut, image),
+        KeyBinding::new("0", ZoomToFit, image),
+        KeyBinding::new("1", ZoomToActualSize, image),
+        KeyBinding::new("left", PanLeft, image),
+        KeyBinding::new("right", PanRight, image),
+        KeyBinding::new("up", PanUp, image),
+        KeyBinding::new("down", PanDown, image),
+        KeyBinding::new("pagedown", NextPage, Some(PDF_CONTEXT)),
+        KeyBinding::new("pageup", PreviousPage, Some(PDF_CONTEXT)),
+        KeyBinding::new("home", FirstPage, Some(PDF_CONTEXT)),
+        KeyBinding::new("end", LastPage, Some(PDF_CONTEXT)),
+    ]);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,6 +71,8 @@ enum Kind {
     Markdown,
     Csv,
     Image,
+    Svg,
+    Pdf,
 }
 
 fn extension(path: &Path) -> String {
@@ -45,6 +85,8 @@ fn kind(path: &Path) -> Kind {
     match extension(path).as_str() {
         "md" | "markdown" => Kind::Markdown,
         "csv" => Kind::Csv,
+        "svg" => Kind::Svg,
+        "pdf" => Kind::Pdf,
         ext if Img::extensions().contains(&ext) => Kind::Image,
         _ => Kind::Text,
     }
@@ -65,10 +107,11 @@ fn language_label(path: &Path) -> String {
     }
 }
 
-/// A rendered stand-in for the source: Markdown as a document, CSV as a table.
+/// A rendered stand-in for the source: Markdown as a document, CSV as a table, SVG as an image.
 enum Preview {
     Markdown(SharedString),
     Csv(Entity<TableState<Csv>>),
+    Image(Viewer),
 }
 
 enum Body {
@@ -79,7 +122,8 @@ enum Body {
         preview: Option<Preview>,
         crlf: bool,
     },
-    Image,
+    Image(Viewer),
+    Pdf(Document),
     Notice(SharedString),
 }
 
@@ -122,9 +166,12 @@ pub struct FileView {
     /// The disk now, when it differs from `disk` and the buffer has unsaved edits or the file
     /// is gone: shown as a banner. `Some(None)` is a deleted file.
     stale: Option<Option<Identity>>,
+    /// Where a drag to pan last was.
+    drag: Option<Point<Pixels>>,
     files: Entity<FilesPanel>,
     focus: FocusHandle,
     _load: Task<()>,
+    _render: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -139,35 +186,41 @@ impl FileView {
         cx: &mut Context<Self>,
     ) -> Self {
         let kind = kind(&file.path);
-        let body = if kind == Kind::Image && file.host != Host::Local {
-            Body::Notice("Images on remote hosts can't be previewed yet.".into())
-        } else if kind == Kind::Image {
-            Body::Image
-        } else {
-            Body::Loading
-        };
         // The header shows the file's git status; the files panel's tick checks the file on disk.
         let status = cx.observe(&files, |_, _, cx| cx.notify());
         let tick = cx.subscribe_in(&files, window, |this, _, _: &Tick, window, cx| {
             this.check_disk(window, cx)
         });
+        // The GPU keeps a texture per image until it's dropped.
+        let release = cx.on_release(|this, cx| {
+            for image in this.textures() {
+                cx.drop_image(image, None);
+            }
+        });
+        // Quitting doesn't release the view: delete a PDF's local copy here too.
+        let quit = cx.on_app_quit(|this, _| {
+            if let Some(doc) = this.document_mut() {
+                doc.copy = None;
+            }
+            async {}
+        });
         let mut this = Self {
             file,
             root,
             kind,
-            body,
+            body: Body::Loading,
             dirty: false,
             saved: Fingerprint::default(),
             disk: None,
             stale: None,
+            drag: None,
             files,
             focus: cx.focus_handle(),
             _load: Task::ready(()),
-            _subscriptions: vec![status, tick],
+            _render: Task::ready(()),
+            _subscriptions: vec![status, tick, release, quit],
         };
-        if matches!(this.body, Body::Loading) {
-            this.load(false, window, cx);
-        }
+        this.load(false, window, cx);
         this
     }
 
@@ -179,14 +232,8 @@ impl FileView {
         self.file.path = path;
         if !self.dirty {
             self.kind = kind(&self.file.path);
-            self.body = if self.kind == Kind::Image {
-                Body::Image
-            } else {
-                Body::Loading
-            };
-            if matches!(self.body, Body::Loading) {
-                self.load(true, window, cx);
-            }
+            self.replace_body(Body::Loading, window, cx);
+            self.load(true, window, cx);
         }
         cx.notify();
     }
@@ -201,6 +248,11 @@ impl FileView {
 
     /// Reads the file in the background. Unsaved edits are kept, and flagged, unless `discard`.
     fn load(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.kind {
+            Kind::Image => return self.load_image(window, cx),
+            Kind::Pdf => return self.load_pdf(window, cx),
+            _ => {}
+        }
         let source = self.file.clone();
         // Stat before reading: a change in between only costs one more reload.
         let read = cx.background_spawn(async move {
@@ -216,6 +268,101 @@ impl FileView {
             })
             .ok();
         });
+    }
+
+    fn load_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let file = self.file.clone();
+        let svg = (extension(&file.path) == "svg").then(|| cx.svg_renderer());
+        if file.host != Host::Local {
+            let fetching = Viewer::new(None, Err(State::Fetching(0)));
+            self.replace_body(Body::Image(fetching), window, cx);
+        }
+        let (progress, fetched) = async_channel::unbounded();
+        let read = cx.background_spawn(async move {
+            match &file.host {
+                Host::Local => (identity(&file.path), open_local(&file.path, svg.as_ref())),
+                Host::Ssh(dest) => {
+                    // Dropping the tab drops the receiver, which stops the copy.
+                    let progress = |done, len| progress.try_send((done, len)).is_ok();
+                    (None, open_remote(dest, &file.path, svg.as_ref(), progress))
+                }
+            }
+        });
+        self._load = cx.spawn_in(window, async move |this, cx| {
+            while let Ok((done, len)) = fetched.recv().await {
+                this.update(cx, |this, cx| {
+                    if let Body::Image(viewer) = &mut this.body {
+                        *viewer = Viewer::new(Some(len), Err(State::Fetching(done)));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+            let (disk, (len, picture)) = read.await;
+            this.update_in(cx, |this, window, cx| {
+                // Recorded on failure too: a half-written file is read again once it changes.
+                this.disk = disk;
+                this.stale = None;
+                let mut viewer = Viewer::new(len, picture);
+                if !cx.reduce_motion() {
+                    viewer.toggle_play();
+                }
+                // An agent rewriting a screenshot shouldn't reset the view.
+                if let Some(old) = this.viewer().filter(|_| this.picture().is_some()) {
+                    viewer.keep_view(old);
+                }
+                this.replace_body(Body::Image(viewer), window, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    /// The image viewer on screen: an image's, or an SVG's preview.
+    fn viewer(&self) -> Option<&Viewer> {
+        match &self.body {
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => Some(viewer),
+            _ => None,
+        }
+    }
+
+    fn viewer_mut(&mut self) -> Option<&mut Viewer> {
+        match &mut self.body {
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => Some(viewer),
+            _ => None,
+        }
+    }
+
+    /// The decoded image on screen, if any.
+    fn picture(&self) -> Option<Arc<RenderImage>> {
+        match &self.viewer()?.state {
+            State::Shown(picture) => Some(picture.image.clone()),
+            _ => None,
+        }
+    }
+
+    /// The textures on screen: an image's, or a PDF's rendered pages.
+    fn textures(&self) -> Vec<Arc<RenderImage>> {
+        match self.document() {
+            Some(doc) => doc.images(),
+            None => self.picture().into_iter().collect(),
+        }
+    }
+
+    /// Shows `body`, freeing the textures of what it replaces.
+    fn replace_body(&mut self, body: Body, window: &mut Window, cx: &mut App) {
+        for image in self.textures() {
+            cx.drop_image(image, Some(window));
+        }
+        self.body = body;
     }
 
     fn loaded(
@@ -235,8 +382,10 @@ impl FileView {
         self.stale = None;
         let text = match result {
             Ok(text) => text,
+            // Too large or not UTF-8 to edit, an SVG can still be viewed.
+            Err(_) if self.kind == Kind::Svg => return self.load_image(window, cx),
             Err(notice) => {
-                self.body = Body::Notice(notice.into());
+                self.replace_body(Body::Notice(notice.into()), window, cx);
                 return cx.notify();
             }
         };
@@ -275,11 +424,12 @@ impl FileView {
             None => self.new_editor(text, preview.is_none(), window, cx),
         };
         self.saved = Fingerprint::of(&editor.read(cx).value());
-        self.body = Body::Text {
+        let text = Body::Text {
             editor,
             preview,
             crlf,
         };
+        self.replace_body(text, window, cx);
         cx.notify();
     }
 
@@ -327,10 +477,12 @@ impl FileView {
         editor
     }
 
-    /// Compares the file with the disk on every tick: a clean buffer reloads silently, one with
-    /// unsaved edits, or whose file is gone, gets the banner.
+    /// Compares the file with the disk on every tick: a clean buffer or an image reloads
+    /// silently, one with unsaved edits, or whose file is gone, gets the banner.
     fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_readonly() || !matches!(self.body, Body::Text { .. }) {
+        if self.is_readonly()
+            || !matches!(self.body, Body::Text { .. } | Body::Image(_) | Body::Pdf(_))
+        {
             return;
         }
         let now = identity(&self.file.path);
@@ -339,6 +491,11 @@ impl FileView {
                 cx.notify();
             }
         } else if now.is_some() && !self.dirty {
+            // Recorded now, a slow decode isn't started again on every tick. A text keeps the old
+            // one until it loads: edits made meanwhile must still conflict with the disk.
+            if matches!(self.body, Body::Image(_) | Body::Pdf(_)) {
+                self.disk = now;
+            }
             // Also when an undo made a flagged buffer clean again.
             self.load(false, window, cx);
         } else if self.stale != Some(now) {
@@ -347,15 +504,49 @@ impl FileView {
         }
     }
 
-    fn preview(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Preview> {
+    fn preview(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Preview> {
         match self.kind {
             Kind::Markdown => Some(Preview::Markdown(text.to_owned().into())),
             Kind::Csv => {
                 let csv = Csv::new(text);
                 Some(Preview::Csv(cx.new(|cx| TableState::new(csv, window, cx))))
             }
-            Kind::Text | Kind::Image => None,
+            Kind::Svg => Some(Preview::Image(self.render_svg(text, window, cx))),
+            Kind::Text | Kind::Image | Kind::Pdf => None,
         }
+    }
+
+    /// Rasterizes the SVG `text` in the background, into the preview this returns.
+    fn render_svg(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Viewer {
+        let (bytes, svg) = (text.to_owned().into_bytes(), cx.svg_renderer());
+        let len = Some(bytes.len() as u64);
+        let render = cx.background_spawn(async move { decode(&bytes, Some(&svg)) });
+        self._render = cx.spawn_in(window, async move |this, cx| {
+            let picture = render.await;
+            this.update(cx, |this, cx| {
+                if let Body::Text {
+                    preview: Some(Preview::Image(viewer)),
+                    ..
+                } = &mut this.body
+                {
+                    let mut rendered = Viewer::new(len, picture);
+                    rendered.keep_view(viewer);
+                    *viewer = rendered;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        let mut rendering = Viewer::new(len, Err(State::Rendering));
+        if let Some(old) = self.viewer() {
+            rendering.keep_view(old);
+        }
+        rendering
     }
 
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -369,11 +560,15 @@ impl FileView {
         let next = match preview {
             Some(_) => {
                 editor.update(cx, |editor, cx| editor.focus(window, cx));
+                if let Some(image) = self.picture() {
+                    cx.drop_image(image, Some(window));
+                }
                 None
             }
             None => {
                 self.focus.focus(window, cx);
-                self.preview(&editor.read(cx).value(), window, cx)
+                let text = editor.read(cx).value();
+                self.preview(&text, window, cx)
             }
         };
         if let Body::Text { preview, .. } = &mut self.body {
@@ -398,10 +593,15 @@ impl FileView {
 
     /// Saves the editor's text if it changed since it was loaded or last saved. Refuses with
     /// [`SaveError::Changed`] to overwrite a file that changed on disk, unless `overwrite`.
+    /// Read-only files are never written.
     pub fn write(&mut self, overwrite: bool, cx: &mut Context<Self>) -> Result<(), SaveError> {
         let Body::Text { editor, .. } = &self.body else {
             return Ok(());
         };
+        // The path is the remote's, and a local write would create it on this machine.
+        if self.is_readonly() {
+            return Ok(());
+        }
         // A clean buffer is written only to recreate a file deleted on disk.
         if !self.dirty && identity(&self.file.path).is_some() {
             return Ok(());
@@ -452,10 +652,14 @@ impl FileView {
 mod confirm;
 mod csv;
 mod io;
+mod pdf;
 mod view;
+mod viewer;
 pub(crate) use confirm::{Choice, confirm};
 use csv::Csv;
 use io::{Identity, SaveError, identity, read, save_file};
+use pdf::Document;
+use viewer::{State, Viewer, decode, open_local, open_remote};
 
 #[cfg(test)]
 mod tests;

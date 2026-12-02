@@ -1,3 +1,4 @@
+use super::pdf::Doc;
 use super::*;
 
 impl FileView {
@@ -44,19 +45,21 @@ impl FileView {
                             ),
                     )
                 })
-                .child(
-                    Button::new("keep-mine")
-                        .icon(IconName::Check)
-                        .label("Keep mine")
-                        .outline()
-                        .xsmall()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            // Acknowledged: the disk's state is now the baseline.
-                            this.disk = found;
-                            this.stale = None;
-                            cx.notify();
-                        })),
-                ),
+                .when(matches!(self.body, Body::Text { .. }), |row| {
+                    row.child(
+                        Button::new("keep-mine")
+                            .icon(IconName::Check)
+                            .label("Keep mine")
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // Acknowledged: the disk's state is now the baseline.
+                                this.disk = found;
+                                this.stale = None;
+                                cx.notify();
+                            })),
+                    )
+                }),
         )
     }
 
@@ -87,6 +90,12 @@ impl FileView {
                 _ => ("Modified", theme.warning),
             });
         let format = match &self.body {
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => viewer.label(),
+            Body::Pdf(doc) => doc.len.map(viewer::human),
             Body::Text { crlf, .. } => Some(format!(
                 "{} · UTF-8 · {}",
                 language_label(&self.file.path),
@@ -103,6 +112,11 @@ impl FileView {
             }
             _ => None,
         };
+        // A remote image or PDF isn't watched: fetching it again is up to the user.
+        let reload = self.is_readonly()
+            && (matches!(self.viewer(), Some(v) if !matches!(v.state, State::Fetching(_)))
+                || matches!(self.document(), Some(doc) if !matches!(doc.state, Doc::Fetching(_))));
+        let external = self.system_copy();
         h_flex()
             .h(HEADER_HEIGHT)
             .flex_shrink_0()
@@ -123,6 +137,7 @@ impl FileView {
                 row.child(div().text_color(color).child(word))
             })
             .child(div().flex_1())
+            .children(self.page_nav(cx))
             .when_some(toggle, |row, (label, icon)| {
                 row.child(
                     Button::new("toggle-preview")
@@ -135,8 +150,35 @@ impl FileView {
                         ),
                 )
             })
+            .children(self.image_controls(cx))
             .when_some(format, |row, format| {
                 row.child(div().text_color(muted).child(format))
+            })
+            .when(reload, |row| {
+                row.child(
+                    Button::new("reload-image")
+                        .icon(IconName::RefreshCw)
+                        .label("Reload")
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, window, cx| this.load(true, window, cx))),
+                )
+            })
+            .when_some(external, |row, path| {
+                // A remote file can't open outside Quay until its copy is here.
+                row.child(
+                    Button::new("open-outside-header")
+                        .icon(IconName::ExternalLink)
+                        .label("Open in system viewer")
+                        .ghost()
+                        .xsmall()
+                        .disabled(path.is_none())
+                        .on_click(move |_, _, cx| {
+                            if let Some(path) = &path {
+                                cx.open_with_system(path);
+                            }
+                        }),
+                )
             })
             .when(self.is_readonly(), |row| {
                 row.child(Icon::new(IconName::Lock).size_3p5().text_color(muted))
@@ -159,9 +201,16 @@ impl Focusable for FileView {
 }
 
 impl Render for FileView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_pages(window, cx);
+        self.sync_page_field(window, cx);
         let muted = cx.theme().muted_foreground;
         let body = match &self.body {
+            Body::Loading if matches!(self.kind, Kind::Image | Kind::Svg | Kind::Pdf) => div()
+                .size_full()
+                .bg(cx.theme().sidebar)
+                .child(viewer::opening(self.name(), cx))
+                .into_any_element(),
             Body::Loading => div().into_any_element(),
             Body::Notice(notice) => v_flex()
                 .size_full()
@@ -172,21 +221,12 @@ impl Render for FileView {
                 .child(Icon::new(IconName::File).size_8())
                 .child(notice.clone())
                 .into_any_element(),
-            Body::Image => div()
-                .size_full()
-                .p_4()
-                .child(
-                    img(self.file.path.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .with_fallback(move || {
-                            div()
-                                .text_color(muted)
-                                .child("Can't preview this image.")
-                                .into_any_element()
-                        }),
-                )
-                .into_any_element(),
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => self.image_body(viewer, window, cx),
+            Body::Pdf(doc) => self.pdf_body(doc, window, cx),
             Body::Text {
                 editor,
                 preview: None,
@@ -209,13 +249,27 @@ impl Render for FileView {
                 ..
             } => DataTable::new(table).stripe(true).into_any_element(),
         };
+        // On the body, not the root: a viewer's keys mustn't reach a field in the header.
+        let viewer = if self.document().and_then(Document::layout).is_some() {
+            Some(format!("{IMAGE_CONTEXT} {PDF_CONTEXT}"))
+        } else {
+            self.picture().map(|_| IMAGE_CONTEXT.to_owned())
+        };
         v_flex()
             .size_full()
             .key_context(CONTEXT)
-            .track_focus(&self.focus)
             .on_action(cx.listener(Self::save))
+            .map(|root| Self::on_image_actions(root, cx))
+            .map(|root| Self::on_pdf_actions(root, cx))
             .child(self.header(cx))
             .children(self.banner(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .track_focus(&self.focus)
+                    .when_some(viewer, |body, context| body.key_context(context.as_str()))
+                    .child(body),
+            )
     }
 }
