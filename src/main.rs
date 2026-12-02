@@ -116,8 +116,8 @@ fn main() {
                         // Without a valid token, GNOME shows "Quay is ready" instead of raising.
                         window.activate_window();
                     }
-                    Command::Quota(focused) => workspace.update(cx, |workspace, cx| {
-                        workspace.toggle_quota(focused, window, cx)
+                    Command::Quota { focused, token } => workspace.update(cx, |workspace, cx| {
+                        workspace.toggle_quota(focused, token, window, cx)
                     }),
                     Command::Notice(message) => {
                         window.push_notification(Notification::error(message), cx)
