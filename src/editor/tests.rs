@@ -18,7 +18,7 @@ fn kind_should_follow_the_extension() {
     assert_eq!(kind(Path::new("src/main.rs")), Kind::Text);
     assert_eq!(kind(Path::new("README.MD")), Kind::Markdown);
     assert_eq!(kind(Path::new("data.csv")), Kind::Csv);
-    assert_eq!(kind(Path::new("logo.svg")), Kind::Image);
+    assert_eq!(kind(Path::new("logo.svg")), Kind::Svg);
     assert_eq!(kind(Path::new("Makefile")), Kind::Text);
 }
 
@@ -350,10 +350,7 @@ fn image_label(
     view: &gpui_kit::Entity<super::FileView>,
     cx: &mut gpui_kit::TestAppContext,
 ) -> Option<String> {
-    view.read_with(cx, |view, _| match &view.body {
-        super::Body::Image(viewer) => viewer.label(),
-        _ => None,
-    })
+    view.read_with(cx, |view, _| view.viewer().and_then(Viewer::label))
 }
 
 /// A local file tab in a test window.
@@ -395,6 +392,46 @@ fn reduce_motion_should_open_a_gif_paused(cx: &mut gpui_kit::TestAppContext) {
     });
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(playing, Some((true, false)));
+}
+
+#[gpui_kit::test]
+fn svg_should_open_rendered_then_toggle_to_its_source(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("quay-svg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.svg");
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="256"/>"#;
+    std::fs::write(&path, svg).unwrap();
+
+    let (window, view) = open_file(&path, cx);
+    let rendered = image_label(&view, cx);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.toggle_preview(window, cx))
+    })
+    .unwrap();
+    let source = view.read_with(cx, |view, _| {
+        matches!(view.body, super::Body::Text { preview: None, .. })
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+    let expected = format!("512 × 256 · {} B", svg.len());
+    assert_eq!((rendered, source), (Some(expected), true));
+}
+
+#[gpui_kit::test]
+fn svg_too_large_to_edit_should_still_open_as_an_image(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("quay-big-svg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.svg");
+    let padding = "x".repeat(2 << 20);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2"><!-- {padding} --></svg>"#
+    );
+    std::fs::write(&path, svg).unwrap();
+
+    let (_, view) = open_file(&path, cx);
+    let image = view.read_with(cx, |view, _| matches!(view.body, super::Body::Image(_)));
+    let label = image_label(&view, cx);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(image && label.is_some_and(|label| label.starts_with("4 × 2 · ")));
 }
 
 #[gpui_kit::test]

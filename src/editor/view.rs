@@ -89,12 +89,16 @@ impl FileView {
                 _ => ("Modified", theme.warning),
             });
         let format = match &self.body {
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => viewer.label(),
             Body::Text { crlf, .. } => Some(format!(
                 "{} · UTF-8 · {}",
                 language_label(&self.file.path),
                 if *crlf { "CRLF" } else { "LF" }
             )),
-            Body::Image(viewer) => viewer.label(),
             _ => None,
         };
         let toggle = match &self.body {
@@ -108,7 +112,7 @@ impl FileView {
         };
         // A remote image isn't watched: fetching it again is up to the user.
         let reload = self.is_readonly()
-            && matches!(&self.body, Body::Image(v) if !matches!(v.state, State::Fetching(_)));
+            && matches!(self.viewer(), Some(v) if !matches!(v.state, State::Fetching(_)));
         h_flex()
             .h(HEADER_HEIGHT)
             .flex_shrink_0()
@@ -189,7 +193,11 @@ impl Render for FileView {
                 .child(Icon::new(IconName::File).size_8())
                 .child(notice.clone())
                 .into_any_element(),
-            Body::Image(viewer) => self.image_body(viewer, window, cx),
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => self.image_body(viewer, window, cx),
             Body::Text {
                 editor,
                 preview: None,

@@ -52,6 +52,7 @@ enum Kind {
     Markdown,
     Csv,
     Image,
+    Svg,
 }
 
 fn extension(path: &Path) -> String {
@@ -64,6 +65,7 @@ fn kind(path: &Path) -> Kind {
     match extension(path).as_str() {
         "md" | "markdown" => Kind::Markdown,
         "csv" => Kind::Csv,
+        "svg" => Kind::Svg,
         ext if Img::extensions().contains(&ext) => Kind::Image,
         _ => Kind::Text,
     }
@@ -84,10 +86,11 @@ fn language_label(path: &Path) -> String {
     }
 }
 
-/// A rendered stand-in for the source: Markdown as a document, CSV as a table.
+/// A rendered stand-in for the source: Markdown as a document, CSV as a table, SVG as an image.
 enum Preview {
     Markdown(SharedString),
     Csv(Entity<TableState<Csv>>),
+    Image(Viewer),
 }
 
 enum Body {
@@ -144,6 +147,7 @@ pub struct FileView {
     files: Entity<FilesPanel>,
     focus: FocusHandle,
     _load: Task<()>,
+    _render: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -181,6 +185,7 @@ impl FileView {
             files,
             focus: cx.focus_handle(),
             _load: Task::ready(()),
+            _render: Task::ready(()),
             _subscriptions: vec![status, tick, release],
         };
         this.load(false, window, cx);
@@ -275,13 +280,33 @@ impl FileView {
         });
     }
 
+    /// The image viewer on screen: an image's, or an SVG's preview.
+    fn viewer(&self) -> Option<&Viewer> {
+        match &self.body {
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => Some(viewer),
+            _ => None,
+        }
+    }
+
+    fn viewer_mut(&mut self) -> Option<&mut Viewer> {
+        match &mut self.body {
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => Some(viewer),
+            _ => None,
+        }
+    }
+
     /// The decoded image on screen, if any.
     fn picture(&self) -> Option<Arc<RenderImage>> {
-        match &self.body {
-            Body::Image(Viewer {
-                state: State::Shown(picture),
-                ..
-            }) => Some(picture.image.clone()),
+        match &self.viewer()?.state {
+            State::Shown(picture) => Some(picture.image.clone()),
             _ => None,
         }
     }
@@ -311,8 +336,10 @@ impl FileView {
         self.stale = None;
         let text = match result {
             Ok(text) => text,
+            // Too large or not UTF-8 to edit, an SVG can still be viewed.
+            Err(_) if self.kind == Kind::Svg => return self.load_image(window, cx),
             Err(notice) => {
-                self.body = Body::Notice(notice.into());
+                self.replace_body(Body::Notice(notice.into()), window, cx);
                 return cx.notify();
             }
         };
@@ -351,11 +378,12 @@ impl FileView {
             None => self.new_editor(text, preview.is_none(), window, cx),
         };
         self.saved = Fingerprint::of(&editor.read(cx).value());
-        self.body = Body::Text {
+        let text = Body::Text {
             editor,
             preview,
             crlf,
         };
+        self.replace_body(text, window, cx);
         cx.notify();
     }
 
@@ -423,15 +451,43 @@ impl FileView {
         }
     }
 
-    fn preview(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Preview> {
+    fn preview(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Preview> {
         match self.kind {
             Kind::Markdown => Some(Preview::Markdown(text.to_owned().into())),
             Kind::Csv => {
                 let csv = Csv::new(text);
                 Some(Preview::Csv(cx.new(|cx| TableState::new(csv, window, cx))))
             }
+            Kind::Svg => Some(Preview::Image(self.render_svg(text, window, cx))),
             Kind::Text | Kind::Image => None,
         }
+    }
+
+    /// Rasterizes the SVG `text` in the background, into the preview this returns.
+    fn render_svg(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Viewer {
+        let (bytes, svg) = (text.to_owned().into_bytes(), cx.svg_renderer());
+        let len = Some(bytes.len() as u64);
+        let render = cx.background_spawn(async move { decode(&bytes, Some(&svg)) });
+        self._render = cx.spawn_in(window, async move |this, cx| {
+            let picture = render.await;
+            this.update(cx, |this, cx| {
+                if let Body::Text {
+                    preview: Some(Preview::Image(viewer)),
+                    ..
+                } = &mut this.body
+                {
+                    *viewer = Viewer::new(len, picture);
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        Viewer::new(len, Err(State::Rendering))
     }
 
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -445,11 +501,15 @@ impl FileView {
         let next = match preview {
             Some(_) => {
                 editor.update(cx, |editor, cx| editor.focus(window, cx));
+                if let Some(image) = self.picture() {
+                    cx.drop_image(image, Some(window));
+                }
                 None
             }
             None => {
                 self.focus.focus(window, cx);
-                self.preview(&editor.read(cx).value(), window, cx)
+                let text = editor.read(cx).value();
+                self.preview(&text, window, cx)
             }
         };
         if let Body::Text { preview, .. } = &mut self.body {
@@ -538,7 +598,7 @@ mod viewer;
 pub(crate) use confirm::{Choice, confirm};
 use csv::Csv;
 use io::{Identity, SaveError, identity, read, save_file};
-use viewer::{State, Viewer, open_local, open_remote};
+use viewer::{State, Viewer, decode, open_local, open_remote};
 
 #[cfg(test)]
 mod tests;

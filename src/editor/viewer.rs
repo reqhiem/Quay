@@ -59,6 +59,8 @@ enum Clock {
 pub(super) enum State {
     /// Bytes fetched so far over SSH.
     Fetching(u64),
+    /// An SVG's source, being rasterized.
+    Rendering,
     Shown(Picture),
     /// Why it opens outside Quay instead.
     TooLarge(SharedString),
@@ -422,7 +424,7 @@ pub(super) fn place(
 
 impl FileView {
     fn update_viewer(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Viewer)) {
-        if let Body::Image(viewer) = &mut self.body {
+        if let Some(viewer) = self.viewer_mut() {
             update(viewer);
             cx.notify();
         }
@@ -457,9 +459,7 @@ impl FileView {
 
     /// Play or pause, Fit | 100%, then − 66% +, once the image shows.
     pub(super) fn image_controls(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let Body::Image(viewer) = &self.body else {
-            return None;
-        };
+        let viewer = self.viewer()?;
         let scale = viewer.scale(viewer.zoom)?;
         let entity = cx.entity();
         let presets = [(None, "Fit", None), (Some(1.), "100%", None)];
@@ -544,12 +544,13 @@ impl FileView {
     }
 
     fn drag_image(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Body::Image(Viewer {
+        let Some(Viewer {
             drag: Some(last), ..
-        }) = self.body
+        }) = self.viewer()
         else {
             return;
         };
+        let last = *last;
         self.update_viewer(cx, |viewer| {
             if event.pressed_button == Some(MouseButton::Left) {
                 viewer.pan(event.position - last);
@@ -568,6 +569,7 @@ impl FileView {
     ) -> AnyElement {
         let body = div().size_full().bg(cx.theme().sidebar);
         match &viewer.state {
+            State::Rendering => body,
             State::Fetching(done) => {
                 let Host::Ssh(dest) = &self.file.host else {
                     return body.into_any_element();
