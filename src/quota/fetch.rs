@@ -8,6 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 use std::{env, fs, iter, thread};
 
+use rustix::fs::{StatVfsMountFlags, statvfs};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 
@@ -449,10 +450,20 @@ pub(super) fn no_browser_path(runtime: &Path) -> Option<OsString> {
         .create(&dir)
         .ok()?;
     let opener = dir.join("xdg-open");
-    fs::write(&opener, "#!/bin/sh\nexit 1\n").ok()?;
+    let shim = "#!/bin/sh\nexit 1\n";
+    if fs::read_to_string(&opener).ok().as_deref() != Some(shim) {
+        fs::write(&opener, shim).ok()?;
+    }
     fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).ok()?;
-    // On a noexec mount, agy's PATH lookup would skip it for the real one.
-    Command::new(&opener).status().ok()?;
+    // On a noexec mount, agy's PATH lookup would skip it for the real one. Not tested by
+    // running it: that fails with ETXTBSY while another thread's fork still holds the write fd.
+    if statvfs(&dir)
+        .ok()?
+        .f_flag
+        .contains(StatVfsMountFlags::NOEXEC)
+    {
+        return None;
+    }
     env::join_paths(iter::once(dir).chain(env::split_paths(&env::var_os("PATH")?))).ok()
 }
 
