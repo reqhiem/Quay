@@ -21,11 +21,7 @@ impl Command {
     fn parse(line: &str) -> Option<Self> {
         let mut words = line.split_whitespace();
         let command = words.next()?;
-        // A string Wayland can't carry (a NUL, over its message size) would end gpui's connection.
-        let token = words
-            .next()
-            .filter(|token| token.len() <= 256 && token.bytes().all(|b| b.is_ascii_graphic()))
-            .map(str::to_owned);
+        let token = words.next().map(str::to_owned);
         match command {
             "focus" => Some(Self::Focus(token)),
             "quota" => Some(Self::Quota(None)),
@@ -173,16 +169,6 @@ mod tests {
             Command::parse("quota abc\n"),
             Some(Command::Quota(None))
         ));
-    }
-
-    #[test]
-    fn tokens_wayland_cant_carry_are_dropped() {
-        assert!(matches!(
-            Command::parse("focus a\0b\n"),
-            Some(Command::Focus(None))
-        ));
-        let long = format!("focus {}\n", "a".repeat(257));
-        assert!(matches!(Command::parse(&long), Some(Command::Focus(None))));
     }
 
     #[test]
