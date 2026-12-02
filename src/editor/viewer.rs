@@ -233,8 +233,7 @@ pub(super) fn open_remote(
     svg: Option<&SvgRenderer>,
     progress: impl FnMut(u64, u64) -> bool,
 ) -> (Option<u64>, Result<Picture, State>) {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let local = match io::cache_file(&name) {
+    let local = match io::cache_file(path) {
         Ok(local) => local,
         Err(e) => return (None, Err(failed(e))),
     };

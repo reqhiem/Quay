@@ -1,7 +1,7 @@
 use super::csv::parse_csv;
 use super::io::{
-    Fetched, SaveError, conflicts, decode, identity, remote_fetch, remote_read, save_file,
-    transfer, write_atomic,
+    Fetched, SaveError, conflicts, decode, fetch_name, identity, remote_fetch, remote_read,
+    save_file, transfer, write_atomic,
 };
 use super::viewer::{
     self, MAX_IMAGE_BYTES, Picture, State, Viewer, fit, frame_at, human, open_local, place, within,
@@ -574,6 +574,15 @@ fn check_disk_should_keep_the_zoom_of_a_rewritten_image(cx: &mut TestAppContext)
     let label = image_label(&view, cx).unwrap_or_default();
     std::fs::remove_dir_all(dir).unwrap();
     assert_eq!((zoom, label.starts_with("5 × 4 · ")), (Some(2.), true));
+}
+
+#[test]
+fn fetch_name_should_keep_only_a_short_extension() {
+    let long = format!("/srv/{}.png", "a".repeat(250));
+    let name = fetch_name(Path::new(&long));
+    assert!(name.starts_with("fetch-") && name.ends_with(".png") && name.len() < 40);
+    let odd = fetch_name(Path::new(&format!("/srv/a.{}", "b".repeat(250))));
+    assert!(!odd.contains('.'));
 }
 
 /// Runs [`remote_fetch`] through a local shell, as ssh would on the host.

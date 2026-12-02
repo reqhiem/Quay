@@ -143,9 +143,9 @@ fn receive(
     Err(io::Error::from(io::ErrorKind::Interrupted))
 }
 
-/// A new file name in `$XDG_CACHE_HOME/quay`, defaulting to `~/.cache/quay`, for one fetch.
-pub(super) fn cache_file(name: &str) -> io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+/// A new file name in `$XDG_CACHE_HOME/quay`, defaulting to `~/.cache/quay`, for one fetch of
+/// `remote`.
+pub(super) fn cache_file(remote: &Path) -> io::Result<PathBuf> {
     let absolute = |dir: &OsString| Path::new(dir).is_absolute();
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .filter(absolute)
@@ -161,8 +161,19 @@ pub(super) fn cache_file(name: &str) -> io::Result<PathBuf> {
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
+    Ok(dir.join(fetch_name(remote)))
+}
+
+/// Unique, with `remote`'s extension when short: a remote name may already be as long as the
+/// system allows, with no room for a prefix.
+pub(super) fn fetch_name(remote: &Path) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    Ok(dir.join(format!("fetch-{}-{n}-{name}", std::process::id())))
+    let mut name = format!("fetch-{}-{n}", std::process::id());
+    if let Some(ext) = remote.extension().filter(|ext| ext.len() <= 16) {
+        name = format!("{name}.{}", ext.to_string_lossy());
+    }
+    name
 }
 
 pub(super) const TOO_LARGE: &str = "Can't preview this file: it's larger than 1 MB.";
