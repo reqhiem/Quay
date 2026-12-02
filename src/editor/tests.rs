@@ -503,6 +503,25 @@ fn check_disk_should_reload_a_rewritten_image(cx: &mut gpui_kit::TestAppContext)
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[gpui_kit::test]
+fn check_disk_should_not_restart_an_image_reload_still_running(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("quay-restart-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let picture = dir.join("a.png");
+    std::fs::write(&picture, png(3, 2)).unwrap();
+    let (window, view) = open_file(&picture, cx);
+
+    std::fs::write(&picture, png(5, 4)).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.check_disk(window, cx))
+    })
+    .unwrap();
+    let recorded = view.read_with(cx, |view, _| view.disk == identity(&picture));
+    cx.run_until_parked();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(recorded, "the next tick would start the decode again");
+}
+
 /// Runs [`remote_fetch`] through a local shell, as ssh would on the host.
 fn fetch_locally(
     path: &Path,

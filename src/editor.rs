@@ -443,6 +443,11 @@ impl FileView {
                 cx.notify();
             }
         } else if now.is_some() && !self.dirty {
+            // Recorded now, a slow decode isn't started again on every tick. A text keeps the old
+            // one until it loads: edits made meanwhile must still conflict with the disk.
+            if matches!(self.body, Body::Image(_)) {
+                self.disk = now;
+            }
             // Also when an undo made a flagged buffer clean again.
             self.load(false, window, cx);
         } else if self.stale != Some(now) {
