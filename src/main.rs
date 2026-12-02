@@ -32,6 +32,10 @@ use signal_hook::low_level::emulate_default_handler;
 use instance::Command;
 use workspace::Workspace;
 
+/// gpui's `app_id` (`WM_CLASS` on X11), the desktop file's name, and Quay's id at the portals,
+/// which take only reverse-DNS ids.
+const APP_ID: &str = "io.github.reqhiem.Quay";
+
 fn main() {
     let path = instance::socket_path();
     let listener = match instance::claim(&path, &instance::request_line()) {
@@ -50,9 +54,8 @@ fn main() {
         preferences::init(cx);
         workspace::init(cx);
         let options = WindowOptions {
-            // Matches StartupWMClass in quay.desktop so docks show the app icon.
-            app_id: Some("quay".into()),
-            // X11 only: Wayland takes the icon from the installed quay.desktop.
+            app_id: Some(APP_ID.into()),
+            // X11 only: Wayland takes the icon from the installed desktop file.
             icon: image::load_from_memory(include_bytes!("../assets/icons/app/quay-128.png"))
                 .ok()
                 .map(|icon| std::sync::Arc::new(icon.into_rgba8())),
@@ -141,6 +144,23 @@ fn quit_signals() -> async_channel::Receiver<()> {
 mod tests {
     use signal_hook::consts::SIGTERM;
     use signal_hook::low_level::raise;
+
+    #[test]
+    fn the_app_id_is_valid_for_the_portals() {
+        assert!(super::APP_ID.parse::<ashpd::AppID>().is_ok());
+    }
+
+    #[test]
+    fn the_desktop_file_is_named_and_classed_after_the_app_id() {
+        let id = super::APP_ID;
+        let file = format!("{}/assets/{id}.desktop", env!("CARGO_MANIFEST_DIR"));
+        let entry = std::fs::read_to_string(file).unwrap();
+        assert!(
+            entry
+                .lines()
+                .any(|line| line == format!("StartupWMClass={id}"))
+        );
+    }
 
     #[test]
     fn the_first_signal_asks_to_quit() {

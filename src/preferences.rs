@@ -54,7 +54,7 @@ fn open(cx: &mut App) {
             title: Some("Preferences".into()),
             ..TitleBar::title_bar_options()
         }),
-        app_id: Some("quay".into()),
+        app_id: Some(crate::APP_ID.into()),
         is_resizable: false,
         is_minimizable: false,
         window_decorations: Some(WindowDecorations::Client),

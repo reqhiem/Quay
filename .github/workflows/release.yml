@@ -54,7 +54,7 @@ jobs:
           fi
           name="quay-${version}-x86_64-linux"
           mkdir -p "dist/$name"
-          cp target/release/quay assets/quay.desktop assets/icons/app/quay.svg assets/icons/app/quay-512.png "dist/$name/"
+          cp target/release/quay assets/io.github.reqhiem.Quay.desktop assets/icons/app/quay.svg assets/icons/app/quay-512.png "dist/$name/"
           for f in LICENSE* README*; do
             if [ -e "$f" ]; then cp "$f" "dist/$name/"; fi
           done
