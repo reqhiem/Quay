@@ -359,6 +359,33 @@ fn a_pane_that_exits_stays_with_its_exit_status() {
     assert_eq!(panes.len(), 3, "a dead pane closes on request");
 }
 
+/// tmux can list a pane dead before it reaps the process. The pane hasn't exited until then,
+/// and the status reaches the client with nothing else happening in the session.
+#[test]
+fn a_pane_listed_dead_before_its_status_exits_once_tmux_has_it() {
+    let server = Server::new("late");
+    // A pane that closes its terminal is dead to tmux while its process runs on.
+    let team = "sleep 1; tmux split-window 'trap \"\" HUP; exec 0<&- 1>&- 2>&-; sleep 2; exit 3'; \
+                exec sleep 30";
+    let Some(client) = server.client(120, 40, &["sh", "-c", team]) else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let exits = std::cell::RefCell::new(Vec::new());
+    let exit = |p: &[PaneInfo]| {
+        let exit = p.get(1).map(|i| i.exit);
+        exits.borrow_mut().extend(exit);
+        exit
+    };
+    let mut emulators = Vec::new();
+    // Two budgets: the pane shows up after 1 s and exits 2 s later.
+    run(&client, &mut emulators, |_, p| exit(p).is_some());
+    run(&client, &mut emulators, |_, p| exit(p).flatten().is_some());
+    let mut exits = exits.take();
+    exits.dedup();
+    assert_eq!(exits, [None, Some(Some(3))]);
+}
+
 #[test]
 fn a_flooding_pane_is_paused_then_redrawn() {
     let server = Server::new("flood");

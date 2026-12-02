@@ -281,7 +281,7 @@ fn team_follows_a_bell_and_an_exit() {
             })
             .detach();
             cx.spawn(async move |cx| {
-                for _ in 0..400 {
+                for tick in 0..400 {
                     cx.background_executor()
                         .timer(Duration::from_millis(50))
                         .await;
@@ -296,10 +296,11 @@ fn team_follows_a_bell_and_an_exit() {
                                 (i.exit, waiting)
                             })
                             .collect();
-                        (state.len() == 3 && state[1].1 && state[2].0.is_some()).then_some(state)
+                        let exited = state.len() == 3 && (state[2].0.is_some() || tick == 399);
+                        (exited && state[1].1).then_some(state)
                     });
                     if let Some(state) = state {
-                        unreaped_in.set(state[2].0 == Some(None) && has_unreaped_pane(&name));
+                        unreaped_in.set(state[2].0.is_none() && has_unreaped_pane(&name));
                         *shown.borrow_mut() = state;
                         break;
                     }
@@ -308,16 +309,13 @@ fn team_follows_a_bell_and_an_exit() {
             })
             .detach();
         });
-    let code = if unreaped.get() {
-        eprintln!("tmux hasn't reaped the dead pane (#98); not checking its code");
+    let exit = if unreaped.get() {
+        eprintln!("tmux hasn't reaped the dead pane; it hasn't exited yet");
         None
     } else {
-        Some(3)
+        Some(Some(3))
     };
-    assert_eq!(
-        *seen.borrow(),
-        [(None, false), (None, true), (Some(code), false)]
-    );
+    assert_eq!(*seen.borrow(), [(None, false), (None, true), (exit, false)]);
     assert!(told.get(), "the team notified once a teammate needed input");
 }
 
@@ -333,6 +331,8 @@ fn assert_dead_teammate_keeps_its_output(script: &str) {
     ));
     let seen: Rc<RefCell<Option<(String, bool)>>> = Rc::default();
     let shown = Rc::clone(&seen);
+    let unreaped: Rc<Cell<bool>> = Rc::default();
+    let unreaped_in = Rc::clone(&unreaped);
     let name = server.name.clone();
     gpui_kit::application()
         .with_windowing(WindowingRequest::Headless)
@@ -375,11 +375,18 @@ fn assert_dead_teammate_keeps_its_output(script: &str) {
                         break;
                     }
                 }
+                if shown.borrow().is_none() {
+                    unreaped_in.set(has_unreaped_pane(&name));
+                }
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
-    let (text, lost) = seen.take().expect("teammate died");
+    let Some((text, lost)) = seen.take() else {
+        assert!(unreaped.get(), "teammate never died");
+        eprintln!("tmux hasn't reaped the dead teammate; not checking its output");
+        return;
+    };
     if lost {
         eprintln!("tmux itself lost the output; not checking for it");
     } else {
@@ -465,28 +472,28 @@ fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
             })
             .expect("headless window");
             cx.subscribe(&team, move |team, TerminalEvent::Exited(code), cx| {
-                unreaped_in.set(code.is_none() && has_unreaped_pane(&name));
                 log.set(Some((*code, team.read(cx).live_panes())));
                 cx.quit();
             })
             .detach();
             // Generous: the test quits as soon as the exit arrives, and a loaded machine
             // can take several seconds to notice the dead pane.
-            cx.spawn(async |cx| {
+            cx.spawn(async move |cx| {
                 cx.background_executor()
                     .timer(Duration::from_secs(15))
                     .await;
+                unreaped_in.set(has_unreaped_pane(&name));
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
-    let code = if unreaped.get() {
-        eprintln!("tmux hasn't reaped the dead pane (#98); not checking its code");
+    let exit = if unreaped.get() {
+        eprintln!("tmux hasn't reaped the dead lead; the team hasn't exited");
         None
     } else {
-        Some(3)
+        Some((Some(3), 0))
     };
-    assert_eq!(seen.get(), Some((code, 0)));
+    assert_eq!(seen.get(), exit);
 }
 
 /// Runs a team whose first client ends at once, as on a tmux server that dies under it, with

@@ -41,7 +41,7 @@ pub struct PaneInfo {
     pub name: String,
     /// A Claude Code hook said the pane waits on the user, who hasn't typed in it since.
     pub asks: bool,
-    /// `Some` once the program exited, with its exit code unless a signal killed it.
+    /// `Some` once tmux knows how the program ended: its exit code, or `None` for a signal.
     pub exit: Option<Option<i32>>,
 }
 
@@ -56,7 +56,7 @@ pub enum Change {
     Exit,
 }
 
-const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{history_size} #{history_limit} #{@quay_state} #{pane_title}\t#{pane_start_command}'";
+const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{@quay_state} #{pane_title}\t#{pane_start_command}'";
 
 /// What a pane's header calls it: the `--agent-name` Claude Code started it with, else its title
 /// minus the status glyph Claude puts in front.
@@ -156,9 +156,12 @@ impl ControlClient {
         shared.send("refresh-client -f pause-after=5");
         // A pane that exits stays, dead, so its exit code can show; closing it is up to the user.
         shared.send("set-option -w remain-on-exit on");
-        // A notification whenever a pane's title or hook state changes or it dies. Per pane
-        // (`%*`): tmux 3.5 evaluates a `#{P:...}` loop in a session subscription to nothing.
-        shared.send("refresh-client -B 'panes:%*:#{pane_title}#{pane_dead}#{@quay_state}'");
+        // A notification whenever a pane's title or hook state changes, it dies, or tmux learns
+        // how: under load that can come after it died. Per pane (`%*`): tmux 3.5 evaluates a
+        // `#{P:...}` loop in a session subscription to nothing.
+        shared.send(
+            "refresh-client -B 'panes:%*:#{pane_title}#{pane_dead}#{pane_dead_status}#{pane_dead_signal}#{@quay_state}'",
+        );
         // The first pane may never see a %layout-change, and pane ids are server-wide.
         shared.ask("display-message -p '#{window_layout}'", Ask::Layout);
         Ok(Self(shared))
@@ -355,11 +358,13 @@ impl Shared {
                     .iter()
                     .filter_map(|line| {
                         let line = text(line);
-                        // The status is empty while the pane lives or after a signal.
-                        let mut fields = line.splitn(7, ' ');
+                        // Status and signal stay empty until tmux reaps the pane's process,
+                        // which can be after it lists the pane dead.
+                        let mut fields = line.splitn(8, ' ');
                         let id = fields.next()?.strip_prefix('%')?.parse().ok()?;
                         let dead = fields.next()? == "1";
                         let status = fields.next()?.parse().ok();
+                        let signaled = !fields.next()?.is_empty();
                         let history: usize = fields.next()?.parse().ok()?;
                         let limit: usize = fields.next()?.parse().ok()?;
                         let asks = fields.next()? == "needs-input";
@@ -369,7 +374,7 @@ impl Shared {
                             id,
                             name: pane_name(title, command),
                             asks,
-                            exit: dead.then_some(status),
+                            exit: (dead && (status.is_some() || signaled)).then_some(status),
                         };
                         Some((info, history < limit))
                     })
