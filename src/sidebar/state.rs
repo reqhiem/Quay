@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::agent::Agent;
-use crate::project::{Host, Location, Worktree};
+use crate::project::{Host, Location, Selection, Worktree};
 
 /// Emitted on every change of the selected worktree, `None` when nothing is selected.
 /// A location whose worktrees can't be listed is selectable as its own worktree.
@@ -52,6 +52,30 @@ pub(super) fn first_selection(
         Err(_) if location.host == Host::Local => Some(location.clone()),
         Err(_) => None,
     }
+}
+
+/// What to select when `location` has been listed and nothing is selected yet, given the
+/// selection saved at the last run: the saved worktree once its location lists it, or while
+/// its SSH host can't be reached; else as `first_selection`.
+pub(super) fn start_selection(
+    saved: Option<&Selection>,
+    location: &Location,
+    listed: &Result<Vec<Worktree>, String>,
+) -> Option<Location> {
+    let kept = saved.filter(|saved| {
+        saved.location == *location
+            && match listed {
+                Ok(list) => {
+                    saved.worktree == *location
+                        || list.iter().any(|w| w.path == saved.worktree.path)
+                }
+                Err(_) => location.host != Host::Local,
+            }
+    });
+    kept.map_or_else(
+        || first_selection(location, listed),
+        |saved| Some(saved.worktree.clone()),
+    )
 }
 
 /// "1 tab", "3 tabs".

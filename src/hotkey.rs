@@ -93,30 +93,33 @@ fn configured() -> (Result<Binding, String>, bool) {
     }
 }
 
-/// Registers the hotkey. A failure reaches the user as a `Command::Notice` only when they
-/// configured the hotkey; the default one failing (a taken key, no portal) is just logged.
+/// Registers the hotkey. A failure is logged, and also reaches the user as a `Command::Notice`
+/// when [`notifies`] says so.
 pub fn start(executor: &BackgroundExecutor, sender: Sender<Command>) {
     let (binding, explicit) = configured();
     let report = {
         let sender = sender.clone();
-        move |message: String| {
-            if explicit {
+        move |message: String, notice: bool| {
+            log::warn!("{message}");
+            if notice {
                 let _ = sender.send_blocking(Command::Notice(message));
-            } else {
-                log::warn!("{message}");
             }
         }
     };
     let binding = match binding {
         Ok(binding) => binding,
-        Err(e) => return report(format!("Quota hotkey: {e}")),
+        Err(e) => return report(format!("Quota hotkey: {e}"), explicit),
     };
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
     let trigger = binding.trigger();
     let notify = move |e: String| {
-        report(format!(
-            "Quota hotkey {trigger}: {e}. `quay quota` works without it."
-        ));
+        report(
+            format!(
+                "Quota hotkey {trigger}: {e}. Set another `quota_hotkey` in settings.json, \
+                 or run `quay quota`."
+            ),
+            notifies(explicit, wayland),
+        );
     };
     if wayland {
         executor
@@ -129,6 +132,13 @@ pub fn start(executor: &BackgroundExecutor, sender: Sender<Command>) {
     } else if let Err(e) = x11(&binding, sender) {
         notify(e);
     }
+}
+
+/// Whether a failed registration shows a notice: always for the user's own binding, and for the
+/// default one on X11, where the grab is expected to work. Many Wayland desktops lack the
+/// GlobalShortcuts portal, so that failure is expected and only logged.
+fn notifies(explicit: bool, wayland: bool) -> bool {
+    explicit || !wayland
 }
 
 async fn portal(binding: &Binding, sender: &Sender<Command>) -> Result<(), String> {
@@ -223,7 +233,10 @@ fn x11(binding: &Binding, sender: Sender<Command>) -> Result<(), String> {
         )
         .map_err(|e| err(&e))?
         .check()
-        .map_err(|e| format!("another program holds it ({e})"))?;
+        .map_err(|e| {
+            log::warn!("Quota hotkey grab: {e}");
+            "another program holds it".to_string()
+        })?;
     }
     let active = intern(&conn, b"_NET_ACTIVE_WINDOW")?;
     let pid = intern(&conn, b"_NET_WM_PID")?;
@@ -297,6 +310,14 @@ mod tests {
         let (sender, _receiver) = async_channel::unbounded();
         assert_eq!(x11(&binding, sender.clone()), Ok(()));
         assert!(x11(&binding, sender).is_err());
+    }
+
+    #[test]
+    fn a_failed_default_binding_notifies_only_on_x11() {
+        assert!(notifies(false, false));
+        assert!(!notifies(false, true));
+        assert!(notifies(true, false));
+        assert!(notifies(true, true));
     }
 
     #[test]

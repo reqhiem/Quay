@@ -177,7 +177,7 @@ impl DiffView {
                     .disabled(deleted)
                     .on_click({
                         let (files, path) = (files.clone(), path.clone());
-                        move |_, _, cx| files.update(cx, |panel, cx| panel.open(&path, cx))
+                        move |_, _, cx| files.update(cx, |panel, cx| panel.open(&path, false, cx))
                     }),
             )
             .children(discard.map(|untracked| {

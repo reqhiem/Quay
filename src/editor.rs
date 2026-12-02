@@ -417,7 +417,10 @@ impl FileView {
     }
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        // Nothing to write, but a save still keeps an editable preview tab open.
+        let clean = !self.dirty && !self.is_readonly() && matches!(self.body, Body::Text { .. });
         match self.write(false, cx) {
+            Ok(()) if clean => cx.emit(FileEvent::Saved),
             Ok(()) => {}
             Err(SaveError::Changed) => {
                 let view = cx.entity();

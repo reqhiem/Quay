@@ -233,6 +233,14 @@ mod tests {
     }
 
     #[test]
+    fn a_file_tab_should_save_without_a_preview_flag() {
+        assert_eq!(
+            serde_json::to_value(file("/w/a.rs")).unwrap(),
+            serde_json::json!({"kind": "file", "file": {"host": "Local", "path": "/w/a.rs"}})
+        );
+    }
+
+    #[test]
     fn tabs_should_survive_a_save_and_a_restore() {
         let dir = std::env::temp_dir().join(format!("quay-tabs-round-trip-{}", std::process::id()));
         let path = dir.join("tabs.json");

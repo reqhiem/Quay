@@ -19,7 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
-use crate::project::{Host, Location, Project, Worktree};
+use crate::project::{Host, Location, Project, Selection, Worktree};
 
 actions!(sidebar, [ConfirmRemove]);
 
@@ -40,7 +40,7 @@ mod view;
 
 use avatar::Avatar;
 use state::{
-    Load, LocationState, ProjectState, first_selection, host_key, location_status, tabs_phrase,
+    Load, LocationState, ProjectState, host_key, location_status, start_selection, tabs_phrase,
 };
 pub use state::{WorktreeSelected, WorktreeStatus};
 
@@ -50,6 +50,8 @@ use rename::{Rename, Renaming};
 pub struct ProjectsSidebar {
     projects: Vec<ProjectState>,
     selected: Option<Location>,
+    /// The selection saved at the last run, until the first selection of this one.
+    restore: Option<Selection>,
     /// The open "new worktree" form with the location it belongs to.
     creating: Option<(Location, Entity<NewWorktreeForm>)>,
     /// The open "add SSH location" form with the project it belongs to; `None` makes a new one.
@@ -69,15 +71,24 @@ impl ProjectsSidebar {
             focus: cx.focus_handle(),
             projects: Vec::new(),
             selected: None,
+            restore: crate::project::load_selection(),
             creating: None,
             adding_ssh: None,
             renaming: None,
             status: HashMap::new(),
         };
-        for project in projects {
-            // Saved projects start collapsed after the first.
-            let expanded = this.projects.is_empty();
-            this.push_project(project, expanded, cx);
+        // Saved projects start collapsed but the one holding the saved selection, else the first.
+        let expanded = this
+            .restore
+            .as_ref()
+            .and_then(|r| {
+                projects
+                    .iter()
+                    .position(|p| p.locations.contains(&r.location))
+            })
+            .unwrap_or(0);
+        for (i, project) in projects.into_iter().enumerate() {
+            this.push_project(project, i == expanded, cx);
         }
         this
     }
@@ -194,11 +205,30 @@ impl ProjectsSidebar {
         }
     }
 
-    /// The only writer of `selected`, so the workspace hears of every change.
+    /// The only writer of `selected`, so the workspace hears of every change and the next run
+    /// starts on it.
     fn select(&mut self, selected: Option<Location>, cx: &mut Context<Self>) {
         if self.selected != selected {
             self.renaming = None;
+            self.restore = None;
             self.selected = selected.clone();
+            let saved = selected.clone().and_then(|worktree| {
+                let owner = self
+                    .projects
+                    .iter()
+                    .flat_map(|p| &p.locations)
+                    .find(|s| s.owns(&worktree))?;
+                Some(Selection {
+                    location: owner.location.clone(),
+                    worktree,
+                })
+            });
+            cx.background_spawn(async move {
+                if let Err(err) = crate::project::save_selection(saved.as_ref()) {
+                    eprintln!("quay: can't save the selection: {err}");
+                }
+            })
+            .detach();
             cx.emit(WorktreeSelected(selected));
             cx.notify();
         }
@@ -244,8 +274,12 @@ impl ProjectsSidebar {
                         Err(e) => Load::Failed(e.clone()),
                     };
                 }
-                if this.selected.is_none() && this.find_location(&location).is_some() {
-                    let first = first_selection(&location, &result);
+                // A faster listing must not take the start selection while the saved one loads.
+                let waiting = this.restore.as_ref().is_some_and(|r| {
+                    r.location != location && this.find_location(&r.location).is_some()
+                });
+                if this.selected.is_none() && !waiting && this.find_location(&location).is_some() {
+                    let first = start_selection(this.restore.as_ref(), &location, &result);
                     this.select(first, cx);
                 }
                 cx.notify();

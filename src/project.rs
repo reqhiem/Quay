@@ -275,6 +275,23 @@ pub fn save(projects: &[Project]) -> io::Result<()> {
     save_to(&file, projects)
 }
 
+/// The selected worktree and the location that lists it, kept across restarts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Selection {
+    pub location: Location,
+    pub worktree: Location,
+}
+
+pub fn load_selection() -> Option<Selection> {
+    config_file("selected.json").and_then(|file| load_from(&file))
+}
+
+pub fn save_selection(selection: Option<&Selection>) -> io::Result<()> {
+    let file =
+        config_file("selected.json").ok_or_else(|| io::Error::other("no config directory"))?;
+    save_to(&file, &selection)
+}
+
 pub fn load_from<T: DeserializeOwned + Default>(file: &Path) -> T {
     let Ok(text) = std::fs::read_to_string(file) else {
         return T::default();
@@ -328,6 +345,22 @@ mod tests {
         std::fs::write(&file, "not json").unwrap();
         assert!(load_from::<Vec<Project>>(&file).is_empty());
         assert!(file.with_extension("json.bak").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn selection_should_round_trip_and_default_to_none() {
+        let dir = std::env::temp_dir().join(format!("quay-selected-{}", std::process::id()));
+        let file = dir.join("quay/selected.json");
+        assert_eq!(load_from::<Option<Selection>>(&file), None);
+        let selection = Selection {
+            location: at(Host::Ssh("box".into()), "~/app"),
+            worktree: at(Host::Ssh("box".into()), "/home/me/app-wt"),
+        };
+        save_to(&file, &Some(&selection)).unwrap();
+        assert_eq!(load_from::<Option<Selection>>(&file), Some(selection));
+        save_to(&file, &None::<&Selection>).unwrap();
+        assert_eq!(load_from::<Option<Selection>>(&file), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
