@@ -44,19 +44,21 @@ impl FileView {
                             ),
                     )
                 })
-                .child(
-                    Button::new("keep-mine")
-                        .icon(IconName::Check)
-                        .label("Keep mine")
-                        .outline()
-                        .xsmall()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            // Acknowledged: the disk's state is now the baseline.
-                            this.disk = found;
-                            this.stale = None;
-                            cx.notify();
-                        })),
-                ),
+                .when(matches!(self.body, Body::Text { .. }), |row| {
+                    row.child(
+                        Button::new("keep-mine")
+                            .icon(IconName::Check)
+                            .label("Keep mine")
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // Acknowledged: the disk's state is now the baseline.
+                                this.disk = found;
+                                this.stale = None;
+                                cx.notify();
+                            })),
+                    )
+                }),
         )
     }
 

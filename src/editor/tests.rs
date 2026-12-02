@@ -282,12 +282,44 @@ fn fit_should_shrink_to_the_room_but_never_enlarge() {
     assert_eq!(fit(size(px(100.), px(100.)), room), 1.);
 }
 
-#[gpui_kit::test]
-fn set_path_should_reload_a_renamed_file_as_its_new_kind(cx: &mut gpui_kit::TestAppContext) {
-    use super::{Body, FileView};
+fn image_label(
+    view: &gpui_kit::Entity<super::FileView>,
+    cx: &mut gpui_kit::TestAppContext,
+) -> Option<String> {
+    view.read_with(cx, |view, _| match &view.body {
+        super::Body::Image(viewer) => viewer.label(),
+        _ => None,
+    })
+}
+
+/// A local file tab in a test window.
+fn open_file(
+    path: &Path,
+    cx: &mut gpui_kit::TestAppContext,
+) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<super::FileView>) {
     use crate::files::FilesPanel;
     use crate::project::{Host, Location};
-    use gpui_kit::AppContext as _;
+
+    cx.update(gpui_kit::init);
+    let file = Location {
+        host: Host::Local,
+        path: path.to_owned(),
+    };
+    let root = path.parent().unwrap().to_owned();
+    let opened = cx.update(|cx| {
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            let files = cx.new(|cx| FilesPanel::new(window, cx));
+            cx.new(|cx| super::FileView::new(file, root, files, window, cx))
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+    opened
+}
+
+#[gpui_kit::test]
+fn set_path_should_reload_a_renamed_file_as_its_new_kind(cx: &mut gpui_kit::TestAppContext) {
+    use super::Body;
 
     let dir = std::env::temp_dir().join(format!("quay-rename-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -295,19 +327,7 @@ fn set_path_should_reload_a_renamed_file_as_its_new_kind(cx: &mut gpui_kit::Test
     std::fs::write(&text, "hi").unwrap();
     std::fs::write(&picture, png(3, 2)).unwrap();
 
-    cx.update(gpui_kit::init);
-    let root = dir.clone();
-    let (window, view) = cx.update(|cx| {
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            let files = cx.new(|cx| FilesPanel::new(window, cx));
-            let file = Location {
-                host: Host::Local,
-                path: text.clone(),
-            };
-            cx.new(|cx| FileView::new(file, root, files, window, cx))
-        })
-        .unwrap()
-    });
+    let (window, view) = open_file(&text, cx);
     let rename = |path: &Path, cx: &mut gpui_kit::TestAppContext| {
         cx.update_window(window, |_, window, cx| {
             view.update(cx, |view, cx| view.set_path(path.to_owned(), window, cx))
@@ -315,17 +335,35 @@ fn set_path_should_reload_a_renamed_file_as_its_new_kind(cx: &mut gpui_kit::Test
         .unwrap();
         cx.run_until_parked();
     };
-    cx.run_until_parked();
     assert!(view.read_with(cx, |view, _| matches!(view.body, Body::Text { .. })));
 
     rename(&picture, cx);
-    let label = view.read_with(cx, |view, _| match &view.body {
-        Body::Image(viewer) => viewer.label(),
-        _ => None,
-    });
-    assert!(label.is_some_and(|label| label.starts_with("3 × 2 · ")));
+    assert!(image_label(&view, cx).is_some_and(|label| label.starts_with("3 × 2 · ")));
 
     rename(&text, cx);
     assert!(view.read_with(cx, |view, _| matches!(view.body, Body::Text { .. })));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui_kit::test]
+fn check_disk_should_reload_a_rewritten_image(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("quay-reload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let picture = dir.join("a.png");
+    std::fs::write(&picture, b"half-written").unwrap();
+
+    let (window, view) = open_file(&picture, cx);
+    assert!(view.read_with(cx, |view, _| matches!(
+        &view.body,
+        super::Body::Image(viewer) if matches!(viewer.state, State::Failed(_))
+    )));
+
+    std::fs::write(&picture, png(5, 4)).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.check_disk(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(image_label(&view, cx).is_some_and(|label| label.starts_with("5 × 4 · ")));
     std::fs::remove_dir_all(dir).unwrap();
 }

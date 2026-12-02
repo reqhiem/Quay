@@ -227,6 +227,7 @@ impl FileView {
             this.update_in(cx, |this, window, cx| {
                 // Recorded on failure too: a half-written file is read again once it changes.
                 this.disk = disk;
+                this.stale = None;
                 this.replace_body(Body::Image(Viewer::new(len, picture)), window, cx);
                 cx.notify();
             })
@@ -362,10 +363,10 @@ impl FileView {
         editor
     }
 
-    /// Compares the file with the disk on every tick: a clean buffer reloads silently, one with
-    /// unsaved edits, or whose file is gone, gets the banner.
+    /// Compares the file with the disk on every tick: a clean buffer or an image reloads
+    /// silently, one with unsaved edits, or whose file is gone, gets the banner.
     fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_readonly() || !matches!(self.body, Body::Text { .. }) {
+        if self.is_readonly() || !matches!(self.body, Body::Text { .. } | Body::Image(_)) {
             return;
         }
         let now = identity(&self.file.path);
