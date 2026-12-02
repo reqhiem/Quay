@@ -103,7 +103,7 @@ pub fn start(executor: &BackgroundExecutor, sender: Sender<Command>) {
             if explicit {
                 let _ = sender.send_blocking(Command::Notice(message));
             } else {
-                eprintln!("quay: {message}");
+                log::warn!("{message}");
             }
         }
     };
