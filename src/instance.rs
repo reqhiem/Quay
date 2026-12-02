@@ -11,8 +11,12 @@ use std::time::Duration;
 pub enum Command {
     /// The activation token the sender's launcher gave it, if any.
     Focus(Option<String>),
-    /// `Some` when the sender knows whether Quay has focus, as the X11 hotkey does.
-    Quota(Option<bool>),
+    Quota {
+        /// `Some` when the sender knows whether Quay has focus, as the X11 hotkey does.
+        focused: Option<bool>,
+        /// From the sender's launcher, or from the shortcut portal.
+        token: Option<String>,
+    },
     /// Never on the wire: a failure from inside this process to show the user.
     Notice(String),
 }
@@ -21,14 +25,13 @@ impl Command {
     fn parse(line: &str) -> Option<Self> {
         let mut words = line.split_whitespace();
         let command = words.next()?;
-        // A string Wayland can't carry (a NUL, over its message size) would end gpui's connection.
-        let token = words
-            .next()
-            .filter(|token| token.len() <= 256 && token.bytes().all(|b| b.is_ascii_graphic()))
-            .map(str::to_owned);
+        let token = words.next().map(str::to_owned);
         match command {
             "focus" => Some(Self::Focus(token)),
-            "quota" => Some(Self::Quota(None)),
+            "quota" => Some(Self::Quota {
+                focused: None,
+                token,
+            }),
             _ => None,
         }
     }
@@ -144,7 +147,13 @@ mod tests {
         let (sender, receiver) = async_channel::unbounded();
         serve(listener, sender);
         assert!(matches!(receiver.recv_blocking(), Ok(Command::Focus(Some(t))) if t == "abc"));
-        assert!(matches!(receiver.recv_blocking(), Ok(Command::Quota(None))));
+        assert!(matches!(
+            receiver.recv_blocking(),
+            Ok(Command::Quota {
+                focused: None,
+                token: None
+            })
+        ));
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -167,22 +176,12 @@ mod tests {
         );
         assert!(matches!(
             Command::parse("quota\n"),
-            Some(Command::Quota(None))
+            Some(Command::Quota { token: None, .. })
         ));
         assert!(matches!(
             Command::parse("quota abc\n"),
-            Some(Command::Quota(None))
+            Some(Command::Quota { token: Some(t), .. }) if t == "abc"
         ));
-    }
-
-    #[test]
-    fn tokens_wayland_cant_carry_are_dropped() {
-        assert!(matches!(
-            Command::parse("focus a\0b\n"),
-            Some(Command::Focus(None))
-        ));
-        let long = format!("focus {}\n", "a".repeat(257));
-        assert!(matches!(Command::parse(&long), Some(Command::Focus(None))));
     }
 
     #[test]

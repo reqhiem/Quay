@@ -16,6 +16,9 @@ use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActiva
 
 /// Asks the compositor to activate `window` with `token`. Does nothing off Wayland.
 pub fn activate(window: &Window, token: &str) {
+    if !carriable(token) {
+        return;
+    }
     let surface = HasWindowHandle::window_handle(window);
     let (Ok(display), Ok(surface)) = (window.display_handle(), surface) else {
         return;
@@ -52,6 +55,11 @@ unsafe fn send(
     Ok(())
 }
 
+/// A string Wayland can't carry (a NUL, over its message size) would end gpui's connection.
+fn carriable(token: &str) -> bool {
+    token.len() <= 256 && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
 struct Globals;
 
 impl Dispatch<WlRegistry, GlobalListContents> for Globals {
@@ -67,3 +75,16 @@ impl Dispatch<WlRegistry, GlobalListContents> for Globals {
 }
 
 wayland_client::delegate_noop!(Globals: XdgActivationV1);
+
+#[cfg(test)]
+mod tests {
+    use super::carriable;
+
+    #[test]
+    fn only_short_printable_ascii_tokens_are_carried() {
+        assert!(carriable("gnome-shell/Quay/123-0-host_TIME42"));
+        assert!(!carriable("a\0b"));
+        assert!(!carriable("tökén"));
+        assert!(!carriable(&"a".repeat(257)));
+    }
+}
