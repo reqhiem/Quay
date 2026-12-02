@@ -398,10 +398,15 @@ impl FileView {
 
     /// Saves the editor's text if it changed since it was loaded or last saved. Refuses with
     /// [`SaveError::Changed`] to overwrite a file that changed on disk, unless `overwrite`.
+    /// Read-only files are never written.
     pub fn write(&mut self, overwrite: bool, cx: &mut Context<Self>) -> Result<(), SaveError> {
         let Body::Text { editor, .. } = &self.body else {
             return Ok(());
         };
+        // The path is the remote's, and a local write would create it on this machine.
+        if self.is_readonly() {
+            return Ok(());
+        }
         // A clean buffer is written only to recreate a file deleted on disk.
         if !self.dirty && identity(&self.file.path).is_some() {
             return Ok(());
