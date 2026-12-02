@@ -770,6 +770,18 @@ fn fetched_should_open_the_copy_and_keep_it_for_the_system_viewer() {
 }
 
 #[test]
+fn slots_should_hold_a_third_render_back_until_one_ends() {
+    use futures_util::FutureExt as _;
+    let slots = pdf::Slots::new(2);
+    let (first, second) = (slots.take().now_or_never(), slots.take().now_or_never());
+    let mut third = std::pin::pin!(slots.take());
+    let waits = third.as_mut().now_or_never().is_none();
+    drop(first);
+    let runs = third.now_or_never().is_some();
+    assert_eq!((second.is_some(), waits, runs), (true, true, true));
+}
+
+#[test]
 fn parse_page_should_clamp_to_the_pages_and_ignore_anything_else() {
     let parse = |text| pdf::parse_page(text, 12);
     assert_eq!(parse(" 3 "), Some(2));

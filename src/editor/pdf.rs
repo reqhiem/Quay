@@ -4,6 +4,7 @@ use std::fs;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 
+use async_channel::{Receiver, Sender};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -27,6 +28,9 @@ const SIDE: Pixels = px(40.);
 const MAX_PAGE_PIXELS: f32 = (16 << 20) as f32;
 /// The largest page the PDF format allows, in points.
 const MAX_PAGE: f32 = 14_400.;
+/// Pages rendering at once across Quay. A render can't be stopped once it starts, so a page the
+/// renderer never finishes holds a worker thread: at most this many can.
+const RENDERS: usize = 2;
 /// What a page of a malformed size shows as: US Letter.
 const LETTER: Size<f32> = Size {
     width: 612.,
@@ -333,6 +337,40 @@ impl Zoomable for Document {
 
     fn pane(&self) -> Bounds<Pixels> {
         self.pane.get()
+    }
+}
+
+/// A count of slots, each taken until its [`Slot`] drops. The app's global holds [`RENDERS`].
+#[derive(Clone)]
+pub(super) struct Slots(Sender<()>, Receiver<()>);
+
+impl Global for Slots {}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self::new(RENDERS)
+    }
+}
+
+impl Slots {
+    pub(super) fn new(count: usize) -> Self {
+        let (take, free) = async_channel::bounded(count);
+        Self(take, free)
+    }
+
+    /// Waits for a free slot.
+    pub(super) async fn take(&self) -> Slot {
+        // Both ends live in `self`, so the channel never closes.
+        let _ = self.0.send(()).await;
+        Slot(self.1.clone())
+    }
+}
+
+pub(super) struct Slot(Receiver<()>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let _ = self.0.try_recv();
     }
 }
 
@@ -678,6 +716,7 @@ impl FileView {
             keep
         });
         pages.rendering.retain(|page, _| near.contains(page));
+        let slots = cx.default_global::<Slots>().clone();
         for page in near {
             let current = pages
                 .bitmaps
@@ -686,10 +725,16 @@ impl FileView {
             if current || pages.rendering.contains_key(&page) {
                 continue;
             }
-            let pdf = pages.pdf.clone();
-            let render = cx.background_spawn(async move { render_page(&pdf, page, device) });
+            let (pdf, slots) = (pages.pdf.clone(), slots.clone());
             let task = cx.spawn_in(window, async move |this, cx| {
-                let image = render.await;
+                // Dropping the task frees a waiting slot; a running render keeps its slot.
+                let slot = slots.take().await;
+                let image = cx
+                    .background_spawn(async move {
+                        let _slot = slot;
+                        render_page(&pdf, page, device)
+                    })
+                    .await;
                 this.update_in(cx, |this, window, cx| {
                     this.rendered(
                         page,
