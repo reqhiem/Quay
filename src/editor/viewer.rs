@@ -586,6 +586,33 @@ impl FileView {
         });
     }
 
+    /// "Too large to preview", and a way to open the file outside Quay.
+    pub(super) fn too_large(
+        &self,
+        icon: IconName,
+        why: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let action = match self.file.host {
+            Host::Local => Button::new("open-outside")
+                .icon(IconName::ExternalLink)
+                .label("Open in system viewer")
+                .on_click(cx.listener(|this, _, _, cx| cx.open_with_system(&this.file.path))),
+            Host::Ssh(_) => Button::new("download")
+                .icon(IconName::Download)
+                .label("Download…")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let request = FileRequest {
+                        op: FileOp::Download,
+                        path: this.file.path.clone(),
+                        is_dir: false,
+                    };
+                    this.files.update(cx, |_, cx| cx.emit(request));
+                })),
+        };
+        empty_state(icon, "Too large to preview", why, cx).child(action.outline())
+    }
+
     pub(super) fn image_body(
         &self,
         viewer: &Viewer,
@@ -599,29 +626,7 @@ impl FileView {
                 let Host::Ssh(dest) = &self.file.host else {
                     return body.into_any_element();
                 };
-                let fraction = viewer.len.map(|len| *done as f32 / len.max(1) as f32);
-                body.child(
-                    empty_state(
-                        IconName::Loader,
-                        format!("Fetching from {dest}"),
-                        viewer
-                            .len
-                            .map(|len| progress(*done, len))
-                            .unwrap_or_default()
-                            .into(),
-                        cx,
-                    )
-                    .when_some(fraction, |state, fraction| {
-                        state.child(
-                            Progress::new("fetch")
-                                .value(fraction * 100.)
-                                .color(cx.theme().primary)
-                                .xsmall()
-                                .w(rems(12.5))
-                                .accessibility_label("Fetching the image"),
-                        )
-                    }),
-                )
+                body.child(fetching(dest, *done, viewer.len, cx))
             }
             State::Shown(picture) => {
                 let (image, natural) = (picture.image.clone(), picture.size);
@@ -676,29 +681,7 @@ impl FileView {
                     )
             }
             State::TooLarge(why) => {
-                let action = match self.file.host {
-                    Host::Local => Button::new("open-outside")
-                        .icon(IconName::ExternalLink)
-                        .label("Open in system viewer")
-                        .on_click(
-                            cx.listener(|this, _, _, cx| cx.open_with_system(&this.file.path)),
-                        ),
-                    Host::Ssh(_) => Button::new("download")
-                        .icon(IconName::Download)
-                        .label("Download…")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let request = FileRequest {
-                                op: FileOp::Download,
-                                path: this.file.path.clone(),
-                                is_dir: false,
-                            };
-                            this.files.update(cx, |_, cx| cx.emit(request));
-                        })),
-                };
-                body.child(
-                    empty_state(IconName::FileImage, "Too large to preview", why.clone(), cx)
-                        .child(action.outline()),
-                )
+                body.child(self.too_large(IconName::FileImage, why.clone(), cx))
             }
             State::Failed(why) => body.child(empty_state(
                 IconName::ImageOff,
@@ -711,8 +694,27 @@ impl FileView {
     }
 }
 
+/// "Fetching from devbox", with the bytes `done` of `len` once known.
+pub(super) fn fetching(dest: &str, done: u64, len: Option<u64>, cx: &App) -> Div {
+    let title = format!("Fetching from {dest}");
+    let description = len.map(|len| progress(done, len)).unwrap_or_default();
+    empty_state(IconName::Loader, title.clone(), description.into(), cx).when_some(
+        len,
+        |state, len| {
+            state.child(
+                Progress::new("fetch")
+                    .value(done as f32 / len.max(1) as f32 * 100.)
+                    .color(cx.theme().primary)
+                    .xsmall()
+                    .w(rems(12.5))
+                    .accessibility_label(title),
+            )
+        },
+    )
+}
+
 /// Figma's Empty state (Centered): an icon, a title, why, then any actions.
-fn empty_state(
+pub(super) fn empty_state(
     icon: IconName,
     title: impl Into<SharedString>,
     description: SharedString,
