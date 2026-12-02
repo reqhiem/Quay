@@ -90,7 +90,11 @@ pub(super) fn tabs_phrase(n: usize) -> String {
 pub(super) enum Load {
     Loading,
     Loaded(Vec<Worktree>),
-    Failed(String),
+    /// `ssh` when ssh itself failed: the host, not the folder.
+    Failed {
+        error: String,
+        ssh: bool,
+    },
 }
 
 pub(super) struct LocationState {
@@ -123,7 +127,7 @@ impl LocationState {
         match &self.worktrees {
             Load::Loading => &[],
             Load::Loaded(list) => list,
-            Load::Failed(_) => &self.known,
+            Load::Failed { .. } => &self.known,
         }
     }
 

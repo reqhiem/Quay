@@ -61,16 +61,21 @@ pub fn delete_branch(location: &Location, branch: &str) -> io::Result<()> {
 }
 
 /// Runs `git -C <location.path> <args>` locally or over ssh; stdout on success, stderr as the error.
+/// When ssh itself failed, the error holds an [`SshError`]; see [`ssh_error`].
 /// ponytail: paths go through `to_string_lossy`, so non-UTF-8 paths are mangled; `~` is not expanded remotely.
 pub(crate) fn run(location: &Location, args: &[&str]) -> io::Result<String> {
     let out = command(location, args).output()?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(io::Error::other(friendly(&String::from_utf8_lossy(
-            &out.stderr,
-        ))))
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let message = friendly(&stderr);
+    Err(
+        match (&location.host, ssh_failure(out.status.code(), &stderr)) {
+            (Host::Ssh(_), Some(failure)) => io::Error::other(SshError { failure, message }),
+            _ => io::Error::other(message),
+        },
+    )
 }
 
 /// `git -C <location.path> <args>`, locally or over ssh.
@@ -105,6 +110,51 @@ pub(crate) fn ssh(dest: &str, remote: &str) -> Command {
     let mut cmd = Command::new("ssh");
     cmd.args(SSH_OPTIONS).args(["--", dest, remote]);
     cmd
+}
+
+/// Why ssh couldn't run a command on a host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SshFailure {
+    Unreachable,
+    AuthFailed,
+    HostKey,
+}
+
+/// A failure of ssh itself, with what it printed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshError {
+    pub failure: SshFailure,
+    pub message: String,
+}
+
+impl std::fmt::Display for SshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SshError {}
+
+/// The ssh failure behind an error of [`run`], if ssh itself failed.
+pub fn ssh_error(e: &io::Error) -> Option<&SshError> {
+    e.get_ref()?.downcast_ref()
+}
+
+/// What an ssh run says about the host: `None` when ssh ran the command, whatever it returned.
+fn ssh_failure(code: Option<i32>, stderr: &str) -> Option<SshFailure> {
+    // ssh exits 255 on its own errors; any other status is the remote command's.
+    if code != Some(255) {
+        return None;
+    }
+    Some(if stderr.contains("Host key verification failed") {
+        SshFailure::HostKey
+    } else if stderr.contains("Permission denied")
+        || stderr.contains("Too many authentication failures")
+    {
+        SshFailure::AuthFailed
+    } else {
+        SshFailure::Unreachable
+    })
 }
 
 pub(crate) const NOT_A_REPO: &str = "Not a git repository";
@@ -179,6 +229,58 @@ mod tests {
 
     use super::*;
     use crate::terminal::INHERITED;
+
+    #[test]
+    fn ssh_failure_should_count_only_ssh_own_exit_status() {
+        let denied = "git@box: Permission denied (publickey).";
+        assert_eq!(ssh_failure(Some(255), denied), Some(SshFailure::AuthFailed));
+        // Remote git saying the same exits 128: the host answered.
+        assert_eq!(ssh_failure(Some(128), denied), None);
+        assert_eq!(ssh_failure(Some(0), ""), None);
+        assert_eq!(ssh_failure(None, ""), None);
+    }
+
+    #[test]
+    fn ssh_failure_should_tell_unreachable_auth_and_host_key_apart() {
+        let cases = [
+            (
+                "ssh: connect to host box port 22: Connection timed out",
+                SshFailure::Unreachable,
+            ),
+            (
+                "ssh: Could not resolve hostname quay-test.invalid: Name or service not known",
+                SshFailure::Unreachable,
+            ),
+            (
+                "No ED25519 host key is known for box and you have requested strict checking.\nHost key verification failed.",
+                SshFailure::HostKey,
+            ),
+            (
+                "Received disconnect from 10.0.0.1 port 22:2: Too many authentication failures",
+                SshFailure::AuthFailed,
+            ),
+        ];
+        for (stderr, failure) in cases {
+            assert_eq!(ssh_failure(Some(255), stderr), Some(failure), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn ssh_error_should_survive_io_error_and_keep_its_message() {
+        let e = io::Error::other(SshError {
+            failure: SshFailure::Unreachable,
+            message: "ssh: connect to host box port 22: No route to host".into(),
+        });
+        assert_eq!(
+            ssh_error(&e).map(|e| e.failure),
+            Some(SshFailure::Unreachable)
+        );
+        assert_eq!(
+            e.to_string(),
+            "ssh: connect to host box port 22: No route to host"
+        );
+        assert!(ssh_error(&io::Error::other("fatal: bad revision")).is_none());
+    }
 
     #[test]
     fn parse_should_handle_branch_detached_and_bare() {

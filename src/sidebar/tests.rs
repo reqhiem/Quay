@@ -15,6 +15,13 @@ fn worktree(path: &str) -> Worktree {
     }
 }
 
+fn failed() -> Load {
+    Load::Failed {
+        error: "down".into(),
+        ssh: true,
+    }
+}
+
 fn state(worktrees: Load) -> LocationState {
     LocationState {
         worktrees,
@@ -61,13 +68,13 @@ fn first_selection_should_skip_an_unreachable_host() {
 
 #[test]
 fn location_should_be_selectable_when_its_listing_failed() {
-    assert!(state(Load::Failed("down".into())).selectable(false, 0));
+    assert!(state(failed()).selectable(false, 0));
 }
 
 fn failed_after(known: Vec<Worktree>) -> LocationState {
     LocationState {
         known,
-        ..state(Load::Failed("down".into()))
+        ..state(failed())
     }
 }
 

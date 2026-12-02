@@ -252,10 +252,14 @@ impl ProjectsSidebar {
                 Host::Ssh(dest) => crate::project::ssh_target(dest),
                 Host::Local => None,
             };
-            (worktree::list(&listed).map_err(|e| e.to_string()), target)
+            let listing = worktree::list(&listed);
+            let ssh = listing
+                .as_ref()
+                .is_err_and(|e| worktree::ssh_error(e).is_some());
+            (listing.map_err(|e| e.to_string()), ssh, target)
         });
         cx.spawn(async move |this, cx| {
-            let (result, target) = task.await;
+            let (result, ssh, target) = task.await;
             this.update(cx, |this, cx| {
                 // Match by value: a removal meanwhile may have moved the location to another slot,
                 // or taken it away.
@@ -271,7 +275,10 @@ impl ProjectsSidebar {
                             state.known = list.clone();
                             Load::Loaded(list.clone())
                         }
-                        Err(e) => Load::Failed(e.clone()),
+                        Err(e) => Load::Failed {
+                            error: e.clone(),
+                            ssh,
+                        },
                     };
                 }
                 // A faster listing must not take the start selection while the saved one loads.

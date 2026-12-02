@@ -51,8 +51,8 @@ fn card(id: String, selected: bool, cx: &App) -> Stateful<Div> {
 enum Meta {
     Branch(String),
     Path(String),
-    /// Why the folder couldn't be listed.
-    Unreachable(String),
+    /// Why the folder couldn't be listed, and whether ssh itself failed.
+    Unreachable(String, bool),
 }
 
 struct Folder {
@@ -273,14 +273,17 @@ impl ProjectsSidebar {
             self.status.get(loc).map_or(0, |s| s.tabs),
         );
         let failed = match &state.worktrees {
-            Load::Failed(e) => Some(e.clone()),
+            Load::Failed { error, ssh } => Some((error.clone(), *ssh)),
             _ => None,
         };
         let rows = state.rows();
         let mut cards = Vec::new();
         // A failed reload keeps the last listing's cards, and the location is then one of them.
         if rows.is_empty() || own {
-            let meta = failed.map_or_else(|| Meta::Path(display_path(loc)), Meta::Unreachable);
+            let meta = failed.map_or_else(
+                || Meta::Path(display_path(loc)),
+                |(error, ssh)| Meta::Unreachable(error, ssh),
+            );
             let folder = Folder {
                 key: loc.clone(),
                 meta,
@@ -289,10 +292,10 @@ impl ProjectsSidebar {
                 remove_worktree: None,
             };
             cards.push(self.folder_card(p, l, folder, cx));
-        } else if let Some(error) = failed {
+        } else if let Some((error, ssh)) = failed {
             let id = format!("{}:{}", self.projects[p].key(), host_key(&loc.host));
             cards.push(
-                self.retry_line(id, loc, error, cx)
+                self.retry_line(id, loc, error, ssh, cx)
                     .px_2p5()
                     .into_any_element(),
             );
@@ -318,8 +321,16 @@ impl ProjectsSidebar {
         cards
     }
 
-    /// "Can't reach <host> · Retry", with the error as its tooltip.
-    fn retry_line(&self, id: String, loc: &Location, error: String, cx: &mut Context<Self>) -> Div {
+    /// "Can't reach <host> · Retry", with the error as its tooltip. A failure of ssh itself takes
+    /// the host status's warning colour; a folder that can't be listed is an error.
+    fn retry_line(
+        &self,
+        id: String,
+        loc: &Location,
+        error: String,
+        ssh: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let text = match &loc.host {
             Host::Ssh(host) => format!("Can't reach {host}"),
             Host::Local => "Can't read folder".to_owned(),
@@ -329,7 +340,11 @@ impl ProjectsSidebar {
             .gap_1()
             .h(rems(1.125))
             .text_xs()
-            .text_color(cx.theme().danger)
+            .text_color(if ssh {
+                cx.theme().warning
+            } else {
+                cx.theme().danger
+            })
             .child(Icon::new(IconName::TriangleAlert).size_3p5())
             .child(
                 h_flex()
@@ -375,7 +390,7 @@ impl ProjectsSidebar {
             host_key(&key.host),
             key.path.display()
         );
-        let unreachable = matches!(folder.meta, Meta::Unreachable(_));
+        let unreachable = matches!(folder.meta, Meta::Unreachable(..));
         let icon = if matches!(folder.meta, Meta::Branch(_)) {
             IconName::GitBranch
         } else {
@@ -385,7 +400,7 @@ impl ProjectsSidebar {
         let tip = SharedString::from(key.host.tooltip(state.target.as_deref()));
 
         let meta = match folder.meta {
-            Meta::Unreachable(error) => self.retry_line(id.clone(), loc, error, cx),
+            Meta::Unreachable(error, ssh) => self.retry_line(id.clone(), loc, error, ssh, cx),
             Meta::Branch(text) | Meta::Path(text) => h_flex()
                 .gap_1()
                 .h(rems(1.125))
