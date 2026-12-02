@@ -77,7 +77,7 @@ impl DiffView {
 
     pub fn label(&self) -> String {
         let name = self.path.rsplit('/').next().unwrap_or(&self.path);
-        let side = if self.staged { "staged" } else { "changes" };
+        let side = if self.staged { "staged" } else { "unstaged" };
         format!("{name} ({side})")
     }
 
