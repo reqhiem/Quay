@@ -383,7 +383,18 @@ fn a_flooding_pane_is_paused_then_redrawn() {
     }
     assert!(inbox.lock().drained.is_some(), "pane never paused");
     // The flood ends while paused, so its last lines exist only in tmux's copy of the screen.
-    std::thread::sleep(Duration::from_secs(2));
+    let ended = Instant::now() + Duration::from_secs(120);
+    loop {
+        let shown = server
+            .tmux()
+            .args(["capture-pane", "-p", "-t", &format!("%{lead}")])
+            .output();
+        if shown.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("END-OF-FLOOD")) {
+            break;
+        }
+        assert!(Instant::now() < ended, "the flood never ended");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let mut emulators = vec![(lead, Emulator::new(80, 24))];
     run(&client, &mut emulators, |e, _| {
         screen(e, lead).contains("END-OF-FLOOD")
