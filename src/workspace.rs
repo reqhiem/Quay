@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -97,6 +97,8 @@ pub struct Workspace {
     sets: HashMap<Location, TabSet>,
     pending: HashMap<Location, SavedSet>,
     written: Vec<SavedSet>,
+    /// Hosts whose tmux server was swept of teams no tab will attach to.
+    swept: HashSet<Host>,
     /// The worktree selected in the sidebar, whose tabs are shown; set only from its event.
     current: Option<Location>,
     next_pane: PaneId,
@@ -149,7 +151,7 @@ impl Workspace {
             this.save_tabs(cx);
             async {}
         });
-        let this = Self {
+        let mut this = Self {
             sidebar,
             files,
             sets: HashMap::new(),
@@ -158,6 +160,7 @@ impl Workspace {
                 .map(|set| (set.worktree.clone(), set.clone()))
                 .collect(),
             written,
+            swept: HashSet::new(),
             current: None,
             next_pane: 0,
             focus: cx.focus_handle(),
@@ -169,6 +172,7 @@ impl Workspace {
             _usage: Self::watch_usage(cx),
             _subscriptions: vec![refresh, select, open, diff, file_op, quit],
         };
+        this.sweep(&Host::Local);
         window.focus(&this.focus, cx);
         this
     }
@@ -218,9 +222,9 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ToggleFiles, window, cx| this.toggle_files(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &AddLocalFolder, _, cx| {
+            .on_action(cx.listener(|this, _: &AddLocalFolder, window, cx| {
                 this.sidebar
-                    .update(cx, |sidebar, cx| sidebar.add_project(cx))
+                    .update(cx, |sidebar, cx| sidebar.add_project(window, cx))
             }))
             .child(title_bar)
             .child(

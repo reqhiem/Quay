@@ -3,8 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{
+    AppContext as _, Bounds, SharedString, TestAppContext, Window, WindowBounds, WindowOptions,
+    point, px, size,
+};
 
 use super::git::{
     DirEntries, commit, diff, discard, find_command, list_dir, marks, parse_branch, parse_find,
@@ -14,7 +18,7 @@ use super::git::{
 use super::watch::{
     Inbox, Unwatched, Watches, limit_note, on_event, relevant, rewatch, start_watching, watch_tree,
 };
-use super::{Change, Kind};
+use super::{Change, FilesPanel, Kind, Load};
 use crate::project::{Host, Location};
 use crate::worktree::git_cmd;
 
@@ -1060,4 +1064,75 @@ fn source_control_round_trip_should_stage_unstage_discard_and_commit() {
     assert!(detached.detached.is_some_and(|sha| sha.len() >= 7));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn hovering_a_change_row_shows_its_actions(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (window, panel) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(320.), px(480.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    let mut panel = FilesPanel::new(window, cx);
+                    panel.state = Load::Loaded;
+                    panel.source_control = true;
+                    panel.changes = parse_status("## main\0 M a.rs\0?? b.rs\0").1;
+                    panel.selected = Some((false, "a.rs".into()));
+                    panel
+                })
+            },
+        )
+        .unwrap()
+    });
+    let shown =
+        |window: &Window, id: &'static str| window.try_find(id).is_some_and(|e| e.visible());
+    let open = |source_control: bool, cx: &mut TestAppContext| {
+        panel.update(cx, |panel, cx| {
+            panel.source_control = source_control;
+            cx.notify();
+        })
+    };
+
+    let (row_a, row_b) = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(shown(window, "stage:a.rs"));
+            assert!(!shown(window, "stage:b.rs"));
+            // b.rs is the row under the selected a.rs: rows are 1.625rem tall, 1px apart.
+            let a = window.find("stage:a.rs").bounds().center();
+            (a, point(a.x, a.y + px(27.)))
+        })
+        .unwrap();
+
+    // The list opens under a pointer resting where b.rs lands.
+    open(false, cx);
+    cx.update_window(window, |_, window, cx| {
+        window.simulate_mouse_move(row_b, cx)
+    })
+    .unwrap();
+    open(true, cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(shown(window, "stage:b.rs"));
+    })
+    .unwrap();
+
+    cx.update_window(window, |_, window, cx| {
+        window.simulate_mouse_move(row_a, cx);
+        window.render_frame(cx);
+        assert!(!shown(window, "stage:b.rs"));
+        window.simulate_mouse_move(row_b, cx);
+        window.render_frame(cx);
+        assert!(shown(window, "stage:b.rs"));
+    })
+    .unwrap();
 }

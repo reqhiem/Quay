@@ -6,4 +6,5 @@ Exec=quay
 Icon=quay
 Terminal=false
 Categories=Development;
-StartupWMClass=quay
+StartupWMClass=io.github.reqhiem.Quay
+StartupNotify=true

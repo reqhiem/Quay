@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt as _};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -56,8 +56,18 @@ fn save_local(bytes: &[u8], name: &str) -> io::Result<PathBuf> {
         .create(&dir)?;
     remove_old(&dir);
     let path = dir.join(name);
-    fs::write(&path, bytes)?;
+    write_private(&path, bytes)?;
     Ok(path)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(bytes)
 }
 
 fn remove_old(dir: &Path) {
@@ -76,10 +86,14 @@ fn remove_old(dir: &Path) {
     }
 }
 
-fn save_remote(bytes: &[u8], name: &str, dest: &str) -> io::Result<PathBuf> {
-    let script = format!(
+fn remote_script(name: &str) -> String {
+    format!(
         r#"umask 077; d="${{TMPDIR:-/tmp}}/quay-$(id -u)"; mkdir -p "$d" && find "$d" -type f -name 'paste-*' -mtime +0 -delete; cat > "$d/{name}" && printf %s "$d/{name}""#
-    );
+    )
+}
+
+fn save_remote(bytes: &[u8], name: &str, dest: &str) -> io::Result<PathBuf> {
+    let script = remote_script(name);
     let remote = format!("sh -c {}", worktree::quote(&script));
     let mut child = worktree::ssh(dest, &remote)
         .stdin(Stdio::piped())
@@ -103,8 +117,9 @@ fn save_remote(bytes: &[u8], name: &str, dest: &str) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
-    use super::{Pasted, pick};
+    use super::{Pasted, pick, remote_script, write_private};
     use gpui_kit::{ClipboardEntry, ClipboardItem, ClipboardString, Image, ImageFormat};
+    use std::os::unix::fs::PermissionsExt as _;
 
     fn image() -> ClipboardEntry {
         ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]))
@@ -131,5 +146,21 @@ mod tests {
     #[test]
     fn empty_clipboard_pastes_nothing() {
         assert!(pick(&item(vec![])).is_none());
+    }
+
+    #[test]
+    fn local_file_is_owner_only() {
+        let path = std::env::temp_dir().join(format!("quay-paste-mode-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        write_private(&path, &[1, 2, 3]).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn remote_script_sets_umask_before_writing() {
+        let script = remote_script("paste-1.png");
+        assert!(script.find("umask 077").unwrap() < script.find("cat >").unwrap());
     }
 }

@@ -9,9 +9,10 @@ use gpui_kit::{AppContext as _, WindowOptions, WindowingRequest};
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
 use gpui_kit::{px, size};
 
-use super::{Metrics, Status, TeamsView, plan};
+use super::{Metrics, Status, TeamsView, end, end_if_lead_exited, plan, prefix, stale, sweep};
+use crate::project::Host;
 use crate::terminal::TerminalEvent;
-use crate::tmux::{Layout, PaneId, Rect};
+use crate::tmux::{ControlClient, Layout, PaneId, Rect};
 
 /// Whether every container's children tile it as tmux needs: side by side (or stacked) with
 /// 1-cell borders, each as tall (or wide) as the container.
@@ -281,7 +282,7 @@ fn team_follows_a_bell_and_an_exit() {
             })
             .detach();
             cx.spawn(async move |cx| {
-                for _ in 0..400 {
+                for tick in 0..400 {
                     cx.background_executor()
                         .timer(Duration::from_millis(50))
                         .await;
@@ -296,10 +297,11 @@ fn team_follows_a_bell_and_an_exit() {
                                 (i.exit, waiting)
                             })
                             .collect();
-                        (state.len() == 3 && state[1].1 && state[2].0.is_some()).then_some(state)
+                        let exited = state.len() == 3 && (state[2].0.is_some() || tick == 399);
+                        (exited && state[1].1).then_some(state)
                     });
                     if let Some(state) = state {
-                        unreaped_in.set(state[2].0 == Some(None) && has_unreaped_pane(&name));
+                        unreaped_in.set(state[2].0.is_none() && has_unreaped_pane(&name));
                         *shown.borrow_mut() = state;
                         break;
                     }
@@ -308,16 +310,13 @@ fn team_follows_a_bell_and_an_exit() {
             })
             .detach();
         });
-    let code = if unreaped.get() {
-        eprintln!("tmux hasn't reaped the dead pane (#98); not checking its code");
+    let exit = if unreaped.get() {
+        eprintln!("tmux hasn't reaped the dead pane; it hasn't exited yet");
         None
     } else {
-        Some(3)
+        Some(Some(3))
     };
-    assert_eq!(
-        *seen.borrow(),
-        [(None, false), (None, true), (Some(code), false)]
-    );
+    assert_eq!(*seen.borrow(), [(None, false), (None, true), (exit, false)]);
     assert!(told.get(), "the team notified once a teammate needed input");
 }
 
@@ -333,6 +332,8 @@ fn assert_dead_teammate_keeps_its_output(script: &str) {
     ));
     let seen: Rc<RefCell<Option<(String, bool)>>> = Rc::default();
     let shown = Rc::clone(&seen);
+    let unreaped: Rc<Cell<bool>> = Rc::default();
+    let unreaped_in = Rc::clone(&unreaped);
     let name = server.name.clone();
     gpui_kit::application()
         .with_windowing(WindowingRequest::Headless)
@@ -375,11 +376,18 @@ fn assert_dead_teammate_keeps_its_output(script: &str) {
                         break;
                     }
                 }
+                if shown.borrow().is_none() {
+                    unreaped_in.set(has_unreaped_pane(&name));
+                }
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
-    let (text, lost) = seen.take().expect("teammate died");
+    let Some((text, lost)) = seen.take() else {
+        assert!(unreaped.get(), "teammate never died");
+        eprintln!("tmux hasn't reaped the dead teammate; not checking its output");
+        return;
+    };
     if lost {
         eprintln!("tmux itself lost the output; not checking for it");
     } else {
@@ -465,28 +473,28 @@ fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
             })
             .expect("headless window");
             cx.subscribe(&team, move |team, TerminalEvent::Exited(code), cx| {
-                unreaped_in.set(code.is_none() && has_unreaped_pane(&name));
                 log.set(Some((*code, team.read(cx).live_panes())));
                 cx.quit();
             })
             .detach();
             // Generous: the test quits as soon as the exit arrives, and a loaded machine
             // can take several seconds to notice the dead pane.
-            cx.spawn(async |cx| {
+            cx.spawn(async move |cx| {
                 cx.background_executor()
                     .timer(Duration::from_secs(15))
                     .await;
+                unreaped_in.set(has_unreaped_pane(&name));
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
-    let code = if unreaped.get() {
-        eprintln!("tmux hasn't reaped the dead pane (#98); not checking its code");
+    let exit = if unreaped.get() {
+        eprintln!("tmux hasn't reaped the dead lead; the team hasn't exited");
         None
     } else {
-        Some(3)
+        Some((Some(3), 0))
     };
-    assert_eq!(seen.get(), Some((code, 0)));
+    assert_eq!(seen.get(), exit);
 }
 
 /// Runs a team whose first client ends at once, as on a tmux server that dies under it, with
@@ -539,4 +547,152 @@ fn team_whose_client_ends_at_once_starts_again() {
 fn team_starts_again_only_once() {
     let _app = crate::terminal::tests::one_app_at_a_time();
     assert_eq!(respawned(Command::new("true")), (vec![None], 0));
+}
+
+#[test]
+fn stale_should_pick_our_unshown_sessions_that_no_tab_keeps_or_whose_lead_died() {
+    let listed = "0 0 quay-k-closed\n\
+                  0 0 quay-k-saved\n0 0 quay-k-saved\n\
+                  0 1 quay-k-dead\n0 0 quay-k-dead\n\
+                  0 0 quay-k-mate\n0 1 quay-k-mate\n\
+                  1 0 quay-k-shown\n\
+                  0 0 quay-other-closed\n\
+                  0 0 my session";
+    let keep = ["quay-k-saved", "quay-k-dead", "quay-k-mate"].map(String::from);
+    assert_eq!(
+        stale(listed, "quay-k-", &keep),
+        ["quay-k-closed", "quay-k-dead"]
+    );
+}
+
+#[test]
+fn sweep_should_end_only_the_sessions_no_tab_will_attach_to() {
+    let Some(server) = Server::new("sweep") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let ours = |name: &str| format!("{}{name}", prefix());
+    let _ = server.run(&["set-option", "-gw", "remain-on-exit", "on"]);
+    for (name, program) in [
+        (ours("closed"), "exec sleep 30"),
+        (ours("saved"), "exec sleep 30"),
+        (ours("dead"), "exit 3"),
+        ("other".into(), "exec sleep 30"),
+    ] {
+        let _ = server.run(&["new-session", "-d", "-s", &name, program]);
+    }
+    let mut shown = Command::new("tmux");
+    shown
+        .args([
+            "-L",
+            &server.name,
+            "-f",
+            "/dev/null",
+            "-C",
+            "new-session",
+            "-A",
+        ])
+        .args(["-s", &ours("shown"), "--", "sleep", "30"]);
+    let shown = ControlClient::spawn(shown).expect("control client");
+    let sessions = || {
+        let out = server.run(&["list-sessions", "-F", "#{session_name}"]);
+        let mut names: Vec<String> = out.map_or_else(
+            |_| Vec::new(),
+            |o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(String::from)
+                    .collect()
+            },
+        );
+        names.sort();
+        names
+    };
+    let dead = ours("dead");
+    let lead_died = || {
+        let lead = server.run(&[
+            "list-panes",
+            "-t",
+            &format!("={dead}"),
+            "-F",
+            "#{pane_dead}",
+        ]);
+        lead.is_ok_and(|o| o.stdout.starts_with(b"1"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sessions().contains(&ours("shown")) || !lead_died() {
+        assert!(std::time::Instant::now() < deadline, "{:?}", sessions());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    sweep(&Host::Local, &server.name, &[ours("saved"), ours("dead")]);
+    let mut kept = vec!["keep".into(), "other".into(), ours("saved"), ours("shown")];
+    kept.sort();
+    assert_eq!(sessions(), kept);
+
+    // Closing a tab ends its team by name, whether a client still shows it or not.
+    for name in [ours("saved"), ours("shown")] {
+        end(&Host::Local, &server.name, &name).join().unwrap();
+    }
+    assert_eq!(sessions(), ["keep", "other"]);
+    drop(shown);
+}
+
+#[test]
+fn a_client_should_start_a_team_whose_lead_exited_again_and_attach_to_a_live_one() {
+    let Some(server) = Server::new("revive") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let _ = server.run(&["set-option", "-gw", "remain-on-exit", "on"]);
+    for (name, program) in [("dead", "exit 3"), ("live", "exec sleep 30")] {
+        let _ = server.run(&["new-session", "-d", "-s", name, program]);
+    }
+    // Attached, the lead's id, dead.
+    let lead = |name: &str| {
+        let target = format!("={name}");
+        let format = "#{session_attached} #{pane_id} #{pane_dead}";
+        let out = server.run(&["list-panes", "-s", "-t", &target, "-F", format]);
+        let out = out.map_or_else(
+            |_| String::new(),
+            |o| String::from_utf8_lossy(&o.stdout).into(),
+        );
+        out.lines().next().unwrap_or_default().to_owned()
+    };
+    let wait = |done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} / {}",
+                lead("dead"),
+                lead("live")
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&|| lead("dead").ends_with(" 1"));
+    let live = lead("live");
+
+    let attach = |name: &str| {
+        let mut command = Command::new("sh");
+        let revive = format!("{}; exec \"$@\"", end_if_lead_exited(&server.name, name));
+        command.args([
+            "-c",
+            &revive,
+            "sh",
+            "tmux",
+            "-L",
+            &server.name,
+            "-f",
+            "/dev/null",
+        ]);
+        command.args(["-C", "new-session", "-A", "-s", name, "--", "sleep", "30"]);
+        ControlClient::spawn(command).expect("control client")
+    };
+    let clients = [attach("dead"), attach("live")];
+    wait(&|| lead("dead").starts_with("1 ") && lead("dead").ends_with(" 0"));
+    wait(&|| lead("live").starts_with("1 "));
+    assert_eq!(lead("live")[1..], live[1..]);
+    drop(clients);
 }

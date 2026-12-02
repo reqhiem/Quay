@@ -1,6 +1,6 @@
 [package]
 name = "quay"
-version = "0.4.4"
+version = "0.4.6"
 edition = "2024"
 rust-version = "1.100"
 description = "Rust-native ADE for running CLI coding agents side by side"
@@ -14,7 +14,7 @@ depends = "$auto, libvulkan1 | libegl1"
 recommends = "tmux, libwayland-client0, libwayland-egl1"
 assets = [
     ["target/release/quay", "usr/bin/", "755"],
-    ["assets/quay.desktop", "usr/share/applications/", "644"],
+    ["assets/io.github.reqhiem.Quay.desktop", "usr/share/applications/", "644"],
     ["assets/icons/app/quay.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
     ["assets/icons/app/quay-256.png", "usr/share/icons/hicolor/256x256/apps/quay.png", "644"],
 ]
@@ -28,10 +28,18 @@ gpui-kit = { version = "0.11", features = ["syntect"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 notify = "8"
+raw-window-handle = "0.6"
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 signal-hook = "0.4"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 x11rb = "0.13"
+
+[dev-dependencies]
+gpui-kit = { version = "0.11", features = ["syntect", "test-support"] }
 
 [profile.release]
 opt-level = "s"

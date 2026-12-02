@@ -1,3 +1,4 @@
+mod activation;
 mod agent;
 mod assets;
 mod clipboard_image;
@@ -32,7 +33,14 @@ use signal_hook::low_level::emulate_default_handler;
 use instance::Command;
 use workspace::Workspace;
 
+/// gpui's `app_id` (`WM_CLASS` on X11), the desktop file's name, and Quay's id at the portals,
+/// which take only reverse-DNS ids.
+const APP_ID: &str = "io.github.reqhiem.Quay";
+
 fn main() {
+    // The launcher's startup id is spent on Quay; a program Quay opens must not reuse it.
+    // SAFETY: no other thread runs yet.
+    unsafe { std::env::remove_var("DESKTOP_STARTUP_ID") };
     let path = instance::socket_path();
     let listener = match instance::claim(&path, &instance::request_line()) {
         Ok(Some(listener)) => Some(listener),
@@ -50,9 +58,8 @@ fn main() {
         preferences::init(cx);
         workspace::init(cx);
         let options = WindowOptions {
-            // Matches StartupWMClass in quay.desktop so docks show the app icon.
-            app_id: Some("quay".into()),
-            // X11 only: Wayland takes the icon from the installed quay.desktop.
+            app_id: Some(APP_ID.into()),
+            // X11 only: Wayland takes the icon from the installed desktop file.
             icon: image::load_from_memory(include_bytes!("../assets/icons/app/quay-128.png"))
                 .ok()
                 .map(|icon| std::sync::Arc::new(icon.into_rgba8())),
@@ -78,6 +85,7 @@ fn main() {
             .detach();
         }
         cx.on_app_quit(|_| {
+            quota::kill_running();
             crash_log::quit();
             async {}
         })
@@ -101,11 +109,15 @@ fn main() {
         cx.spawn(async move |cx| {
             while let Ok(command) = requests.recv().await {
                 let _ = window.update(cx, |_, window, cx| match command {
-                    // ponytail: gpui can't use a Wayland activation token, so GNOME may show
-                    // "Quay is ready" instead of raising the window.
-                    Command::Focus => window.activate_window(),
-                    Command::Quota(focused) => workspace.update(cx, |workspace, cx| {
-                        workspace.toggle_quota(focused, window, cx)
+                    Command::Focus(token) => {
+                        if let Some(token) = token {
+                            activation::activate(window, &token);
+                        }
+                        // Without a valid token, GNOME shows "Quay is ready" instead of raising.
+                        window.activate_window();
+                    }
+                    Command::Quota { focused, token } => workspace.update(cx, |workspace, cx| {
+                        workspace.toggle_quota(focused, token, window, cx)
                     }),
                     Command::Notice(message) => {
                         window.push_notification(Notification::error(message), cx)
@@ -125,6 +137,7 @@ fn quit_signals() -> async_channel::Receiver<()> {
             std::thread::spawn(move || {
                 for (n, signal) in signals.forever().enumerate() {
                     if n > 0 || sender.send_blocking(()).is_err() {
+                        quota::kill_running();
                         let _ = emulate_default_handler(signal);
                     }
                 }
@@ -139,6 +152,23 @@ fn quit_signals() -> async_channel::Receiver<()> {
 mod tests {
     use signal_hook::consts::SIGTERM;
     use signal_hook::low_level::raise;
+
+    #[test]
+    fn the_app_id_is_valid_for_the_portals() {
+        assert!(super::APP_ID.parse::<ashpd::AppID>().is_ok());
+    }
+
+    #[test]
+    fn the_desktop_file_is_named_and_classed_after_the_app_id() {
+        let id = super::APP_ID;
+        let file = format!("{}/assets/{id}.desktop", env!("CARGO_MANIFEST_DIR"));
+        let entry = std::fs::read_to_string(file).unwrap();
+        assert!(
+            entry
+                .lines()
+                .any(|line| line == format!("StartupWMClass={id}"))
+        );
+    }
 
     #[test]
     fn the_first_signal_asks_to_quit() {

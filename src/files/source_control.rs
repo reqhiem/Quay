@@ -324,6 +324,7 @@ impl FilesPanel {
                 .id(label)
                 .role(Role::Tab)
                 .aria_label(label)
+                .flex_1()
                 .min_w_0()
                 .justify_center()
                 .gap_1p5()
@@ -366,24 +367,25 @@ impl FilesPanel {
                 this.source_control ^= true;
                 cx.notify();
             }))
-            .child(segment("Files", IconName::Folder, !self.source_control, false).flex_none())
+            .child(segment(
+                "Files",
+                IconName::Folder,
+                !self.source_control,
+                false,
+            ))
             .child(
-                segment(
-                    "Source control",
-                    IconName::GitBranch,
-                    self.source_control,
-                    true,
-                )
-                .flex_1()
-                .when(count > 0, |s| {
-                    s.child(
-                        div()
-                            .flex_shrink_0()
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(gpui_kit::rgb(theme::palette().text_subtle))
-                            .child(count.to_string()),
-                    )
-                }),
+                segment("Changes", IconName::GitBranch, self.source_control, true).when(
+                    count > 0,
+                    |s| {
+                        s.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(gpui_kit::rgb(theme::palette().text_subtle))
+                                .child(count.to_string()),
+                        )
+                    },
+                ),
             )
     }
 
@@ -452,7 +454,7 @@ impl FilesPanel {
         let (title, icon, tip) = if staged {
             ("Staged", IconName::Minus, "Unstage all")
         } else {
-            ("Changes", IconName::Plus, "Stage all")
+            ("Unstaged", IconName::Plus, "Stage all")
         };
         h_flex()
             .id(title)
@@ -521,6 +523,8 @@ impl FilesPanel {
         let (letter, kind) = change.side(staged);
         let stat = change.stat[usize::from(!staged)].map(stat_label);
         let read_only = self.read_only();
+        let row = (staged, path.clone());
+        let show_actions = !read_only && (selected || self.hovered.as_ref() == Some(&row));
         let can_discard = !staged && change.kind != Kind::Conflict;
         let untracked = change.kind == Kind::Untracked;
         let action = |id: &'static str, icon: IconName, tip: &'static str| {
@@ -576,7 +580,6 @@ impl FilesPanel {
                 "{}:{path}",
                 if staged { "staged" } else { "change" }
             )))
-            .group("change-row")
             .role(Role::ListItem)
             .aria_label(change.path.clone())
             .aria_selected(selected)
@@ -596,6 +599,14 @@ impl FilesPanel {
                     row.hover(move |s| s.bg(hover))
                 }
             })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hovered = Some(row.clone());
+                } else if this.hovered.as_ref() == Some(&row) {
+                    this.hovered = None;
+                }
+                cx.notify();
+            }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.list_focus, cx);
                 this.open_diff(staged, open.clone(), cx);
@@ -623,23 +634,16 @@ impl FilesPanel {
                     .truncate()
                     .child(change.path.clone()),
             )
-            .when(read_only || !selected, |row| {
+            .when(!show_actions, |row| {
                 row.children(stat.map(|stat| {
                     div()
                         .flex_shrink_0()
                         .font_family(mono)
                         .text_color(theme.muted_foreground)
-                        .when(!read_only, |s| s.group_hover("change-row", |s| s.hidden()))
                         .child(stat)
                 }))
             })
-            .when(!read_only, |row| {
-                row.child(if selected {
-                    actions
-                } else {
-                    actions.hidden().group_hover("change-row", |s| s.flex())
-                })
-            })
+            .when(show_actions, |row| row.child(actions))
     }
 
     fn commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

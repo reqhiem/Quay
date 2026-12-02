@@ -33,6 +33,8 @@ pub(super) struct Pane {
     pub(super) tracker: Option<Arc<Mutex<Tracker>>>,
     /// Token use as last read; for a team, the lead's.
     pub(super) usage: Option<Usage>,
+    /// The team's tmux session, saved from the start so a restored tab attaches to it.
+    pub(super) tmux: Option<String>,
     pub(super) _subscriptions: Vec<Subscription>,
 }
 
@@ -54,7 +56,15 @@ impl Pane {
         SavedPane {
             agent: self.launch.agent,
             session,
+            tmux: self.tmux.clone(),
             yolo: self.launch.yolo,
+        }
+    }
+
+    /// Ends the pane's team, if it holds one, which quitting Quay would leave running.
+    pub(super) fn end(&self) {
+        if let Some(session) = &self.tmux {
+            teams::end(&self.launch.location.host, "quay", session);
         }
     }
 
@@ -98,33 +108,37 @@ impl Pane {
 }
 
 impl Workspace {
-    /// Starts `launch` in a new terminal for pane `id`.
+    /// Starts `launch` in a new terminal for pane `id`, or picks up what `saved` ran.
     pub(super) fn new_pane(
         &mut self,
         id: PaneId,
         launch: Launch,
-        resume: Option<String>,
+        saved: Option<SavedPane>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Pane {
-        let resumed = resume.and_then(|id| Tracker::resume(&launch, &id));
-        let resuming = resumed.is_some();
+        let (resume, mut tmux) = saved.map_or((None, None), |saved| (saved.session, saved.tmux));
         // A fresh id each new start: Claude refuses one it already has a log for.
-        let tracker = resumed.or_else(|| Tracker::new(&launch));
-        let session = tracker.as_ref().and_then(Tracker::session_id).map(|id| {
-            if resuming {
+        let tracker = resume
+            .and_then(|id| Tracker::resume(&launch, &id))
+            .or_else(|| Tracker::new(&launch));
+        let session = tracker.as_ref().and_then(|tracker| {
+            let id = tracker.session_id()?;
+            Some(if tracker.logged() {
                 Session::Resume(id)
             } else {
                 Session::Start(id)
-            }
+            })
         });
         // The view takes focus itself on creation.
         let view = match launch.agent {
             // ponytail: a remote team needs tmux 3.2+ on the host and isn't checked for it.
             Agent::ClaudeTeams => {
-                let command = teams::command(&launch, session);
-                let again = teams::command(&launch, session);
                 let host = launch.location.host.clone();
+                self.sweep(&host);
+                let name = tmux.get_or_insert_with(teams::session_name);
+                let command = teams::command(&launch, name, session);
+                let again = teams::command(&launch, name, session);
                 PaneView::Team(cx.new(|cx| {
                     TeamsView::new(command, window, cx)
                         .with_respawn(again)
@@ -187,7 +201,25 @@ impl Workspace {
             exited: None,
             tracker: tracker.map(|t| Arc::new(Mutex::new(t))),
             usage: None,
+            tmux,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Ends the teams `host` runs that no saved tab will attach to, once a run: locally before
+    /// any tab is restored, so none resumes a lead still running there; over SSH off the main
+    /// thread, once Quay connects there to start a team.
+    pub(super) fn sweep(&mut self, host: &Host) {
+        if !self.swept.insert(host.clone()) {
+            return;
+        }
+        let keep = saved::teams(&self.written, host);
+        match host {
+            Host::Local => teams::sweep(host, "quay", &keep),
+            Host::Ssh(_) => {
+                let host = host.clone();
+                std::thread::spawn(move || teams::sweep(&host, "quay", &keep));
+            }
         }
     }
 
@@ -275,7 +307,9 @@ impl Workspace {
             .filter_map(Tab::panes_mut)
             .find(|t| t.panes.contains_key(&id))
         {
-            tab.panes.insert(id, shell);
+            if let Some(old) = tab.panes.insert(id, shell) {
+                old.end();
+            }
             // Splits are always shells, so the agent that named the tab is gone.
             tab.agent = Agent::Shell;
         }
@@ -291,7 +325,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Runs an exited pane of the active tab again, in place.
+    /// Runs an exited pane of the active tab again, in place: a team as on restore, attached to
+    /// its session if it still runs (a dropped ssh), other agents fresh.
     pub(super) fn restart_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(old) = self
             .active_tab_mut()
@@ -300,11 +335,13 @@ impl Workspace {
         else {
             return;
         };
-        let pane = self.new_pane(id, old.launch, None, window, cx);
+        let saved = old.tmux.is_some().then(|| old.saved());
+        let pane = self.new_pane(id, old.launch, saved, window, cx);
         if let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) {
             tab.panes.insert(id, pane);
         }
         self.sync_sidebar(cx);
+        self.save_tabs(cx);
         cx.notify();
     }
 

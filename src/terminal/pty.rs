@@ -36,15 +36,16 @@ pub fn shell() -> String {
 
 /// Quay may run inside tmux, Claude Code or a git hook: a stray tmux command in a child must not
 /// reach that session, an agent started here must not think it is nested in another one, and
-/// git must not act on the repository Quay was launched from. Only Claude's session markers go;
-/// users set CLAUDE_CODE_* config variables globally. The git variables are the output of
-/// `git rev-parse --local-env-vars`.
-pub(crate) const INHERITED: [&str; 20] = [
+/// git must not act on the repository Quay was launched from. Only Claude's and a Teams lead's
+/// session markers go; users set CLAUDE_CODE_* config variables globally. The git variables are
+/// the output of `git rev-parse --local-env-vars`.
+pub(crate) const INHERITED: [&str; 21] = [
     "TMUX",
     "TMUX_PANE",
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_ENTRYPOINT",
+    "QUAY_TEAM_LEAD",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",

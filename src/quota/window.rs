@@ -76,19 +76,27 @@ fn height(quota: &QuotaSummary) -> Pixels {
     px((160 + 24 * rows).min(720) as f32)
 }
 
-/// Opens the card centred where the platform allows (X11; Wayland compositors place it).
-pub fn open_window(quota: Entity<QuotaSummary>, cx: &mut App) -> Result<AnyWindowHandle, String> {
+/// Opens the card centred where the platform allows (X11; Wayland compositors place it). On
+/// Wayland the window takes focus only with an activation `token`.
+pub fn open_window(
+    quota: Entity<QuotaSummary>,
+    token: Option<String>,
+    cx: &mut App,
+) -> Result<AnyWindowHandle, String> {
     let size = size(px(340.), height(quota.read(cx)));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
         titlebar: None,
-        app_id: Some("quay".into()),
+        app_id: Some(crate::APP_ID.into()),
         is_resizable: false,
         is_minimizable: false,
         window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {
+        if let Some(token) = token {
+            crate::activation::activate(window, &token);
+        }
         cx.new(|cx| QuotaWindow::new(quota, window, cx))
     })
     .map(|(window, _)| window)

@@ -1,5 +1,6 @@
 //! Single instance: the first Quay listens on a Unix socket, later ones hand it a request and exit.
-//! One request per line, the command name; unknown commands are ignored.
+//! One request per line: the command name, then the sender's XDG activation token if it has one.
+//! Unknown commands are ignored.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt as _;
@@ -8,28 +9,50 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub enum Command {
-    Focus,
-    /// `Some` when the sender knows whether Quay has focus, as the X11 hotkey does.
-    Quota(Option<bool>),
+    /// The activation token the sender's launcher gave it, if any.
+    Focus(Option<String>),
+    Quota {
+        /// `Some` when the sender knows whether Quay has focus, as the X11 hotkey does.
+        focused: Option<bool>,
+        /// From the sender's launcher, or from the shortcut portal.
+        token: Option<String>,
+    },
     /// Never on the wire: a failure from inside this process to show the user.
     Notice(String),
 }
 
 impl Command {
     fn parse(line: &str) -> Option<Self> {
-        match line.trim() {
-            "focus" => Some(Self::Focus),
-            "quota" => Some(Self::Quota(None)),
+        let mut words = line.split_whitespace();
+        let command = words.next()?;
+        let token = words.next().map(str::to_owned);
+        match command {
+            "focus" => Some(Self::Focus(token)),
+            "quota" => Some(Self::Quota {
+                focused: None,
+                token,
+            }),
             _ => None,
         }
     }
 }
 
-/// The request line for what this process was started with: `quay quota` or plain `quay`.
+/// The request line for what this process was started with, `quay quota` or plain `quay`, and
+/// the activation token its launcher gave it.
 pub fn request_line() -> String {
-    match std::env::args().nth(1).as_deref() {
-        Some("quota") => "quota\n".into(),
-        _ => "focus\n".into(),
+    let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    line(std::env::args().nth(1).as_deref(), token.as_deref())
+}
+
+fn line(argument: Option<&str>, token: Option<&str>) -> String {
+    let command = if argument == Some("quota") {
+        "quota"
+    } else {
+        "focus"
+    };
+    match token.filter(|token| !token.is_empty()) {
+        Some(token) => format!("{command} {token}\n"),
+        None => format!("{command}\n"),
     }
 }
 
@@ -119,13 +142,46 @@ mod tests {
     fn second_instance_reaches_the_first() {
         let path = socket("live");
         let listener = claim(&path, "focus\n").unwrap().unwrap();
-        assert!(claim(&path, "focus\n").unwrap().is_none());
+        assert!(claim(&path, "focus abc\n").unwrap().is_none());
         assert!(claim(&path, "quota\n").unwrap().is_none());
         let (sender, receiver) = async_channel::unbounded();
         serve(listener, sender);
-        assert!(matches!(receiver.recv_blocking(), Ok(Command::Focus)));
-        assert!(matches!(receiver.recv_blocking(), Ok(Command::Quota(None))));
+        assert!(matches!(receiver.recv_blocking(), Ok(Command::Focus(Some(t))) if t == "abc"));
+        assert!(matches!(
+            receiver.recv_blocking(),
+            Ok(Command::Quota {
+                focused: None,
+                token: None
+            })
+        ));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_request_line_carries_the_launchers_token() {
+        assert_eq!(line(None, Some("abc")), "focus abc\n");
+        assert_eq!(line(Some("quota"), Some("abc")), "quota abc\n");
+        assert_eq!(line(Some("quota"), None), "quota\n");
+        assert_eq!(line(None, Some("")), "focus\n");
+    }
+
+    #[test]
+    fn commands_parse_with_and_without_a_token() {
+        assert!(matches!(
+            Command::parse("focus\n"),
+            Some(Command::Focus(None))
+        ));
+        assert!(
+            matches!(Command::parse("focus a/b_TIME1\n"), Some(Command::Focus(Some(t))) if t == "a/b_TIME1")
+        );
+        assert!(matches!(
+            Command::parse("quota\n"),
+            Some(Command::Quota { token: None, .. })
+        ));
+        assert!(matches!(
+            Command::parse("quota abc\n"),
+            Some(Command::Quota { token: Some(t), .. }) if t == "abc"
+        ));
     }
 
     #[test]

@@ -41,7 +41,7 @@ pub struct PaneInfo {
     pub name: String,
     /// A Claude Code hook said the pane waits on the user, who hasn't typed in it since.
     pub asks: bool,
-    /// `Some` once the program exited, with its exit code unless a signal killed it.
+    /// `Some` once tmux knows how the program ended: its exit code, or `None` for a signal.
     pub exit: Option<Option<i32>>,
 }
 
@@ -56,7 +56,13 @@ pub enum Change {
     Exit,
 }
 
-const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{history_size} #{history_limit} #{@quay_state} #{pane_title}\t#{pane_start_command}'";
+/// True on tmux older than 3.5, whose sessions end with their client as before: after a client
+/// dies with output pending (a crash mid-flood), tmux 3.4 can segfault the whole server when the
+/// next client connects (see `TeamsView`).
+/// shortcut: compares strings, so a 3.10 counts as older; compare numbers once tmux gets there.
+const BEFORE_3_5: &str = "#{<:#{version},3.5}";
+
+const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{@quay_state} #{pane_title}\t#{pane_start_command}'";
 
 /// What a pane's header calls it: the `--agent-name` Claude Code started it with, else its title
 /// minus the status glyph Claude puts in front.
@@ -115,13 +121,14 @@ struct Shared {
 
 /// One `tmux -C` client on plain pipes, the only client of its session. Pane output goes to
 /// per-pane inboxes, read by `TerminalView`s; layouts and pane lists come from [`changes`].
-/// Dropping it ends the session.
+/// Dropping it leaves the session running for the next client from tmux 3.5, and ends it before.
 ///
 /// [`changes`]: ControlClient::changes
 pub struct ControlClient(Arc<Shared>);
 
 impl ControlClient {
-    /// Starts `command`, a tmux invocation ending in `-C new-session ...`.
+    /// Starts `command`, a tmux invocation ending in `-C new-session ...`, which may attach to a
+    /// session an earlier client left running.
     pub fn spawn(mut command: Command) -> io::Result<Self> {
         let mut child = without_inherited_env(&mut command)
             .stdin(Stdio::piped())
@@ -148,17 +155,21 @@ impl ControlClient {
         });
         let reader = Arc::clone(&shared);
         std::thread::spawn(move || reader.read(stdout, child));
-        // Ends the session with its last client, so a Quay that quits or dies doesn't leave a team
-        // running. After a client dies with output pending (a crash mid-flood), tmux 3.4 can
-        // segfault the whole server when the next client connects: see `TeamsView`.
-        shared.send("set-option destroy-unattached on");
+        // A team outlives a Quay that quits or dies, for the next one to attach to. Not
+        // `if-shell`: the command it picks replies on its own, out of step with `asked`.
+        shared.send(&format!(
+            "set-option -F destroy-unattached '#{{?{BEFORE_3_5},on,off}}'"
+        ));
         // tmux pauses a pane this far behind instead of buffering its output without bound.
         shared.send("refresh-client -f pause-after=5");
         // A pane that exits stays, dead, so its exit code can show; closing it is up to the user.
         shared.send("set-option -w remain-on-exit on");
-        // A notification whenever a pane's title or hook state changes or it dies. Per pane
-        // (`%*`): tmux 3.5 evaluates a `#{P:...}` loop in a session subscription to nothing.
-        shared.send("refresh-client -B 'panes:%*:#{pane_title}#{pane_dead}#{@quay_state}'");
+        // A notification whenever a pane's title or hook state changes, it dies, or tmux learns
+        // how: under load that can come after it died. Per pane (`%*`): tmux 3.5 evaluates a
+        // `#{P:...}` loop in a session subscription to nothing.
+        shared.send(
+            "refresh-client -B 'panes:%*:#{pane_title}#{pane_dead}#{pane_dead_status}#{pane_dead_signal}#{@quay_state}'",
+        );
         // The first pane may never see a %layout-change, and pane ids are server-wide.
         shared.ask("display-message -p '#{window_layout}'", Ask::Layout);
         Ok(Self(shared))
@@ -219,7 +230,8 @@ impl ControlClient {
 
 impl Drop for ControlClient {
     fn drop(&mut self) {
-        self.0.send("kill-session");
+        self.0
+            .send(&format!("if-shell -F '{BEFORE_3_5}' kill-session"));
         // Closes stdin once the queue is written. The reader keeps draining until tmux closes
         // stdout: a control client whose output stops being read never exits.
         self.0.commands.lock().writer = None;
@@ -315,7 +327,12 @@ impl Shared {
 
     fn resume(&self, id: PaneId) {
         self.send(&format!("refresh-client -A '%{id}:continue'"));
-        // What the pane wrote while paused is gone: redraw it from what tmux shows now.
+        // What the pane wrote while paused is gone.
+        self.redraw(id);
+    }
+
+    /// Redraws `pane` from what tmux shows now.
+    fn redraw(&self, id: PaneId) {
         self.ask(&format!("capture-pane -p -e -t %{id}"), Ask::Capture(id));
         let cursor = format!("display-message -p -t %{id} '#{{cursor_x}} #{{cursor_y}}'");
         self.ask(&cursor, Ask::Cursor(id));
@@ -346,7 +363,10 @@ impl Shared {
             Ask::Nothing => {}
             Ask::Layout => {
                 if let Some(layout) = lines.first().and_then(|l| Layout::parse(&text(l))) {
+                    // Control mode sends an attached session's screens no output.
+                    let ids: Vec<PaneId> = layout.panes().iter().map(|(id, _)| *id).collect();
                     self.layout(layout);
+                    ids.into_iter().for_each(|id| self.redraw(id));
                 }
             }
             Ask::Panes => {
@@ -355,11 +375,13 @@ impl Shared {
                     .iter()
                     .filter_map(|line| {
                         let line = text(line);
-                        // The status is empty while the pane lives or after a signal.
-                        let mut fields = line.splitn(7, ' ');
+                        // Status and signal stay empty until tmux reaps the pane's process,
+                        // which can be after it lists the pane dead.
+                        let mut fields = line.splitn(8, ' ');
                         let id = fields.next()?.strip_prefix('%')?.parse().ok()?;
                         let dead = fields.next()? == "1";
                         let status = fields.next()?.parse().ok();
+                        let signaled = !fields.next()?.is_empty();
                         let history: usize = fields.next()?.parse().ok()?;
                         let limit: usize = fields.next()?.parse().ok()?;
                         let asks = fields.next()? == "needs-input";
@@ -369,7 +391,7 @@ impl Shared {
                             id,
                             name: pane_name(title, command),
                             asks,
-                            exit: dead.then_some(status),
+                            exit: (dead && (status.is_some() || signaled)).then_some(status),
                         };
                         Some((info, history < limit))
                     })

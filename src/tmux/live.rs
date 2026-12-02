@@ -248,26 +248,6 @@ fn control_client_drives_emulators_layouts_and_titles() {
         "closed pane dropped"
     );
     assert!(closing.lock().closed, "a closed pane's inbox closes");
-
-    // Dropping the client ends its session.
-    drop(client);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let alive = || {
-        server
-            .tmux()
-            .args(["has-session", "-t", "t"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-    while alive() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(!alive(), "session outlived its client");
-    let keep = server.tmux().args(["has-session", "-t", "keep"]).output();
-    assert!(
-        keep.is_ok_and(|o| o.status.success()),
-        "killed another session"
-    );
 }
 
 /// What the Teams view does: declare a client size, then a layout of exactly that size whose
@@ -359,6 +339,33 @@ fn a_pane_that_exits_stays_with_its_exit_status() {
     assert_eq!(panes.len(), 3, "a dead pane closes on request");
 }
 
+/// tmux can list a pane dead before it reaps the process. The pane hasn't exited until then,
+/// and the status reaches the client with nothing else happening in the session.
+#[test]
+fn a_pane_listed_dead_before_its_status_exits_once_tmux_has_it() {
+    let server = Server::new("late");
+    // A pane that closes its terminal is dead to tmux while its process runs on.
+    let team = "sleep 1; tmux split-window 'trap \"\" HUP; exec 0<&- 1>&- 2>&-; sleep 2; exit 3'; \
+                exec sleep 30";
+    let Some(client) = server.client(120, 40, &["sh", "-c", team]) else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let exits = std::cell::RefCell::new(Vec::new());
+    let exit = |p: &[PaneInfo]| {
+        let exit = p.get(1).map(|i| i.exit);
+        exits.borrow_mut().extend(exit);
+        exit
+    };
+    let mut emulators = Vec::new();
+    // Two budgets: the pane shows up after 1 s and exits 2 s later.
+    run(&client, &mut emulators, |_, p| exit(p).is_some());
+    run(&client, &mut emulators, |_, p| exit(p).flatten().is_some());
+    let mut exits = exits.take();
+    exits.dedup();
+    assert_eq!(exits, [None, Some(Some(3))]);
+}
+
 #[test]
 fn a_flooding_pane_is_paused_then_redrawn() {
     let server = Server::new("flood");
@@ -383,7 +390,18 @@ fn a_flooding_pane_is_paused_then_redrawn() {
     }
     assert!(inbox.lock().drained.is_some(), "pane never paused");
     // The flood ends while paused, so its last lines exist only in tmux's copy of the screen.
-    std::thread::sleep(Duration::from_secs(2));
+    let ended = Instant::now() + Duration::from_secs(120);
+    loop {
+        let shown = server
+            .tmux()
+            .args(["capture-pane", "-p", "-t", &format!("%{lead}")])
+            .output();
+        if shown.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("END-OF-FLOOD")) {
+            break;
+        }
+        assert!(Instant::now() < ended, "the flood never ended");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let mut emulators = vec![(lead, Emulator::new(80, 24))];
     run(&client, &mut emulators, |e, _| {
         screen(e, lead).contains("END-OF-FLOOD")
@@ -394,4 +412,65 @@ fn a_flooding_pane_is_paused_then_redrawn() {
         "{text}"
     );
     assert!(!client.0.state.lock().panes[&lead].paused, "pane resumed");
+}
+
+/// From tmux 3.5 a session outlives its client, and the next attaches to it, redrawn from
+/// tmux's screen; before, it ends with its client as it always did. Once ended, the next client
+/// starts it again.
+#[test]
+fn the_next_client_attaches_to_the_session_or_starts_it() {
+    let server = Server::new("attach");
+    let attach = |script: &str| {
+        let mut cmd = server.tmux();
+        cmd.args(["-C", "new-session", "-A", "-s", "t", "-x", "80", "-y", "24"])
+            .args(["--", "sh", "-c", script]);
+        ControlClient::spawn(cmd).ok()
+    };
+    let shows = |client: &ControlClient, text: &str| {
+        let mut emulators = Vec::new();
+        run(client, &mut emulators, |e, _| {
+            e.iter().any(|(p, _)| screen(e, *p).contains(text))
+        });
+        emulators.first().map(|(p, _)| (*p, screen(&emulators, *p)))
+    };
+    let Some(first) = attach("echo first; exec sleep 30") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let (pane, _) = shows(&first, "first").expect("first pane");
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let clients = server.tmux().args(["list-clients"]).output();
+        if clients.is_ok_and(|o| o.stdout.is_empty()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let old = server
+        .tmux()
+        .args(["display", "-p", BEFORE_3_5])
+        .output()
+        .is_ok_and(|o| o.stdout.starts_with(b"1"));
+
+    let second = attach("echo second; exec sleep 30").expect("second client");
+    if old {
+        assert!(shows(&second, "second").is_some_and(|(_, text)| text.contains("second")));
+    } else {
+        let (again, text) = shows(&second, "first").expect("attached pane");
+        assert_eq!(again, pane);
+        assert!(text.contains("first") && !text.contains("second"), "{text}");
+    }
+
+    second.0.send("kill-session");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !take_changes(&second)
+        .iter()
+        .any(|c| matches!(c, Change::Exit))
+    {
+        assert!(Instant::now() < deadline, "the session never ended");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let third = attach("echo third; exec sleep 30").expect("third client");
+    assert!(shows(&third, "third").is_some_and(|(_, text)| text.contains("third")));
 }

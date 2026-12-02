@@ -103,7 +103,7 @@ pub fn start(executor: &BackgroundExecutor, sender: Sender<Command>) {
             if explicit {
                 let _ = sender.send_blocking(Command::Notice(message));
             } else {
-                eprintln!("quay: {message}");
+                log::warn!("{message}");
             }
         }
     };
@@ -133,7 +133,18 @@ pub fn start(executor: &BackgroundExecutor, sender: Sender<Command>) {
 
 async fn portal(binding: &Binding, sender: &Sender<Command>) -> Result<(), String> {
     let err = |e: ashpd::Error| e.to_string();
-    let shortcuts = GlobalShortcuts::new().await.map_err(err)?;
+    // Not ashpd's shared connection: gpui's Settings portal has already got the portal to
+    // identify it, and the portal refuses `Register` on an identified connection.
+    let connection = ashpd::zbus::Connection::session()
+        .await
+        .map_err(|e| e.to_string())?;
+    let app_id = crate::APP_ID.parse().map_err(err)?;
+    if let Err(e) = ashpd::register_host_app_with_connection(connection.clone(), app_id).await {
+        log::warn!("Couldn't register {} with the portals: {e}", crate::APP_ID);
+    }
+    let shortcuts = GlobalShortcuts::with_connection(connection)
+        .await
+        .map_err(err)?;
     let session = shortcuts
         .create_session(Default::default())
         .await
@@ -147,8 +158,28 @@ async fn portal(binding: &Binding, sender: &Sender<Command>) -> Result<(), Strin
         .map_err(err)?
         .response()
         .map_err(err)?;
+    let mut logged = false;
     while let Some(event) = activated.next().await {
-        if event.shortcut_id() == SHORTCUT_ID && sender.send(Command::Quota(None)).await.is_err() {
+        if event.shortcut_id() != SHORTCUT_ID {
+            continue;
+        }
+        let options = event.options();
+        let token = options
+            .get("activation_token")
+            .and_then(|token| token.downcast_ref::<&str>().ok())
+            .map(str::to_owned);
+        if token.is_none() && !std::mem::replace(&mut logged, true) {
+            log::warn!(
+                "The quota hotkey came without an activation token, so its window may open \
+                 unfocused. Portal options: {:?}",
+                options.keys().collect::<Vec<_>>()
+            );
+        }
+        let quota = Command::Quota {
+            focused: None,
+            token,
+        };
+        if sender.send(quota).await.is_err() {
             break;
         }
     }
@@ -204,7 +235,11 @@ fn x11(binding: &Binding, sender: Sender<Command>) -> Result<(), String> {
                 // Auto-repeat is a release and a press with the same timestamp.
                 Event::KeyPress(e) if released != Some(e.time) => {
                     let focused = quay_has_focus(&conn, root, active, pid);
-                    if sender.send_blocking(Command::Quota(focused)).is_err() {
+                    let quota = Command::Quota {
+                        focused,
+                        token: None,
+                    };
+                    if sender.send_blocking(quota).is_err() {
                         break;
                     }
                 }

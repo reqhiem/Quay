@@ -66,9 +66,9 @@ impl Workspace {
                                 .icon(IconName::FolderPlus)
                                 .label("Add local folder")
                                 .children(shortcut("ctrl-o"))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.sidebar
-                                        .update(cx, |sidebar, cx| sidebar.add_project(cx))
+                                        .update(cx, |sidebar, cx| sidebar.add_project(window, cx))
                                 })),
                         )
                         .child(

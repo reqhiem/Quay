@@ -5,6 +5,7 @@ use gpui_kit::{App, Hsla, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::project::{Host, Location};
+use crate::teams;
 use crate::terminal::shell;
 use crate::theme::palette;
 use crate::worktree::remote_path;
@@ -96,15 +97,29 @@ impl Agent {
     fn line(self) -> Option<&'static str> {
         match self {
             Agent::ClaudeCode => Some("claude"),
-            // Runs inside tmux (see `tmux_control`). The env var is in the command because a
+            // Runs inside tmux (see `tmux_control`). The env vars are in the command because a
             // tmux server that is already running gives new sessions its own environment.
-            // Claude rings no bell in tmux, so hooks mark the pane waiting on the user
-            // (`tmux::PaneInfo::asks`). They add to the user's own hooks, teammates inherit
-            // them, and each ends in `|| true`: a failing UserPromptSubmit hook blocks the prompt.
+            // Hooks add to the user's own hooks and teammates inherit them, but not
+            // QUAY_TEAM_LEAD. An `Agent` call stays inside the lead's pane unless it has a
+            // `name` and no `isolation`, `cwd` or fork, so PreToolUse denies the lead those;
+            // teammates keep their subagents. It is plain `sh` for SSH hosts, with `?` for `"`:
+            // the JSON sits in single quotes, and fish reads `\` there.
+            // Claude rings no bell in tmux, so the other hooks mark the pane waiting on the user
+            // (`tmux::PaneInfo::asks`) and end in `|| true`: a failing UserPromptSubmit hook
+            // blocks the prompt.
             // No `idle_prompt`: it fires for every teammate idle a minute, waiting on the lead.
             Agent::ClaudeTeams => Some(concat!(
-                "env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 claude --teammate-mode tmux --settings '",
+                "env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 QUAY_TEAM_LEAD=1 claude --teammate-mode tmux --settings '",
                 r#"{"hooks":{"#,
+                r#""PreToolUse":[{"matcher":"Agent","hooks":[{"type":"command","command":""#,
+                "[ ${QUAY_TEAM_LEAD:-0} = 1 ] || exit 0; in=$(cat); ti=${in#*?tool_input?:}; ",
+                "case $ti in *[,{]?subagent_type?:?web-fetch?[,}]*) exit 0 ;; ",
+                "*[,{]?isolation?:* | *[,{]?cwd?:* | *[,{]?subagent_type?:?fork?[,}]*) ;; ",
+                "*[,{]?name?:?*) exit 0 ;; esac; ",
+                "echo In this Quay Teams tab every agent must run as a teammate in its own pane. ",
+                "Call Agent again with a name, and without isolation, cwd or a fork. ",
+                "To give a teammate its own worktree, tell it to call EnterWorktree first. >&2; exit 2",
+                r#""}]}],"#,
                 r#""PermissionRequest":[{"hooks":[{"type":"command","command":"tmux set -p -t $TMUX_PANE @quay_state needs-input || true"}]}],"#,
                 r#""Notification":[{"matcher":"permission_prompt|elicitation_dialog","#,
                 r#""hooks":[{"type":"command","command":"tmux set -p -t $TMUX_PANE @quay_state needs-input || true"}]}],"#,
@@ -157,10 +172,11 @@ impl Agent {
         }
     }
 
-    /// The argv of a tmux control client (`-C`, on plain pipes) for a new session `session`
-    /// on Quay's own tmux server (`-L quay`), running the agent in `path`; over `ssh -T` for a
-    /// remote location. No config file (`-f /dev/null`): a user's hooks or options would fight
-    /// the layout and pane handling Quay imposes.
+    /// The argv of a tmux control client (`-C`, on plain pipes) attached to session `session`
+    /// on Quay's own tmux server (`-L quay`), or to a new one running the agent in `path` when
+    /// there is none or its lead has exited; over `ssh -T` for a remote location. No config file
+    /// (`-f /dev/null`): a user's hooks or options would fight the layout and pane handling Quay
+    /// imposes.
     pub fn tmux_control(
         self,
         location: &Location,
@@ -169,23 +185,35 @@ impl Agent {
         claude: Option<Session>,
         yolo: bool,
     ) -> Vec<String> {
-        let tmux = ["tmux", "-L", "quay", "-f", "/dev/null", "-C", "new-session"];
+        let tmux = [
+            "tmux",
+            "-L",
+            "quay",
+            "-f",
+            "/dev/null",
+            "-C",
+            "new-session",
+            "-A",
+        ];
         let tmux = tmux
             .into_iter()
             .chain(["-s", session, "-x", "80", "-y", "24"])
             .map(String::from);
         let dir = path.to_string_lossy();
+        let revive = teams::end_if_lead_exited("quay", session);
         match &location.host {
             Host::Local => {
                 let run = self.command(location, path, claude, yolo);
                 let run = run.unwrap_or_else(|| vec![shell(), "-l".into()]);
                 let start = ["-c".into(), dir.into_owned(), "--".into()];
-                tmux.chain(start).chain(run).collect()
+                let sh = ["sh", "-c", &format!("{revive}; exec \"$@\""), "sh"];
+                let sh = sh.map(String::from).into_iter();
+                sh.chain(tmux).chain(start).chain(run).collect()
             }
             Host::Ssh(dest) => {
                 let tmux: Vec<String> = tmux.collect();
                 let remote = format!(
-                    "cd {} && exec {} {}",
+                    "{revive}; cd {} && exec {} {}",
                     remote_path(&dir),
                     tmux.join(" "),
                     quote(&self.run(claude, yolo))
@@ -225,6 +253,9 @@ fn quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
     use super::*;
 
     fn at(host: Host) -> Location {
@@ -253,11 +284,16 @@ mod tests {
     }
 
     #[test]
-    fn tmux_control_should_start_teams_on_the_quay_socket() {
+    fn tmux_control_should_attach_or_start_teams_on_the_quay_socket() {
         let argv =
             Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1", None, true);
+        let revive = teams::end_if_lead_exited("quay", "s1");
         assert_eq!(
-            argv[..16],
+            argv[..4],
+            ["sh", "-c", &format!("{revive}; exec \"$@\""), "sh"]
+        );
+        assert_eq!(
+            argv[4..21],
             [
                 "tmux",
                 "-L",
@@ -266,6 +302,7 @@ mod tests {
                 "/dev/null",
                 "-C",
                 "new-session",
+                "-A",
                 "-s",
                 "s1",
                 "-x",
@@ -277,9 +314,9 @@ mod tests {
                 "--"
             ]
         );
-        assert_eq!(argv[17], "-lic");
+        assert_eq!(argv[22], "-lic");
         assert_eq!(
-            argv[18],
+            argv[23],
             format!(
                 "exec {} --dangerously-skip-permissions",
                 Agent::ClaudeTeams.line().unwrap()
@@ -297,7 +334,7 @@ mod tests {
         assert_eq!(
             remote[4],
             format!(
-                "cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 {}",
+                "{revive}; cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -A -s s1 -x 80 -y 24 {}",
                 quote(&format!(
                     r#"exec "$SHELL" -lic {}"#,
                     quote(&format!("exec {line} --dangerously-skip-permissions"))
@@ -322,8 +359,73 @@ mod tests {
         assert!(
             hooks
                 .keys()
+                .filter(|event| *event != "PreToolUse")
                 .all(|event| command(event).ends_with("|| true"))
         );
+    }
+
+    #[test]
+    fn teams_hook_should_deny_the_lead_any_agent_that_is_no_teammate() {
+        let input = |tool_input: &str| {
+            format!(
+                r#"{{"session_id":"s","cwd":"/w","permission_mode":"bypassPermissions","effort":{{"level":"medium"}},"hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{tool_input},"tool_use_id":"t"}}"#
+            )
+        };
+        let denied = [
+            r#"{"description":"d","prompt":"p"}"#,
+            r#"{"prompt":"p","name":"w1","isolation":"worktree"}"#,
+            r#"{"prompt":"p","name":"c1","cwd":"/x"}"#,
+            r#"{"prompt":"p","subagent_type":"fork","name":"f1"}"#,
+            r#"{"prompt":"p","team_name":"t"}"#,
+            r#"{"prompt":"reply {\"name\":\"x\"}","subagent_type":"Explore"}"#,
+        ];
+        let allowed = [
+            r#"{"description":"d","prompt":"p","subagent_type":"Explore","name":"ex1"}"#,
+            r#"{"prompt":"Write k.txt: k\nNothing else.","subagent_type":"caveman:cavecrew-builder","model":"haiku","name":"cb1"}"#,
+            r#"{"prompt":"Load it with ToolSearch (\"select:EnterWorktree\") first.","name":"wt1"}"#,
+            r#"{"description":"d","prompt":"p","subagent_type":"web-fetch"}"#,
+        ];
+        for host in [Host::Local, Host::Ssh("me@box".into())] {
+            let argv =
+                Agent::ClaudeTeams.tmux_control(&at(host), Path::new("/w"), "s1", None, true);
+            let line = argv.last().unwrap();
+            assert!(line.contains("QUAY_TEAM_LEAD=1 claude"));
+            let json = &line[line.find("{\"").unwrap()..=line.rfind('}').unwrap()];
+            assert!(!json.contains(['\'', '\\']));
+            let settings: serde_json::Value = serde_json::from_str(json).unwrap();
+            let hook = &settings["hooks"]["PreToolUse"][0];
+            assert_eq!(hook["matcher"], "Agent");
+            let hook = hook["hooks"][0]["command"].as_str().unwrap();
+            let run = |lead: bool, tool_input: &str| {
+                let mut sh = Command::new("sh");
+                sh.args(["-c", hook]).env_remove("QUAY_TEAM_LEAD");
+                if lead {
+                    sh.env("QUAY_TEAM_LEAD", "1");
+                }
+                let mut child = sh
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                // Outside the lead the hook exits without reading.
+                let _ = child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(input(tool_input).as_bytes());
+                let out = child.wait_with_output().unwrap();
+                (out.status.code(), String::from_utf8(out.stderr).unwrap())
+            };
+            for tool_input in denied {
+                let (code, stderr) = run(true, tool_input);
+                assert_eq!(code, Some(2), "{tool_input}");
+                assert!(stderr.contains("EnterWorktree"));
+                assert_eq!(run(false, tool_input).0, Some(0), "{tool_input}");
+            }
+            for tool_input in allowed {
+                assert_eq!(run(true, tool_input).0, Some(0), "{tool_input}");
+            }
+        }
     }
 
     #[test]

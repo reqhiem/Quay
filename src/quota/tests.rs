@@ -1,11 +1,13 @@
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
 use std::process::Command;
+use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 use super::fetch::{
     AGY_MIN, FetchOutcome, agy_version, antigravity, antigravity_limits, claude_limits,
     claude_ssh_command, codex_limits, codex_reading_from_line, codex_ssh_command, fetch,
-    login_shell_command, parse_antigravity_output, parse_claude_ssh, ran_model_turn, rfc3339,
-    should_poll_local_agy,
+    kill_running, login_shell_command, no_browser_path, parse_antigravity_output, parse_claude_ssh,
+    ran_model_turn, rfc3339, run, should_poll_local_agy,
 };
 use super::{
     HostSwitch, Level, Limit, PROVIDERS, QuotaCache, Reading, STALE_SECS, plan_name, until,
@@ -345,6 +347,79 @@ fn login_shell_command_passes_env_and_runs_under_shell() {
         .unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true");
+}
+
+#[test]
+fn no_browser_path_puts_a_failing_xdg_open_first() {
+    let runtime = std::env::temp_dir().join(format!("quay-no-browser-{}", std::process::id()));
+    let path = no_browser_path(&runtime).unwrap();
+    let out = Command::new("sh")
+        .args(["-c", "command -v xdg-open && xdg-open https://example.com"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&runtime).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        runtime.join("quay/no-browser/xdg-open").to_string_lossy()
+    );
+}
+
+/// Runs `sh` that starts a background `sleep` and waits on it, returning the `sleep`'s pid.
+fn run_with_grandchild(
+    pid_file: &std::path::Path,
+    timeout: Duration,
+) -> (Option<String>, Option<String>) {
+    let out = run(
+        Command::new("sh")
+            .args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"])
+            .arg(pid_file),
+        None,
+        timeout,
+    );
+    (out, fs::read_to_string(pid_file).ok())
+}
+
+fn gone_soon(pid: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        // A killed orphan can linger as a zombie until init reaps it.
+        let running = fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+            .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"));
+        if !running {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+// One test for both paths: `kill_running` would kill a parallel test's commands too.
+#[test]
+fn run_kills_the_whole_process_group_on_timeout_and_on_quit() {
+    let dir = std::env::temp_dir().join(format!("quay-run-group-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    let (out, pid) = run_with_grandchild(&dir.join("timeout"), Duration::from_secs(2));
+    assert_eq!(out, None);
+    assert!(gone_soon(&pid.unwrap()));
+
+    let pid_file = dir.join("quit");
+    let quitting = thread::spawn({
+        let pid_file = pid_file.clone();
+        move || run_with_grandchild(&pid_file, Duration::from_secs(60))
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read_to_string(&pid_file).is_ok_and(|p| p.ends_with('\n')) {
+        assert!(Instant::now() < deadline, "the command never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+    kill_running();
+    let (_, pid) = quitting.join().unwrap();
+    assert!(gone_soon(&pid.unwrap()));
+
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Live read of this machine's accounts; prints percentages only, never credentials.
