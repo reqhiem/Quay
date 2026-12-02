@@ -325,7 +325,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Runs an exited pane of the active tab again, in place.
+    /// Runs an exited pane of the active tab again, in place: a team as on restore, attached to
+    /// its session if it still runs (a dropped ssh), other agents fresh.
     pub(super) fn restart_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(old) = self
             .active_tab_mut()
@@ -334,9 +335,8 @@ impl Workspace {
         else {
             return;
         };
-        old.end();
-        // In a session of its own: the old one's end may still be on its way.
-        let pane = self.new_pane(id, old.launch, None, window, cx);
+        let saved = old.tmux.is_some().then(|| old.saved());
+        let pane = self.new_pane(id, old.launch, saved, window, cx);
         if let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) {
             tab.panes.insert(id, pane);
         }

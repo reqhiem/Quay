@@ -112,6 +112,15 @@ pub fn end(host: &Host, server: &str, session: &str) -> std::thread::JoinHandle<
     std::thread::spawn(move || drop(on(&host, &kill).output()))
 }
 
+/// A shell line ending the team in `session` on tmux server `server` if its lead has exited, so
+/// the client attaching next starts it again with the lead resumed instead of showing it dead.
+pub fn end_if_lead_exited(server: &str, session: &str) -> String {
+    let session = quote(&format!("={session}"));
+    format!(
+        "tmux -L {server} list-panes -s -t {session} -F '#{{pane_dead}}' 2>/dev/null | head -n 1 | grep -qx 1 && tmux -L {server} kill-session -t {session}"
+    )
+}
+
 /// `script` run by the shell on `host`.
 fn on(host: &Host, script: &str) -> Command {
     match host {

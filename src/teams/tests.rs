@@ -9,7 +9,7 @@ use gpui_kit::{AppContext as _, WindowOptions, WindowingRequest};
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
 use gpui_kit::{px, size};
 
-use super::{Metrics, Status, TeamsView, end, plan, prefix, stale, sweep};
+use super::{Metrics, Status, TeamsView, end, end_if_lead_exited, plan, prefix, stale, sweep};
 use crate::project::Host;
 use crate::terminal::TerminalEvent;
 use crate::tmux::{ControlClient, Layout, PaneId, Rect};
@@ -636,4 +636,63 @@ fn sweep_should_end_only_the_sessions_no_tab_will_attach_to() {
     }
     assert_eq!(sessions(), ["keep", "other"]);
     drop(shown);
+}
+
+#[test]
+fn a_client_should_start_a_team_whose_lead_exited_again_and_attach_to_a_live_one() {
+    let Some(server) = Server::new("revive") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let _ = server.run(&["set-option", "-gw", "remain-on-exit", "on"]);
+    for (name, program) in [("dead", "exit 3"), ("live", "exec sleep 30")] {
+        let _ = server.run(&["new-session", "-d", "-s", name, program]);
+    }
+    // Attached, the lead's id, dead.
+    let lead = |name: &str| {
+        let target = format!("={name}");
+        let format = "#{session_attached} #{pane_id} #{pane_dead}";
+        let out = server.run(&["list-panes", "-s", "-t", &target, "-F", format]);
+        let out = out.map_or_else(
+            |_| String::new(),
+            |o| String::from_utf8_lossy(&o.stdout).into(),
+        );
+        out.lines().next().unwrap_or_default().to_owned()
+    };
+    let wait = |done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} / {}",
+                lead("dead"),
+                lead("live")
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&|| lead("dead").ends_with(" 1"));
+    let live = lead("live");
+
+    let attach = |name: &str| {
+        let mut command = Command::new("sh");
+        let revive = format!("{}; exec \"$@\"", end_if_lead_exited(&server.name, name));
+        command.args([
+            "-c",
+            &revive,
+            "sh",
+            "tmux",
+            "-L",
+            &server.name,
+            "-f",
+            "/dev/null",
+        ]);
+        command.args(["-C", "new-session", "-A", "-s", name, "--", "sleep", "30"]);
+        ControlClient::spawn(command).expect("control client")
+    };
+    let clients = [attach("dead"), attach("live")];
+    wait(&|| lead("dead").starts_with("1 ") && lead("dead").ends_with(" 0"));
+    wait(&|| lead("live").starts_with("1 "));
+    assert_eq!(lead("live")[1..], live[1..]);
+    drop(clients);
 }
