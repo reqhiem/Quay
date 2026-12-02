@@ -14,7 +14,7 @@ depends = "$auto, libvulkan1 | libegl1"
 recommends = "tmux, libwayland-client0, libwayland-egl1"
 assets = [
     ["target/release/quay", "usr/bin/", "755"],
-    ["assets/quay.desktop", "usr/share/applications/", "644"],
+    ["assets/io.github.reqhiem.Quay.desktop", "usr/share/applications/", "644"],
     ["assets/icons/app/quay.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
     ["assets/icons/app/quay-256.png", "usr/share/icons/hicolor/256x256/apps/quay.png", "644"],
 ]

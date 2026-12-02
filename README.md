@@ -14,10 +14,12 @@ From the tarball, put `quay` on your `PATH` and install the launcher and icon so
 
 ```sh
 install -Dm755 quay ~/.local/bin/quay
-install -Dm644 quay.desktop ~/.local/share/applications/quay.desktop
+install -Dm644 io.github.reqhiem.Quay.desktop ~/.local/share/applications/io.github.reqhiem.Quay.desktop
 install -Dm644 quay.svg ~/.local/share/icons/hicolor/scalable/apps/quay.svg
 install -Dm644 quay-512.png ~/.local/share/icons/hicolor/512x512/apps/quay.png
 ```
+
+If you installed 0.4.4 or earlier this way, remove its launcher: `rm ~/.local/share/applications/quay.desktop`.
 
 Optional: `tmux` for Claude Code Teams.
 

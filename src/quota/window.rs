@@ -82,7 +82,7 @@ pub fn open_window(quota: Entity<QuotaSummary>, cx: &mut App) -> Result<AnyWindo
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
         titlebar: None,
-        app_id: Some("quay".into()),
+        app_id: Some(crate::APP_ID.into()),
         is_resizable: false,
         is_minimizable: false,
         window_decorations: Some(WindowDecorations::Client),
