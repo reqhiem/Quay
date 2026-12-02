@@ -133,7 +133,18 @@ pub fn start(executor: &BackgroundExecutor, sender: Sender<Command>) {
 
 async fn portal(binding: &Binding, sender: &Sender<Command>) -> Result<(), String> {
     let err = |e: ashpd::Error| e.to_string();
-    let shortcuts = GlobalShortcuts::new().await.map_err(err)?;
+    // Not ashpd's shared connection: gpui's Settings portal has already got the portal to
+    // identify it, and the portal refuses `Register` on an identified connection.
+    let connection = ashpd::zbus::Connection::session()
+        .await
+        .map_err(|e| e.to_string())?;
+    let app_id = crate::APP_ID.parse().map_err(err)?;
+    if let Err(e) = ashpd::register_host_app_with_connection(connection.clone(), app_id).await {
+        log::warn!("Couldn't register {} with the portals: {e}", crate::APP_ID);
+    }
+    let shortcuts = GlobalShortcuts::with_connection(connection)
+        .await
+        .map_err(err)?;
     let session = shortcuts
         .create_session(Default::default())
         .await
