@@ -8,8 +8,11 @@ use image::imageops::FilterType;
 use image::{AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageReader, Rgba};
 
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::progress::Progress;
 
+use super::io::{self, Fetched};
 use super::*;
+use crate::files::{FileOp, FileRequest};
 
 /// Larger files open outside Quay: reading one stalls the tab, and over SSH a 32 MB fetch takes
 /// about half a minute on a 10 Mbit/s link.
@@ -30,6 +33,8 @@ pub(super) struct Viewer {
 }
 
 pub(super) enum State {
+    /// Bytes fetched so far over SSH.
+    Fetching(u64),
     Shown(Picture),
     /// Why it opens outside Quay instead.
     TooLarge(SharedString),
@@ -76,6 +81,31 @@ pub(super) fn open_local(
         .map_err(failed)
         .and_then(|bytes| decode(&bytes, svg));
     (Some(len), picture)
+}
+
+/// Fetches a remote image into the cache, then decodes it.
+pub(super) fn open_remote(
+    dest: &str,
+    path: &Path,
+    svg: Option<&SvgRenderer>,
+    progress: impl FnMut(u64, u64) -> bool,
+) -> (Option<u64>, Result<Picture, State>) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let local = match io::cache_file(&name) {
+        Ok(local) => local,
+        Err(e) => return (None, Err(failed(e))),
+    };
+    let fetched = io::fetch(dest, path, &local, MAX_IMAGE_BYTES, progress);
+    let bytes = fs::read(&local);
+    let _ = fs::remove_file(&local);
+    match fetched {
+        Ok(Fetched::Copied(len)) => (
+            Some(len),
+            bytes.map_err(failed).and_then(|bytes| decode(&bytes, svg)),
+        ),
+        Ok(Fetched::TooLarge(len)) => (Some(len), Err(too_large(len))),
+        Err(e) => (None, Err(failed(e))),
+    }
 }
 
 pub(super) fn too_large(len: u64) -> State {
@@ -203,6 +233,15 @@ pub(super) fn human(bytes: u64) -> String {
     }
 }
 
+/// "3.2 of 8.4 MB": the unit once when both share it.
+fn progress(done: u64, total: u64) -> String {
+    let (done, total) = (human(done), human(total));
+    match done.split_once(' ') {
+        Some((n, unit)) if total.ends_with(unit) => format!("{n} of {total}"),
+        _ => format!("{done} of {total}"),
+    }
+}
+
 /// The scale that fits `image` in `room`, never enlarging it.
 pub(super) fn fit(image: Size<Pixels>, room: Size<Pixels>) -> f32 {
     (room.width / image.width)
@@ -214,6 +253,34 @@ impl FileView {
     pub(super) fn image_body(&self, viewer: &Viewer, cx: &mut Context<Self>) -> AnyElement {
         let body = div().size_full().bg(cx.theme().sidebar);
         match &viewer.state {
+            State::Fetching(done) => {
+                let Host::Ssh(dest) = &self.file.host else {
+                    return body.into_any_element();
+                };
+                let fraction = viewer.len.map(|len| *done as f32 / len.max(1) as f32);
+                body.child(
+                    empty_state(
+                        IconName::Loader,
+                        format!("Fetching from {dest}"),
+                        viewer
+                            .len
+                            .map(|len| progress(*done, len))
+                            .unwrap_or_default()
+                            .into(),
+                        cx,
+                    )
+                    .when_some(fraction, |state, fraction| {
+                        state.child(
+                            Progress::new("fetch")
+                                .value(fraction * 100.)
+                                .color(cx.theme().primary)
+                                .xsmall()
+                                .w(rems(12.5))
+                                .accessibility_label("Fetching the image"),
+                        )
+                    }),
+                )
+            }
             State::Shown(picture) => {
                 let (image, natural) = (picture.image.clone(), picture.size);
                 body.child(
@@ -243,17 +310,31 @@ impl FileView {
                     .size_full(),
                 )
             }
-            State::TooLarge(why) => body.child(
-                empty_state(IconName::FileImage, "Too large to preview", why.clone(), cx).child(
-                    Button::new("open-outside")
+            State::TooLarge(why) => {
+                let action = match self.file.host {
+                    Host::Local => Button::new("open-outside")
                         .icon(IconName::ExternalLink)
                         .label("Open in system viewer")
-                        .outline()
                         .on_click(
                             cx.listener(|this, _, _, cx| cx.open_with_system(&this.file.path)),
                         ),
-                ),
-            ),
+                    Host::Ssh(_) => Button::new("download")
+                        .icon(IconName::Download)
+                        .label("Download…")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let request = FileRequest {
+                                op: FileOp::Download,
+                                path: this.file.path.clone(),
+                                is_dir: false,
+                            };
+                            this.files.update(cx, |_, cx| cx.emit(request));
+                        })),
+                };
+                body.child(
+                    empty_state(IconName::FileImage, "Too large to preview", why.clone(), cx)
+                        .child(action.outline()),
+                )
+            }
             State::Failed(why) => body.child(empty_state(
                 IconName::ImageOff,
                 "Can't show this image",
@@ -266,7 +347,12 @@ impl FileView {
 }
 
 /// Figma's Empty state (Centered): an icon, a title, why, then any actions.
-fn empty_state(icon: IconName, title: &'static str, description: SharedString, cx: &App) -> Div {
+fn empty_state(
+    icon: IconName,
+    title: impl Into<SharedString>,
+    description: SharedString,
+    cx: &App,
+) -> Div {
     let muted = cx.theme().muted_foreground;
     v_flex()
         .size_full()
@@ -275,7 +361,7 @@ fn empty_state(icon: IconName, title: &'static str, description: SharedString, c
         .justify_center()
         .gap_3()
         .child(Icon::new(icon).size_7().text_color(muted))
-        .child(div().text_xl().font_semibold().child(title))
+        .child(div().text_xl().font_semibold().child(title.into()))
         .child(
             div()
                 .w(rems(27.5))

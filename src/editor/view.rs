@@ -106,6 +106,9 @@ impl FileView {
             }
             _ => None,
         };
+        // A remote image isn't watched: fetching it again is up to the user.
+        let reload = self.is_readonly()
+            && matches!(&self.body, Body::Image(v) if !matches!(v.state, State::Fetching(_)));
         h_flex()
             .h(HEADER_HEIGHT)
             .flex_shrink_0()
@@ -140,6 +143,16 @@ impl FileView {
             })
             .when_some(format, |row, format| {
                 row.child(div().text_color(muted).child(format))
+            })
+            .when(reload, |row| {
+                row.child(
+                    Button::new("reload-image")
+                        .icon(IconName::RefreshCw)
+                        .label("Reload")
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, window, cx| this.load(true, window, cx))),
+                )
             })
             .when(self.is_readonly(), |row| {
                 row.child(Icon::new(IconName::Lock).size_3p5().text_color(muted))

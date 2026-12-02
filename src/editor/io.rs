@@ -1,7 +1,11 @@
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write as _};
-use std::path::Path;
+use std::io::{self, BufRead as _, BufReader, Read, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use crate::project::{Host, Location};
@@ -36,6 +40,129 @@ pub(super) fn remote_read(path: &Path) -> String {
         MAX_BYTES + 1,
         worktree::quote(&path.to_string_lossy())
     )
+}
+
+/// What a remote fetch got, with the file's size.
+#[derive(Debug, PartialEq)]
+pub(super) enum Fetched {
+    Copied(u64),
+    /// Over the cap: nothing was copied.
+    TooLarge(u64),
+}
+
+/// Copies the remote `path` to `local` over ssh, unless it's over `cap` bytes. `progress` gets the
+/// bytes copied and the size, from the moment the size is known; returning false stops the copy.
+pub(super) fn fetch(
+    dest: &str,
+    path: &Path,
+    local: &Path,
+    cap: u64,
+    progress: impl FnMut(u64, u64) -> bool,
+) -> Result<Fetched, String> {
+    transfer(
+        worktree::ssh(dest, &remote_fetch(path, cap)),
+        local,
+        cap,
+        progress,
+    )
+}
+
+/// The shell command that prints a remote file's size on a line, then the file unless it's over
+/// `cap`. Run through `sh`, whatever the login shell.
+pub(super) fn remote_fetch(path: &Path, cap: u64) -> String {
+    let path = worktree::remote_path(&path.to_string_lossy());
+    // `$((n))` drops the padding BSD `wc` adds.
+    let script = format!(
+        r#"n=$(wc -c < {path}) && n=$((n)) && echo "$n" && if [ "$n" -le {cap} ]; then exec head -c "$n" < {path}; fi"#
+    );
+    format!("sh -c {}", worktree::quote(&script))
+}
+
+/// Runs `command`, a [`remote_fetch`], and copies what it prints into `local`.
+pub(super) fn transfer(
+    mut command: Command,
+    local: &Path,
+    cap: u64,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> Result<Fetched, String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Can't run ssh: {e}."))?;
+    let received = match child.stdout.take() {
+        Some(out) => receive(out, local, cap, &mut progress),
+        None => Err(io::Error::other("no output")),
+    };
+    if received.is_err() {
+        // Stopped, or the copy failed: don't leave ssh running.
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    match received {
+        Ok(fetched) if out.status.success() => Ok(fetched),
+        _ if !stderr.is_empty() => Err(stderr),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => Err(format!("ssh failed: {}.", out.status)),
+    }
+}
+
+fn receive(
+    out: impl Read,
+    local: &Path,
+    cap: u64,
+    progress: &mut impl FnMut(u64, u64) -> bool,
+) -> io::Result<Fetched> {
+    let mut out = BufReader::new(out);
+    let mut line = String::new();
+    out.read_line(&mut line)?;
+    let len: u64 = line
+        .trim()
+        .parse()
+        .map_err(|_| io::Error::other("no size"))?;
+    if len > cap {
+        return Ok(Fetched::TooLarge(len));
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(local)?;
+    let (mut done, mut chunk) = (0, vec![0; 64 << 10]);
+    while progress(done, len) {
+        let n = out.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(Fetched::Copied(len));
+        }
+        file.write_all(&chunk[..n])?;
+        done += n as u64;
+    }
+    Err(io::Error::from(io::ErrorKind::Interrupted))
+}
+
+/// A new file name in `$XDG_CACHE_HOME/quay`, defaulting to `~/.cache/quay`, for one fetch.
+pub(super) fn cache_file(name: &str) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let absolute = |dir: &OsString| Path::new(dir).is_absolute();
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(absolute)
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(absolute)
+                .map(|home| Path::new(&home).join(".cache"))
+        })
+        .ok_or_else(|| io::Error::other("no cache directory"))?;
+    let dir = cache.join("quay");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    Ok(dir.join(format!("fetch-{}-{n}-{name}", std::process::id())))
 }
 
 pub(super) const TOO_LARGE: &str = "Can't preview this file: it's larger than 1 MB.";

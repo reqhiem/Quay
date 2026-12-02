@@ -214,15 +214,33 @@ impl FileView {
     }
 
     fn load_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Host::Local = self.file.host else {
-            self.body = Body::Notice("Images on remote hosts can't be previewed yet.".into());
-            return cx.notify();
-        };
-        let path = self.file.path.clone();
-        let svg = (extension(&path) == "svg").then(|| cx.svg_renderer());
-        let read =
-            cx.background_spawn(async move { (identity(&path), open_local(&path, svg.as_ref())) });
+        let file = self.file.clone();
+        let svg = (extension(&file.path) == "svg").then(|| cx.svg_renderer());
+        if file.host != Host::Local {
+            let fetching = Viewer::new(None, Err(State::Fetching(0)));
+            self.replace_body(Body::Image(fetching), window, cx);
+        }
+        let (progress, fetched) = async_channel::unbounded();
+        let read = cx.background_spawn(async move {
+            match &file.host {
+                Host::Local => (identity(&file.path), open_local(&file.path, svg.as_ref())),
+                Host::Ssh(dest) => {
+                    // Dropping the tab drops the receiver, which stops the copy.
+                    let progress = |done, len| progress.try_send((done, len)).is_ok();
+                    (None, open_remote(dest, &file.path, svg.as_ref(), progress))
+                }
+            }
+        });
         self._load = cx.spawn_in(window, async move |this, cx| {
+            while let Ok((done, len)) = fetched.recv().await {
+                this.update(cx, |this, cx| {
+                    if let Body::Image(viewer) = &mut this.body {
+                        *viewer = Viewer::new(Some(len), Err(State::Fetching(done)));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
             let (disk, (len, picture)) = read.await;
             this.update_in(cx, |this, window, cx| {
                 // Recorded on failure too: a half-written file is read again once it changes.
@@ -498,7 +516,7 @@ mod viewer;
 pub(crate) use confirm::{Choice, confirm};
 use csv::Csv;
 use io::{Identity, SaveError, identity, read, save_file};
-use viewer::{State, Viewer, open_local};
+use viewer::{State, Viewer, open_local, open_remote};
 
 #[cfg(test)]
 mod tests;

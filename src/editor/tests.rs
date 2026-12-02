@@ -1,5 +1,8 @@
 use super::csv::parse_csv;
-use super::io::{SaveError, conflicts, decode, identity, remote_read, save_file, write_atomic};
+use super::io::{
+    Fetched, SaveError, conflicts, decode, identity, remote_fetch, remote_read, save_file,
+    transfer, write_atomic,
+};
 use super::viewer::{
     self, MAX_IMAGE_BYTES, Picture, State, Viewer, fit, human, open_local, within,
 };
@@ -182,7 +185,7 @@ fn shown(picture: Result<Picture, State>) -> Picture {
     match picture {
         Ok(picture) => picture,
         Err(State::Failed(why) | State::TooLarge(why)) => panic!("not shown: {why}"),
-        Err(State::Shown(_)) => unreachable!(),
+        Err(_) => unreachable!(),
     }
 }
 
@@ -365,5 +368,64 @@ fn check_disk_should_reload_a_rewritten_image(cx: &mut gpui_kit::TestAppContext)
     .unwrap();
     cx.run_until_parked();
     assert!(image_label(&view, cx).is_some_and(|label| label.starts_with("5 × 4 · ")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Runs [`remote_fetch`] through a local shell, as ssh would on the host.
+fn fetch_locally(
+    path: &Path,
+    local: &Path,
+    cap: u64,
+) -> (Result<Fetched, String>, Vec<(u64, u64)>) {
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", &remote_fetch(path, cap)]);
+    let mut seen = Vec::new();
+    let fetched = transfer(command, local, cap, |done, len| {
+        seen.push((done, len));
+        true
+    });
+    (fetched, seen)
+}
+
+#[test]
+fn remote_fetch_should_send_the_size_then_the_file_within_the_cap() {
+    let dir = std::env::temp_dir().join(format!("quay-fetch-{}'s", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, local) = (dir.join("a b.png"), dir.join("copy"));
+    std::fs::write(&file, "hello").unwrap();
+
+    let (fetched, seen) = fetch_locally(&file, &local, 5);
+    assert_eq!(fetched, Ok(Fetched::Copied(5)));
+    assert_eq!(std::fs::read(&local).unwrap(), b"hello");
+    assert_eq!(seen.first(), Some(&(0, 5)));
+    assert_eq!(seen.last(), Some(&(5, 5)));
+
+    std::fs::remove_file(&local).unwrap();
+    let (fetched, _) = fetch_locally(&file, &local, 4);
+    assert_eq!(fetched, Ok(Fetched::TooLarge(5)));
+    assert!(!local.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn remote_fetch_should_report_why_a_file_cant_be_read() {
+    let dir = std::env::temp_dir().join(format!("quay-fetch-missing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (fetched, seen) = fetch_locally(&dir.join("gone.png"), &dir.join("copy"), 5);
+    assert!(fetched.is_err_and(|why| why.contains("gone.png")));
+    assert!(seen.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn transfer_should_stop_when_progress_says_so() {
+    let dir = std::env::temp_dir().join(format!("quay-fetch-stop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("big.png");
+    std::fs::write(&file, vec![7; 1 << 20]).unwrap();
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", &remote_fetch(&file, 2 << 20)]);
+    let fetched = transfer(command, &dir.join("copy"), 2 << 20, |done, _| done == 0);
+    assert!(fetched.is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
