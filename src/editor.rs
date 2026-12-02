@@ -1,6 +1,7 @@
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
@@ -79,7 +80,7 @@ enum Body {
         preview: Option<Preview>,
         crlf: bool,
     },
-    Image,
+    Image(Viewer),
     Notice(SharedString),
 }
 
@@ -139,23 +140,22 @@ impl FileView {
         cx: &mut Context<Self>,
     ) -> Self {
         let kind = kind(&file.path);
-        let body = if kind == Kind::Image && file.host != Host::Local {
-            Body::Notice("Images on remote hosts can't be previewed yet.".into())
-        } else if kind == Kind::Image {
-            Body::Image
-        } else {
-            Body::Loading
-        };
         // The header shows the file's git status; the files panel's tick checks the file on disk.
         let status = cx.observe(&files, |_, _, cx| cx.notify());
         let tick = cx.subscribe_in(&files, window, |this, _, _: &Tick, window, cx| {
             this.check_disk(window, cx)
         });
+        // The GPU keeps a texture per image until it's dropped.
+        let release = cx.on_release(|this, cx| {
+            if let Some(image) = this.picture() {
+                cx.drop_image(image, None);
+            }
+        });
         let mut this = Self {
             file,
             root,
             kind,
-            body,
+            body: Body::Loading,
             dirty: false,
             saved: Fingerprint::default(),
             disk: None,
@@ -163,11 +163,9 @@ impl FileView {
             files,
             focus: cx.focus_handle(),
             _load: Task::ready(()),
-            _subscriptions: vec![status, tick],
+            _subscriptions: vec![status, tick, release],
         };
-        if matches!(this.body, Body::Loading) {
-            this.load(false, window, cx);
-        }
+        this.load(false, window, cx);
         this
     }
 
@@ -179,14 +177,8 @@ impl FileView {
         self.file.path = path;
         if !self.dirty {
             self.kind = kind(&self.file.path);
-            self.body = if self.kind == Kind::Image {
-                Body::Image
-            } else {
-                Body::Loading
-            };
-            if matches!(self.body, Body::Loading) {
-                self.load(true, window, cx);
-            }
+            self.replace_body(Body::Loading, window, cx);
+            self.load(true, window, cx);
         }
         cx.notify();
     }
@@ -201,6 +193,9 @@ impl FileView {
 
     /// Reads the file in the background. Unsaved edits are kept, and flagged, unless `discard`.
     fn load(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind == Kind::Image {
+            return self.load_image(window, cx);
+        }
         let source = self.file.clone();
         // Stat before reading: a change in between only costs one more reload.
         let read = cx.background_spawn(async move {
@@ -216,6 +211,46 @@ impl FileView {
             })
             .ok();
         });
+    }
+
+    fn load_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Host::Local = self.file.host else {
+            self.body = Body::Notice("Images on remote hosts can't be previewed yet.".into());
+            return cx.notify();
+        };
+        let path = self.file.path.clone();
+        let svg = (extension(&path) == "svg").then(|| cx.svg_renderer());
+        let read =
+            cx.background_spawn(async move { (identity(&path), open_local(&path, svg.as_ref())) });
+        self._load = cx.spawn_in(window, async move |this, cx| {
+            let (disk, (len, picture)) = read.await;
+            this.update_in(cx, |this, window, cx| {
+                // Recorded on failure too: a half-written file is read again once it changes.
+                this.disk = disk;
+                this.replace_body(Body::Image(Viewer::new(len, picture)), window, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    /// The decoded image on screen, if any.
+    fn picture(&self) -> Option<Arc<RenderImage>> {
+        match &self.body {
+            Body::Image(Viewer {
+                state: State::Shown(picture),
+                ..
+            }) => Some(picture.image.clone()),
+            _ => None,
+        }
+    }
+
+    /// Shows `body`, freeing the texture of an image it replaces.
+    fn replace_body(&mut self, body: Body, window: &mut Window, cx: &mut App) {
+        if let Some(image) = self.picture() {
+            cx.drop_image(image, Some(window));
+        }
+        self.body = body;
     }
 
     fn loaded(
@@ -458,9 +493,11 @@ mod confirm;
 mod csv;
 mod io;
 mod view;
+mod viewer;
 pub(crate) use confirm::{Choice, confirm};
 use csv::Csv;
 use io::{Identity, SaveError, identity, read, save_file};
+use viewer::{State, Viewer, open_local};
 
 #[cfg(test)]
 mod tests;

@@ -1,9 +1,12 @@
 use super::csv::parse_csv;
 use super::io::{SaveError, conflicts, decode, identity, remote_read, save_file, write_atomic};
+use super::viewer::{
+    self, MAX_IMAGE_BYTES, Picture, State, Viewer, fit, human, open_local, within,
+};
 use super::{FileView, Fingerprint, Kind, kind};
 use crate::files::FilesPanel;
 use crate::project::{Host, Location};
-use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+use gpui_kit::{AppContext as _, TestAppContext, WindowOptions, px, size};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
@@ -164,5 +167,165 @@ fn write_should_not_create_a_local_file_for_a_read_only_one(cx: &mut TestAppCont
     })
     .unwrap();
     assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(w, h)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
+fn shown(picture: Result<Picture, State>) -> Picture {
+    match picture {
+        Ok(picture) => picture,
+        Err(State::Failed(why) | State::TooLarge(why)) => panic!("not shown: {why}"),
+        Err(State::Shown(_)) => unreachable!(),
+    }
+}
+
+fn label(len: u64, picture: Result<Picture, State>) -> Option<String> {
+    Viewer::new(Some(len), picture).label()
+}
+
+#[test]
+fn kind_should_route_images_to_the_viewer() {
+    assert_eq!(kind(Path::new("shot.PNG")), Kind::Image);
+    assert_eq!(kind(Path::new("anim.gif")), Kind::Image);
+    assert_eq!(kind(Path::new("notes.txt")), Kind::Text);
+}
+
+#[test]
+fn decode_should_read_the_size_of_a_png() {
+    let picture = shown(viewer::decode(&png(3, 2), None));
+    assert_eq!(picture.image.frame_count(), 1);
+    assert_eq!(label(2048, Ok(picture)).unwrap(), "3 × 2 · 2 KB");
+}
+
+#[test]
+fn decode_should_keep_every_frame_of_a_gif() {
+    use image::codecs::gif::GifEncoder;
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = GifEncoder::new(&mut bytes);
+        let frame = || image::Frame::new(image::RgbaImage::new(4, 5));
+        encoder.encode_frames([frame(), frame()]).unwrap();
+    }
+    let picture = shown(viewer::decode(&bytes, None));
+    assert_eq!(picture.image.frame_count(), 2);
+    assert_eq!(label(10, Ok(picture)).unwrap(), "4 × 5 · 10 B");
+}
+
+#[test]
+fn decode_should_size_an_svg_at_100_percent() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="256"/>"#;
+    let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(()));
+    let picture = shown(viewer::decode(svg.as_bytes(), Some(&renderer)));
+    assert_eq!(label(3072, Ok(picture)).unwrap(), "512 × 256 · 3 KB");
+}
+
+#[test]
+fn decode_should_explain_a_broken_image() {
+    let mut broken = png(3, 2);
+    broken.truncate(40);
+    assert!(matches!(
+        viewer::decode(&broken, None),
+        Err(State::Failed(_))
+    ));
+    assert!(matches!(
+        viewer::decode(b"<html>", None),
+        Err(State::Failed(why)) if why.contains("isn't in an image format")
+    ));
+}
+
+#[test]
+fn open_local_should_refuse_a_file_over_the_cap_without_reading_it() {
+    let dir = std::env::temp_dir().join(format!("quay-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("huge.png");
+    // Sparse: the size is there, the bytes aren't.
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(MAX_IMAGE_BYTES + 1)
+        .unwrap();
+    let (len, picture) = open_local(&file, None);
+    assert_eq!(len, Some(MAX_IMAGE_BYTES + 1));
+    assert!(matches!(
+        picture,
+        Err(State::TooLarge(why)) if why == "32 MB. Images over 32 MB open outside Quay."
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn within_should_count_every_frame_against_the_pixel_budget() {
+    assert!(within(8192, 8192, 1).is_ok());
+    assert!(within(9000, 8000, 1).is_err());
+    assert!(within(1024, 1024, 64).is_ok());
+    assert!(within(1024, 1024, 65).is_err());
+}
+
+#[test]
+fn human_should_round_like_a_file_manager() {
+    assert_eq!(human(512), "512 B");
+    assert_eq!(human(248 * 1024 + 100), "248 KB");
+    assert_eq!(human(8_808_038), "8.4 MB");
+    assert_eq!(human(212 << 20), "212 MB");
+}
+
+#[test]
+fn fit_should_shrink_to_the_room_but_never_enlarge() {
+    let room = size(px(500.), px(300.));
+    assert_eq!(fit(size(px(1000.), px(300.)), room), 0.5);
+    assert_eq!(fit(size(px(100.), px(100.)), room), 1.);
+}
+
+#[gpui_kit::test]
+fn set_path_should_reload_a_renamed_file_as_its_new_kind(cx: &mut gpui_kit::TestAppContext) {
+    use super::{Body, FileView};
+    use crate::files::FilesPanel;
+    use crate::project::{Host, Location};
+    use gpui_kit::AppContext as _;
+
+    let dir = std::env::temp_dir().join(format!("quay-rename-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (text, picture) = (dir.join("a.txt"), dir.join("a.png"));
+    std::fs::write(&text, "hi").unwrap();
+    std::fs::write(&picture, png(3, 2)).unwrap();
+
+    cx.update(gpui_kit::init);
+    let root = dir.clone();
+    let (window, view) = cx.update(|cx| {
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            let files = cx.new(|cx| FilesPanel::new(window, cx));
+            let file = Location {
+                host: Host::Local,
+                path: text.clone(),
+            };
+            cx.new(|cx| FileView::new(file, root, files, window, cx))
+        })
+        .unwrap()
+    });
+    let rename = |path: &Path, cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| view.set_path(path.to_owned(), window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| matches!(view.body, Body::Text { .. })));
+
+    rename(&picture, cx);
+    let label = view.read_with(cx, |view, _| match &view.body {
+        Body::Image(viewer) => viewer.label(),
+        _ => None,
+    });
+    assert!(label.is_some_and(|label| label.starts_with("3 × 2 · ")));
+
+    rename(&text, cx);
+    assert!(view.read_with(cx, |view, _| matches!(view.body, Body::Text { .. })));
     std::fs::remove_dir_all(dir).unwrap();
 }

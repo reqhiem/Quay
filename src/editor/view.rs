@@ -92,6 +92,7 @@ impl FileView {
                 language_label(&self.file.path),
                 if *crlf { "CRLF" } else { "LF" }
             )),
+            Body::Image(viewer) => viewer.label(),
             _ => None,
         };
         let toggle = match &self.body {
@@ -172,21 +173,7 @@ impl Render for FileView {
                 .child(Icon::new(IconName::File).size_8())
                 .child(notice.clone())
                 .into_any_element(),
-            Body::Image => div()
-                .size_full()
-                .p_4()
-                .child(
-                    img(self.file.path.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .with_fallback(move || {
-                            div()
-                                .text_color(muted)
-                                .child("Can't preview this image.")
-                                .into_any_element()
-                        }),
-                )
-                .into_any_element(),
+            Body::Image(viewer) => self.image_body(viewer, cx),
             Body::Text {
                 editor,
                 preview: None,
