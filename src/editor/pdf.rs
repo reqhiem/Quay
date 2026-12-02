@@ -8,6 +8,7 @@ use async_channel::{Receiver, Sender};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache};
 use image::{Frame, RgbaImage};
 
@@ -523,7 +524,8 @@ fn render_page(pdf: &Pdf, index: usize, scale: f32) -> Option<Arc<RenderImage>> 
     if width == 0 || height == 0 {
         return None;
     }
-    let mut pixels = pixmap.data_as_u8_slice().to_vec();
+    // The background is opaque, so premultiplied or not is the same.
+    let mut pixels = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
     bgra(&mut pixels);
     let image = RgbaImage::from_raw(width, height, pixels)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
