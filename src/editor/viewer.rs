@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::fs;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
@@ -45,6 +46,14 @@ pub(super) struct Viewer {
     drag: Option<Point<Pixels>>,
     /// The pane, as last painted.
     pub(super) pane: Rc<Cell<Bounds<Pixels>>>,
+    clock: Clock,
+}
+
+/// An animation's place in its loop.
+#[derive(Clone, Copy)]
+enum Clock {
+    Playing(Instant),
+    Paused(Duration),
 }
 
 pub(super) enum State {
@@ -60,6 +69,21 @@ pub(super) struct Picture {
     pub(super) image: Arc<RenderImage>,
     /// Its size at 100%; an SVG's, or a scaled-down image's, isn't its pixel count.
     size: Size<Pixels>,
+    /// How long each frame shows.
+    delays: Vec<Duration>,
+}
+
+impl Picture {
+    fn new(image: Arc<RenderImage>, size: Size<Pixels>) -> Self {
+        let delays = (0..image.frame_count())
+            .map(|i| image.delay(i).into())
+            .collect();
+        Self {
+            image,
+            size,
+            delays,
+        }
+    }
 }
 
 impl Viewer {
@@ -72,7 +96,33 @@ impl Viewer {
             offset: Point::default(),
             drag: None,
             pane: Rc::default(),
+            clock: Clock::Paused(Duration::ZERO),
         }
+    }
+
+    pub(super) fn animated(&self) -> bool {
+        self.picture()
+            .is_some_and(|picture| picture.delays.len() > 1)
+    }
+
+    pub(super) fn playing(&self) -> bool {
+        self.animated() && matches!(self.clock, Clock::Playing(_))
+    }
+
+    pub(super) fn toggle_play(&mut self) {
+        self.clock = match self.clock {
+            Clock::Playing(start) => Clock::Paused(start.elapsed()),
+            Clock::Paused(elapsed) => Clock::Playing(Instant::now() - elapsed),
+        };
+    }
+
+    fn frame(&self) -> usize {
+        let elapsed = match self.clock {
+            Clock::Playing(start) => start.elapsed(),
+            Clock::Paused(elapsed) => elapsed,
+        };
+        self.picture()
+            .map_or(0, |picture| frame_at(&picture.delays, elapsed))
     }
 
     /// The header's "1920 × 1080 · 248 KB", or only the size until the image shows.
@@ -210,7 +260,7 @@ pub(super) fn decode(bytes: &[u8], svg: Option<&SvgRenderer>) -> Result<Picture,
             px(device.width.0 as f32 / SMOOTH_SVG_SCALE_FACTOR),
             px(device.height.0 as f32 / SMOOTH_SVG_SCALE_FACTOR),
         );
-        return Ok(Picture { image, size });
+        return Ok(Picture::new(image, size));
     }
     let format = image::guess_format(bytes)
         .map_err(|_| failed("It isn't in an image format Quay can read."))?;
@@ -233,10 +283,7 @@ pub(super) fn decode(bytes: &[u8], svg: Option<&SvgRenderer>) -> Result<Picture,
                 .map_err(failed)?,
         )?,
     };
-    Ok(Picture {
-        image: Arc::new(RenderImage::new(frames)),
-        size,
-    })
+    Ok(Picture::new(Arc::new(RenderImage::new(frames)), size))
 }
 
 fn still(mut decoder: impl ImageDecoder) -> Result<(Vec<Frame>, Size<Pixels>), State> {
@@ -325,6 +372,30 @@ pub(super) fn fit(image: Size<Pixels>, room: Size<Pixels>) -> f32 {
         .clamp(0., 1.)
 }
 
+/// The frame showing `elapsed` into an animation's loop. Like browsers, a delay of 10 ms or less
+/// counts as 100 ms.
+pub(super) fn frame_at(delays: &[Duration], elapsed: Duration) -> usize {
+    let delay = |&delay: &Duration| {
+        if delay <= Duration::from_millis(10) {
+            Duration::from_millis(100)
+        } else {
+            delay
+        }
+    };
+    let total = delays.iter().map(delay).sum::<Duration>().as_nanos();
+    if total == 0 {
+        return 0;
+    }
+    let mut left = elapsed.as_nanos() % total;
+    for (i, delay) in delays.iter().map(delay).enumerate() {
+        if left < delay.as_nanos() {
+            return i;
+        }
+        left -= delay.as_nanos();
+    }
+    0
+}
+
 fn room(pane: Size<Pixels>) -> Size<Pixels> {
     size(pane.width - MARGIN * 2., pane.height - MARGIN * 2.)
 }
@@ -384,8 +455,8 @@ impl FileView {
         }))
     }
 
-    /// Fit | 100%, then − 66% +, once the image shows.
-    pub(super) fn zoom_controls(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// Play or pause, Fit | 100%, then − 66% +, once the image shows.
+    pub(super) fn image_controls(&self, cx: &mut Context<Self>) -> Option<Div> {
         let Body::Image(viewer) = &self.body else {
             return None;
         };
@@ -393,9 +464,26 @@ impl FileView {
         let entity = cx.entity();
         let presets = [(None, "Fit", None), (Some(1.), "100%", None)];
         let center = Point::default();
+        let (icon, play) = if viewer.playing() {
+            (IconName::Pause, "Pause")
+        } else {
+            (IconName::Play, "Play")
+        };
         Some(
             h_flex()
                 .gap_1()
+                .when(viewer.animated(), |row| {
+                    row.child(
+                        Button::new("play")
+                            .icon(icon)
+                            .ghost()
+                            .xsmall()
+                            .tooltip(play)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_viewer(cx, Viewer::toggle_play)
+                            })),
+                    )
+                })
                 .child(
                     segmented(
                         "zoom",
@@ -511,6 +599,7 @@ impl FileView {
             State::Shown(picture) => {
                 let (image, natural) = (picture.image.clone(), picture.size);
                 let (zoom, offset, pane) = (viewer.zoom, viewer.offset, viewer.pane.clone());
+                let (frame, playing) = (viewer.frame(), viewer.playing());
                 let ring = self.focus.is_focused(window) && window.last_input_was_keyboard();
                 body.border_1()
                     .when(ring, |body| body.border_color(cx.theme().ring))
@@ -538,7 +627,8 @@ impl FileView {
                             |_, _, _| {},
                             move |bounds, (), window, _| {
                                 // The fitted scale the header shows changes with the pane.
-                                if pane.replace(bounds).size != bounds.size {
+                                let resized = pane.replace(bounds).size != bounds.size;
+                                if resized || (playing && window.is_window_active()) {
                                     window.request_animation_frame();
                                 }
                                 let placed = place(natural, zoom, offset, bounds);
@@ -549,7 +639,7 @@ impl FileView {
                                     Bounds::new(origin, placed.size),
                                     Corners::default(),
                                     image,
-                                    0,
+                                    frame,
                                     false,
                                 );
                                 painted.ok();

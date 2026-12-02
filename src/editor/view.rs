@@ -141,7 +141,7 @@ impl FileView {
                         ),
                 )
             })
-            .children(self.zoom_controls(cx))
+            .children(self.image_controls(cx))
             .when_some(format, |row, format| {
                 row.child(div().text_color(muted).child(format))
             })

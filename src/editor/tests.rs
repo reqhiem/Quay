@@ -4,7 +4,7 @@ use super::io::{
     transfer, write_atomic,
 };
 use super::viewer::{
-    self, MAX_IMAGE_BYTES, Picture, State, Viewer, fit, human, open_local, place, within,
+    self, MAX_IMAGE_BYTES, Picture, State, Viewer, fit, frame_at, human, open_local, place, within,
 };
 use super::{FileView, Fingerprint, Kind, kind};
 use crate::files::FilesPanel;
@@ -189,6 +189,16 @@ fn shown(picture: Result<Picture, State>) -> Picture {
     }
 }
 
+/// Two blank 4 × 5 frames.
+fn gif() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let frame = || image::Frame::new(image::RgbaImage::new(4, 5));
+    image::codecs::gif::GifEncoder::new(&mut bytes)
+        .encode_frames([frame(), frame()])
+        .unwrap();
+    bytes
+}
+
 fn label(len: u64, picture: Result<Picture, State>) -> Option<String> {
     Viewer::new(Some(len), picture).label()
 }
@@ -209,14 +219,7 @@ fn decode_should_read_the_size_of_a_png() {
 
 #[test]
 fn decode_should_keep_every_frame_of_a_gif() {
-    use image::codecs::gif::GifEncoder;
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = GifEncoder::new(&mut bytes);
-        let frame = || image::Frame::new(image::RgbaImage::new(4, 5));
-        encoder.encode_frames([frame(), frame()]).unwrap();
-    }
-    let picture = shown(viewer::decode(&bytes, None));
+    let picture = shown(viewer::decode(&gif(), None));
     assert_eq!(picture.image.frame_count(), 2);
     assert_eq!(label(10, Ok(picture)).unwrap(), "4 × 5 · 10 B");
 }
@@ -333,6 +336,16 @@ fn zoom_by_should_stop_at_what_fits_when_that_is_below_the_minimum() {
     assert_eq!(viewer.zoom, Some(0.05));
 }
 
+#[test]
+fn frame_at_should_loop_and_slow_down_instant_frames() {
+    let ms = std::time::Duration::from_millis;
+    let delays = [ms(100), ms(0), ms(200)];
+    let frames: Vec<usize> = [50, 150, 250, 450]
+        .map(|elapsed| frame_at(&delays, ms(elapsed)))
+        .into();
+    assert_eq!(frames, [0, 1, 2, 0]);
+}
+
 fn image_label(
     view: &gpui_kit::Entity<super::FileView>,
     cx: &mut gpui_kit::TestAppContext,
@@ -366,6 +379,22 @@ fn open_file(
     });
     cx.run_until_parked();
     opened
+}
+
+#[gpui_kit::test]
+fn reduce_motion_should_open_a_gif_paused(cx: &mut gpui_kit::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("quay-gif-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.gif");
+    std::fs::write(&path, gif()).unwrap();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (_, view) = open_file(&path, cx);
+    let playing = view.read_with(cx, |view, _| match &view.body {
+        super::Body::Image(viewer) => Some((viewer.animated(), viewer.playing())),
+        _ => None,
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(playing, Some((true, false)));
 }
 
 #[gpui_kit::test]

@@ -264,7 +264,11 @@ impl FileView {
                 // Recorded on failure too: a half-written file is read again once it changes.
                 this.disk = disk;
                 this.stale = None;
-                this.replace_body(Body::Image(Viewer::new(len, picture)), window, cx);
+                let mut viewer = Viewer::new(len, picture);
+                if !cx.reduce_motion() {
+                    viewer.toggle_play();
+                }
+                this.replace_body(Body::Image(viewer), window, cx);
                 cx.notify();
             })
             .ok();
