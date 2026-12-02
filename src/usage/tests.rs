@@ -161,6 +161,26 @@ fn session_id_should_be_a_v4_uuid() {
 }
 
 #[test]
+fn a_team_should_keep_and_save_its_leads_id_before_the_lead_logs() {
+    let launch = Launch {
+        location: crate::project::Location {
+            host: Host::Local,
+            path: "/w".into(),
+        },
+        path: "/w".into(),
+        agent: Agent::ClaudeTeams,
+        yolo: true,
+    };
+    let id = session_id();
+    let tracker = Tracker::resume(&launch, &id).unwrap();
+    assert!(!tracker.logged());
+    assert_eq!(
+        (tracker.session_id(), tracker.session()),
+        (Some(&*id), Some(&*id))
+    );
+}
+
+#[test]
 fn short_should_abbreviate() {
     assert_eq!(
         [850, 4_520, 45_300, 1_230_000].map(short),

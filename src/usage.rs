@@ -97,13 +97,12 @@ impl Tracker {
         })
     }
 
-    /// For a team, the lead's session: `claude --resume` doesn't bring teammates back.
+    /// Follows session `id` again, for a team the lead's: `claude --resume` doesn't bring
+    /// teammates back.
     pub fn resume(launch: &Launch, id: &str) -> Option<Self> {
         if !launch.agent.resumes() || launch.location.host != Host::Local {
             return None;
         }
-        // `claude --resume` fails when the session's log is gone.
-        let file = claude_log(id)?;
         issue(id);
         Some(Self {
             find: Find::Claude {
@@ -112,14 +111,27 @@ impl Tracker {
                 listed: None,
             },
             started: SystemTime::now(),
-            file: Some(file),
+            file: claude_log(id),
             offset: 0,
             log: Log::Claude(Claude::default()),
         })
     }
 
+    /// Whether the session has a log: Claude resumes only a session with one, and starts one
+    /// only under an id without.
+    pub fn logged(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// The session to save: a team's from the start, as its lead may log only once a restored
+    /// tab attached to it again; Claude Code's once it logs, following `/clear`.
     pub fn session(&self) -> Option<&str> {
         match &self.find {
+            Find::Claude {
+                id,
+                follows_clear: false,
+                ..
+            } => Some(id),
             Find::Claude { .. } => self.file.as_ref()?.file_stem()?.to_str(),
             Find::Codex { .. } => None,
         }

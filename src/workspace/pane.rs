@@ -107,16 +107,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Pane {
-        let resumed = resume.and_then(|id| Tracker::resume(&launch, &id));
-        let resuming = resumed.is_some();
         // A fresh id each new start: Claude refuses one it already has a log for.
-        let tracker = resumed.or_else(|| Tracker::new(&launch));
-        let session = tracker.as_ref().and_then(Tracker::session_id).map(|id| {
-            if resuming {
+        let tracker = resume
+            .and_then(|id| Tracker::resume(&launch, &id))
+            .or_else(|| Tracker::new(&launch));
+        let session = tracker.as_ref().and_then(|tracker| {
+            let id = tracker.session_id()?;
+            Some(if tracker.logged() {
                 Session::Resume(id)
             } else {
                 Session::Start(id)
-            }
+            })
         });
         // The view takes focus itself on creation.
         let view = match launch.agent {
