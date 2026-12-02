@@ -523,6 +523,8 @@ impl FilesPanel {
         let (letter, kind) = change.side(staged);
         let stat = change.stat[usize::from(!staged)].map(stat_label);
         let read_only = self.read_only();
+        let row = (staged, path.clone());
+        let show_actions = !read_only && (selected || self.hovered.as_ref() == Some(&row));
         let can_discard = !staged && change.kind != Kind::Conflict;
         let untracked = change.kind == Kind::Untracked;
         let action = |id: &'static str, icon: IconName, tip: &'static str| {
@@ -578,7 +580,6 @@ impl FilesPanel {
                 "{}:{path}",
                 if staged { "staged" } else { "change" }
             )))
-            .group("change-row")
             .role(Role::ListItem)
             .aria_label(change.path.clone())
             .aria_selected(selected)
@@ -598,6 +599,14 @@ impl FilesPanel {
                     row.hover(move |s| s.bg(hover))
                 }
             })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hovered = Some(row.clone());
+                } else if this.hovered.as_ref() == Some(&row) {
+                    this.hovered = None;
+                }
+                cx.notify();
+            }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.list_focus, cx);
                 this.open_diff(staged, open.clone(), cx);
@@ -625,23 +634,16 @@ impl FilesPanel {
                     .truncate()
                     .child(change.path.clone()),
             )
-            .when(read_only || !selected, |row| {
+            .when(!show_actions, |row| {
                 row.children(stat.map(|stat| {
                     div()
                         .flex_shrink_0()
                         .font_family(mono)
                         .text_color(theme.muted_foreground)
-                        .when(!read_only, |s| s.group_hover("change-row", |s| s.hidden()))
                         .child(stat)
                 }))
             })
-            .when(!read_only, |row| {
-                row.child(if selected {
-                    actions
-                } else {
-                    actions.hidden().group_hover("change-row", |s| s.flex())
-                })
-            })
+            .when(show_actions, |row| row.child(actions))
     }
 
     fn commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
