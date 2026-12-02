@@ -218,9 +218,9 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ToggleFiles, window, cx| this.toggle_files(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &AddLocalFolder, _, cx| {
+            .on_action(cx.listener(|this, _: &AddLocalFolder, window, cx| {
                 this.sidebar
-                    .update(cx, |sidebar, cx| sidebar.add_project(cx))
+                    .update(cx, |sidebar, cx| sidebar.add_project(window, cx))
             }))
             .child(title_bar)
             .child(

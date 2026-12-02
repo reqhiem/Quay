@@ -104,16 +104,19 @@ impl ProjectsSidebar {
     }
 
     /// Asks for a folder and adds it as a project with one local location.
-    pub fn add_project(&mut self, cx: &mut Context<Self>) {
+    pub fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Add project".into()),
         });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else {
-                return;
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match picked.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => return notify_picker_failed(&this, e.to_string(), cx),
+                Err(e) => return notify_picker_failed(&this, e.to_string(), cx),
             };
             let Some(path) = paths.into_iter().next() else {
                 return;
@@ -351,6 +354,18 @@ impl ProjectsSidebar {
         self.adding_ssh = Some((p, form));
         cx.notify();
     }
+}
+
+fn notify_picker_failed(
+    this: &WeakEntity<ProjectsSidebar>,
+    error: String,
+    cx: &mut AsyncWindowContext,
+) {
+    let message = format!("Couldn't open the folder picker: {error}");
+    this.update_in(cx, |_, window, cx| {
+        window.push_notification(Notification::error(message), cx);
+    })
+    .ok();
 }
 
 fn worktree_label(w: &Worktree) -> String {
