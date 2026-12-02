@@ -164,7 +164,7 @@ impl DiffView {
                 div()
                     .flex_shrink_0()
                     .text_color(muted)
-                    .child(if self.staged { "Staged" } else { "Changes" }),
+                    .child(if self.staged { "Staged" } else { "Unstaged" }),
             )
             .child(div().flex_shrink_0().text_color(muted).child(stat))
             .child(div().flex_1())

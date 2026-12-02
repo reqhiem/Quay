@@ -324,6 +324,7 @@ impl FilesPanel {
                 .id(label)
                 .role(Role::Tab)
                 .aria_label(label)
+                .flex_1()
                 .min_w_0()
                 .justify_center()
                 .gap_1p5()
@@ -366,24 +367,25 @@ impl FilesPanel {
                 this.source_control ^= true;
                 cx.notify();
             }))
-            .child(segment("Files", IconName::Folder, !self.source_control, false).flex_none())
+            .child(segment(
+                "Files",
+                IconName::Folder,
+                !self.source_control,
+                false,
+            ))
             .child(
-                segment(
-                    "Source control",
-                    IconName::GitBranch,
-                    self.source_control,
-                    true,
-                )
-                .flex_1()
-                .when(count > 0, |s| {
-                    s.child(
-                        div()
-                            .flex_shrink_0()
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(gpui_kit::rgb(theme::palette().text_subtle))
-                            .child(count.to_string()),
-                    )
-                }),
+                segment("Changes", IconName::GitBranch, self.source_control, true).when(
+                    count > 0,
+                    |s| {
+                        s.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(gpui_kit::rgb(theme::palette().text_subtle))
+                                .child(count.to_string()),
+                        )
+                    },
+                ),
             )
     }
 
@@ -452,7 +454,7 @@ impl FilesPanel {
         let (title, icon, tip) = if staged {
             ("Staged", IconName::Minus, "Unstage all")
         } else {
-            ("Changes", IconName::Plus, "Stage all")
+            ("Unstaged", IconName::Plus, "Stage all")
         };
         h_flex()
             .id(title)
