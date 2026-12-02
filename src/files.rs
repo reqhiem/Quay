@@ -181,6 +181,9 @@ pub struct FilesPanel {
     staged_open: bool,
     source_control: bool,
     selected: Option<(bool, String)>,
+    /// The change row under the pointer, whose actions render picks: GPUI lays out and prepaints
+    /// without hover styles, so toggling `display` on hover panics ("must call prepaint before paint").
+    hovered: Option<(bool, String)>,
     /// Where the selection was, so it stays put when its row moves to the other group.
     last_row: usize,
     selected_bounds: source_control::RowBounds,
@@ -300,6 +303,7 @@ impl FilesPanel {
             staged_open: true,
             source_control: false,
             selected: None,
+            hovered: None,
             last_row: 0,
             selected_bounds: Rc::default(),
             list_focus: cx.focus_handle().tab_stop(true),
