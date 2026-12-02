@@ -24,9 +24,9 @@ pub(super) const MAX_IMAGE_BYTES: u64 = 32 << 20;
 const MAX_PIXELS: u64 = 64 << 20;
 /// The longest side the GPU atlas takes everywhere; gpui caps SVGs the same. Longer images are
 /// scaled down to it.
-const MAX_SIDE: u32 = 8192;
+pub(super) const MAX_SIDE: u32 = 8192;
 /// Between the pane's edge and a fitted image.
-const MARGIN: Pixels = px(16.);
+pub(super) const MARGIN: Pixels = px(16.);
 const ZOOM_STEP: f32 = 1.25;
 /// Zooming out stops here, or at what fits if that's smaller.
 const MIN_ZOOM: f32 = 0.1;
@@ -228,23 +228,23 @@ pub(super) fn open_local(
     path: &Path,
     svg: Option<&SvgRenderer>,
 ) -> (Option<u64>, Result<Picture, State>) {
-    match read_capped(path) {
+    match read_capped(path, MAX_IMAGE_BYTES) {
         Err(e) => (None, Err(failed(e))),
         Ok((len, _)) if len > MAX_IMAGE_BYTES => (Some(len), Err(too_large(len))),
         Ok((len, bytes)) => (Some(len), decode(&bytes, svg)),
     }
 }
 
-/// The file's length and, within the cap, its bytes.
-fn read_capped(path: &Path) -> std::io::Result<(u64, Vec<u8>)> {
+/// The file's length and, within `cap`, its bytes.
+pub(super) fn read_capped(path: &Path, cap: u64) -> std::io::Result<(u64, Vec<u8>)> {
     let file = fs::File::open(path)?;
     let len = file.metadata()?.len();
-    if len > MAX_IMAGE_BYTES {
+    if len > cap {
         return Ok((len, Vec::new()));
     }
     let mut bytes = Vec::new();
     // One byte past the cap catches a file that grew since its size was read.
-    file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    file.take(cap + 1).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64, bytes))
 }
 
@@ -396,7 +396,7 @@ pub(super) fn within(w: u32, h: u32, frames: usize) -> Result<(), State> {
     ))
 }
 
-fn bgra(pixels: &mut [u8]) {
+pub(super) fn bgra(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -485,12 +485,23 @@ pub(super) fn place(
 }
 
 impl FileView {
-    fn zoomable(&self) -> Option<&dyn Zoomable> {
-        self.viewer().map(|viewer| viewer as _)
+    pub(super) fn zoomable(&self) -> Option<&dyn Zoomable> {
+        match &self.body {
+            Body::Pdf(doc) => Some(doc),
+            _ => self.viewer().map(|viewer| viewer as _),
+        }
     }
 
     fn zoomable_mut(&mut self) -> Option<&mut dyn Zoomable> {
-        self.viewer_mut().map(|viewer| viewer as _)
+        match &mut self.body {
+            Body::Pdf(doc) => Some(doc),
+            Body::Image(viewer)
+            | Body::Text {
+                preview: Some(Preview::Image(viewer)),
+                ..
+            } => Some(viewer),
+            _ => None,
+        }
     }
 
     fn update_viewer(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut dyn Zoomable)) {
@@ -605,7 +616,12 @@ impl FileView {
     }
 
     /// Ctrl+scroll zooms at the pointer; scrolling alone pans.
-    fn scroll_image(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn scroll_image(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let delta = event.delta.pixel_delta(window.line_height());
         self.update_viewer(cx, |viewer| {
             if event.modifiers.control {
@@ -617,7 +633,12 @@ impl FileView {
         });
     }
 
-    fn drag_image(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn drag_image(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(last) = self.drag else {
             return;
         };
@@ -630,12 +651,17 @@ impl FileView {
         }
     }
 
-    fn start_drag(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.drag = Some(event.position);
         cx.notify();
     }
 
-    fn end_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.drag = None;
         cx.notify();
     }

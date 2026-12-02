@@ -1,3 +1,4 @@
+use super::pdf::Doc;
 use super::*;
 
 impl FileView {
@@ -94,6 +95,7 @@ impl FileView {
                 preview: Some(Preview::Image(viewer)),
                 ..
             } => viewer.label(),
+            Body::Pdf(doc) => doc.len.map(viewer::human),
             Body::Text { crlf, .. } => Some(format!(
                 "{} · UTF-8 · {}",
                 language_label(&self.file.path),
@@ -110,9 +112,11 @@ impl FileView {
             }
             _ => None,
         };
-        // A remote image isn't watched: fetching it again is up to the user.
+        // A remote image or PDF isn't watched: fetching it again is up to the user.
         let reload = self.is_readonly()
-            && matches!(self.viewer(), Some(v) if !matches!(v.state, State::Fetching(_)));
+            && (matches!(self.viewer(), Some(v) if !matches!(v.state, State::Fetching(_)))
+                || matches!(self.document(), Some(doc) if !matches!(doc.state, Doc::Fetching(_))));
+        let external = self.system_copy();
         h_flex()
             .h(HEADER_HEIGHT)
             .flex_shrink_0()
@@ -133,6 +137,7 @@ impl FileView {
                 row.child(div().text_color(color).child(word))
             })
             .child(div().flex_1())
+            .children(self.page_nav(cx))
             .when_some(toggle, |row, (label, icon)| {
                 row.child(
                     Button::new("toggle-preview")
@@ -159,6 +164,22 @@ impl FileView {
                         .on_click(cx.listener(|this, _, window, cx| this.load(true, window, cx))),
                 )
             })
+            .when_some(external, |row, path| {
+                // A remote file can't open outside Quay until its copy is here.
+                row.child(
+                    Button::new("open-outside-header")
+                        .icon(IconName::ExternalLink)
+                        .label("Open in system viewer")
+                        .ghost()
+                        .xsmall()
+                        .disabled(path.is_none())
+                        .on_click(move |_, _, cx| {
+                            if let Some(path) = &path {
+                                cx.open_with_system(path);
+                            }
+                        }),
+                )
+            })
             .when(self.is_readonly(), |row| {
                 row.child(Icon::new(IconName::Lock).size_3p5().text_color(muted))
                     .child(div().text_color(muted).child("Read-only"))
@@ -181,9 +202,11 @@ impl Focusable for FileView {
 
 impl Render for FileView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_pages(window, cx);
+        self.sync_page_field(window, cx);
         let muted = cx.theme().muted_foreground;
         let body = match &self.body {
-            Body::Loading if matches!(self.kind, Kind::Image | Kind::Svg) => div()
+            Body::Loading if matches!(self.kind, Kind::Image | Kind::Svg | Kind::Pdf) => div()
                 .size_full()
                 .bg(cx.theme().sidebar)
                 .child(viewer::opening(self.name(), cx))
@@ -203,6 +226,7 @@ impl Render for FileView {
                 preview: Some(Preview::Image(viewer)),
                 ..
             } => self.image_body(viewer, window, cx),
+            Body::Pdf(doc) => self.pdf_body(doc, window, cx),
             Body::Text {
                 editor,
                 preview: None,
@@ -226,12 +250,17 @@ impl Render for FileView {
             } => DataTable::new(table).stripe(true).into_any_element(),
         };
         // On the body, not the root: a viewer's keys mustn't reach a field in the header.
-        let viewer = self.picture().is_some();
+        let viewer = if self.document().and_then(Document::layout).is_some() {
+            Some(format!("{IMAGE_CONTEXT} {PDF_CONTEXT}"))
+        } else {
+            self.picture().map(|_| IMAGE_CONTEXT.to_owned())
+        };
         v_flex()
             .size_full()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::save))
             .map(|root| Self::on_image_actions(root, cx))
+            .map(|root| Self::on_pdf_actions(root, cx))
             .child(self.header(cx))
             .children(self.banner(cx))
             .child(
@@ -239,7 +268,7 @@ impl Render for FileView {
                     .flex_1()
                     .min_h_0()
                     .track_focus(&self.focus)
-                    .when(viewer, |body| body.key_context(IMAGE_CONTEXT))
+                    .when_some(viewer, |body, context| body.key_context(context.as_str()))
                     .child(body),
             )
     }

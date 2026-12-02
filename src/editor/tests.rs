@@ -3,6 +3,7 @@ use super::io::{
     Fetched, SaveError, conflicts, decode, fetch_name, identity, remote_fetch, remote_read,
     save_file, transfer, write_atomic,
 };
+use super::pdf::{self, Doc};
 use super::viewer::{
     self, MAX_IMAGE_BYTES, Picture, State, Viewer, Zoomable as _, fit, frame_at, human, open_local,
     place, within,
@@ -20,6 +21,7 @@ fn kind_should_follow_the_extension() {
     assert_eq!(kind(Path::new("README.MD")), Kind::Markdown);
     assert_eq!(kind(Path::new("data.csv")), Kind::Csv);
     assert_eq!(kind(Path::new("logo.svg")), Kind::Svg);
+    assert_eq!(kind(Path::new("out/Report.PDF")), Kind::Pdf);
     assert_eq!(kind(Path::new("Makefile")), Kind::Text);
 }
 
@@ -643,4 +645,327 @@ fn transfer_should_stop_when_progress_says_so() {
     let fetched = transfer(command, &dir.join("copy"), 2 << 20, |done, _| done == 0);
     assert!(fetched.is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A PDF of `pages` blank pages, 200 × 100 points each.
+fn pdf(pages: usize) -> Vec<u8> {
+    let kids = (0..pages).map(|i| format!("{} 0 R", i + 3));
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+            kids.collect::<Vec<_>>().join(" ")
+        ),
+    ];
+    objects.extend(
+        (0..pages).map(|_| "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>".to_owned()),
+    );
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).bytes());
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for offset in offsets {
+        out.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    out.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .bytes(),
+    );
+    out
+}
+
+/// Encrypted with RC4 128-bit; the password is "secret".
+const LOCKED: &[u8] = include_bytes!("fixtures/locked.pdf");
+
+fn pages(doc: &Doc) -> Option<usize> {
+    match doc {
+        Doc::Shown(pages) => Some(pages.layout.len()),
+        _ => None,
+    }
+}
+
+#[test]
+fn open_should_show_every_page() {
+    assert_eq!(pages(&pdf::open(pdf(3).into(), "")), Some(3));
+}
+
+#[test]
+fn open_should_ask_for_a_password_and_flag_a_wrong_one() {
+    let locked = |password| match pdf::open(LOCKED.to_vec().into(), password) {
+        Doc::Locked { wrong, .. } => Some(wrong),
+        _ => None,
+    };
+    assert_eq!(locked(""), Some(false));
+    assert_eq!(locked("nope"), Some(true));
+    assert_eq!(pages(&pdf::open(LOCKED.to_vec().into(), "secret")), Some(1));
+}
+
+#[test]
+fn open_should_fail_on_garbage_and_on_no_pages() {
+    assert!(matches!(
+        pdf::open(b"not a pdf".to_vec().into(), ""),
+        Doc::Failed(_)
+    ));
+    assert!(matches!(pdf::open(pdf(0).into(), ""), Doc::Failed(_)));
+}
+
+#[test]
+fn why_should_lock_only_a_file_a_password_opens() {
+    use hayro::hayro_syntax::{DecryptionError, LoadPdfError};
+    assert_eq!(
+        pdf::why(LoadPdfError::Decryption(DecryptionError::PasswordProtected)),
+        None
+    );
+    for broken in [
+        LoadPdfError::Invalid,
+        LoadPdfError::Decryption(DecryptionError::MissingIDEntry),
+        LoadPdfError::Decryption(DecryptionError::InvalidEncryption),
+        LoadPdfError::Decryption(DecryptionError::UnsupportedAlgorithm),
+    ] {
+        assert!(pdf::why(broken).is_some(), "{broken:?}");
+    }
+}
+
+#[test]
+fn read_should_refuse_a_pdf_over_the_cap_before_reading_it() {
+    let dir = std::env::temp_dir().join(format!("quay-pdf-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("big.pdf");
+    // Sparse: its size is over the cap, its blocks aren't written.
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(pdf::MAX_PDF_BYTES + 1)
+        .unwrap();
+    let (len, doc) = pdf::read(&path, "");
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(len, Some(pdf::MAX_PDF_BYTES + 1));
+    assert!(matches!(doc, Doc::TooLarge(_)));
+}
+
+#[test]
+fn fetched_should_open_the_copy_and_keep_it_for_the_system_viewer() {
+    let dir = std::env::temp_dir().join(format!("quay-pdf-fetch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, local) = (dir.join("a b.pdf"), dir.join("copy.pdf"));
+    std::fs::write(&file, pdf(2)).unwrap();
+
+    let (result, _) = fetch_locally(&file, &local, pdf::MAX_PDF_BYTES);
+    let (len, copy, doc) = pdf::fetched(result, pdf::CacheCopy(local.clone()), "");
+    assert_eq!((len, pages(&doc)), (Some(pdf(2).len() as u64), Some(2)));
+    assert!(copy.is_some() && local.exists());
+    drop(copy);
+    assert!(!local.exists());
+
+    let (result, _) = fetch_locally(&file, &local, 10);
+    let (_, copy, doc) = pdf::fetched(result, pdf::CacheCopy(local.clone()), "");
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(copy.is_none() && matches!(doc, Doc::TooLarge(_)));
+}
+
+#[test]
+fn parse_page_should_clamp_to_the_pages_and_ignore_anything_else() {
+    let parse = |text| pdf::parse_page(text, 12);
+    assert_eq!(parse(" 3 "), Some(2));
+    assert_eq!(parse("0"), Some(0));
+    assert_eq!(parse("99"), Some(11));
+    assert_eq!(parse("99999999999999999999999"), Some(11));
+    assert_eq!((parse(""), parse("-1"), parse("2a")), (None, None, None));
+}
+
+/// Three pages 200 × 100, 100 × 300 and 200 × 100, 16 points apart.
+fn layout() -> pdf::Layout {
+    pdf::Layout::new(vec![size(200., 100.), size(100., 300.), size(200., 100.)])
+}
+
+#[test]
+fn layout_should_stack_the_pages_centred_across() {
+    let layout = layout();
+    let origin = point(px(0.), px(0.));
+    assert_eq!(layout.top(2), 432.);
+    assert_eq!(
+        layout.bounds(1, origin, 2.),
+        Bounds::new(point(px(100.), px(232.)), size(px(200.), px(600.)))
+    );
+}
+
+#[test]
+fn layout_should_fit_the_widest_page_to_the_pane() {
+    assert_eq!(layout().fit(size(px(480.), px(100.))), 2.);
+}
+
+#[test]
+fn layout_should_find_the_pages_in_view() {
+    let layout = layout();
+    let pane = Bounds::new(point(px(0.), px(0.)), size(px(232.), px(150.)));
+    assert_eq!(layout.visible(point(0., 0.), 1., pane), 0..2);
+    assert_eq!(layout.visible(point(0., 200.), 1., pane), 1..2);
+    assert_eq!(layout.page_at(105.), 0);
+    assert_eq!(layout.page_at(116.), 1);
+}
+
+#[test]
+fn layout_should_stop_scrolling_at_the_last_page_and_count_it_current() {
+    let layout = layout();
+    let pane = size(px(232.), px(100.));
+    let end = layout.clamp(point(0., f32::MAX), 1., pane);
+    // 532 points of pages and two 16-pixel margins, in a 100-pixel pane.
+    assert_eq!(end, point(0., 464.));
+    assert_eq!(layout.current(end, 1., pane), 2);
+    assert_eq!(layout.current(point(0., 300.), 1., pane), 1);
+}
+
+fn open_pdf(
+    bytes: &[u8],
+    name: &str,
+    cx: &mut TestAppContext,
+) -> (
+    std::path::PathBuf,
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<FileView>,
+) {
+    let dir = std::env::temp_dir().join(format!("quay-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.pdf");
+    std::fs::write(&path, bytes).unwrap();
+    let (window, view) = open_file(&path, cx);
+    // Lays the pages out in the pane, so they have a size to scroll in.
+    cx.update_window(window, |_, window, _| window.refresh())
+        .unwrap();
+    cx.run_until_parked();
+    (dir, window, view)
+}
+
+fn page(view: &gpui_kit::Entity<FileView>, cx: &mut TestAppContext) -> Option<usize> {
+    view.read_with(cx, |view, _| view.document().map(|doc| doc.page))
+}
+
+#[gpui_kit::test]
+fn page_keys_should_turn_pages_only_in_the_pdf(cx: &mut TestAppContext) {
+    let (dir, window, view) = open_pdf(&pdf(5), "pdf-keys", cx);
+    cx.update(super::init);
+    cx.update_window(window, |_, window, cx| {
+        let focus = gpui_kit::Focusable::focus_handle(view.read(cx), cx);
+        window.focus(&focus, cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(window, "pagedown pagedown");
+    let down = page(&view, cx);
+    cx.simulate_keystrokes(window, "end");
+    let end = page(&view, cx);
+    cx.simulate_keystrokes(window, "pageup home");
+    let home = page(&view, cx);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!((down, end, home), (Some(2), Some(4), Some(0)));
+}
+
+#[gpui_kit::test]
+fn page_field_should_type_digits_and_jump_on_enter(cx: &mut TestAppContext) {
+    let (dir, window, view) = open_pdf(&pdf(5), "pdf-field", cx);
+    cx.update(super::init);
+    let field = view.read_with(cx, |view, _| view.document().unwrap().page_field.clone());
+    cx.update_window(window, |_, window, cx| {
+        field.update(cx, |field, cx| {
+            field.set_value("", window, cx);
+            field.focus(window, cx);
+        })
+    })
+    .unwrap();
+    cx.simulate_keystrokes(window, "1 0");
+    let typed = field.read_with(cx, |field, _| field.value().to_string());
+    let zoom = view.read_with(cx, |view, _| view.zoomable().and_then(|z| z.zoom()));
+    cx.simulate_keystrokes(window, "enter");
+    let shown = field.read_with(cx, |field, _| field.value().to_string());
+    let jumped = page(&view, cx);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!((typed.as_str(), zoom), ("10", None));
+    assert_eq!((jumped, shown.as_str()), (Some(4), "5"));
+}
+
+#[gpui_kit::test]
+fn check_disk_should_reload_a_pdf_at_the_same_page(cx: &mut TestAppContext) {
+    let (dir, window, view) = open_pdf(&pdf(5), "pdf-reload", cx);
+    view.update(cx, |view, _| view.document_mut().unwrap().go_to(3));
+    std::fs::write(dir.join("a.pdf"), pdf(6)).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| view.check_disk(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let shown = view.read_with(cx, |view, _| {
+        let doc = view.document().unwrap();
+        (doc.layout().map(|layout| layout.len()), doc.page)
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(shown, (Some(6), 3));
+}
+
+#[gpui_kit::test]
+fn zoom_should_keep_the_point_under_the_pointer_and_pan_should_turn_pages(cx: &mut TestAppContext) {
+    let (dir, _, view) = open_pdf(&pdf(5), "pdf-zoom", cx);
+    let (before, after, page) = view.update(cx, |view, _| {
+        let doc = view.document_mut().unwrap();
+        let layout = doc.layout().unwrap().clone();
+        let pane = doc.pane();
+        let at = |doc: &pdf::Document| {
+            let scale = doc.scale(doc.zoom()).unwrap();
+            let origin = layout.origin(doc.pos, scale, pane);
+            let at = pane.center() + point(px(20.), px(10.));
+            (
+                (at.x - origin.x).as_f32() / scale,
+                (at.y - origin.y).as_f32() / scale,
+            )
+        };
+        doc.go_to(2);
+        let before = at(doc);
+        let fit = doc.scale(None).unwrap();
+        doc.zoom_to(Some(fit * 2.), point(px(20.), px(10.)));
+        let after = at(doc);
+        doc.zoom_to(None, Point::default());
+        doc.go_to(0);
+        doc.pan(point(px(0.), px(-layout.top(3) * fit)));
+        (before, after, doc.page)
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+    let close = (before.0 - after.0).abs() < 0.01 && (before.1 - after.1).abs() < 0.01;
+    assert_eq!((close, page), (true, 3), "{before:?} → {after:?}");
+}
+
+#[gpui_kit::test]
+fn unlock_should_flag_a_wrong_password_then_open_with_the_right_one(cx: &mut TestAppContext) {
+    let (dir, window, view) = open_pdf(LOCKED, "pdf-unlock", cx);
+    cx.update(super::init);
+    let field = view.read_with(cx, |view, _| {
+        view.document().unwrap().password_field.clone()
+    });
+    cx.update_window(window, |_, window, cx| {
+        field.update(cx, |field, cx| field.focus(window, cx))
+    })
+    .unwrap();
+    cx.simulate_keystrokes(window, "1 0 -");
+    let typed = field.read_with(cx, |field, _| field.value().to_string());
+    let unlock = |password: &str, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            field.update(cx, |field, cx| {
+                field.set_value(password.to_owned(), window, cx)
+            });
+            view.update(cx, |view, cx| view.unlock(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| match &view.document().unwrap().state {
+            Doc::Locked { wrong, .. } => Some(*wrong),
+            _ => None,
+        })
+    };
+    let wrong = unlock("nope", cx);
+    let right = unlock("secret", cx);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!((typed.as_str(), wrong, right), ("10-", Some(true), None));
 }
