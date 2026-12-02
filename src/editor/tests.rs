@@ -757,16 +757,22 @@ fn fetched_should_open_the_copy_and_keep_it_for_the_system_viewer() {
     std::fs::write(&file, pdf(2)).unwrap();
 
     let (result, _) = fetch_locally(&file, &local, pdf::MAX_PDF_BYTES);
-    let (len, copy, doc) = pdf::fetched(result, pdf::CacheCopy(local.clone()), "");
+    let (len, keep, doc) = pdf::fetched(result, &local, "");
     assert_eq!((len, pages(&doc)), (Some(pdf(2).len() as u64), Some(2)));
-    assert!(copy.is_some() && local.exists());
-    drop(copy);
+    assert!(keep && local.exists());
+    drop(pdf::CacheCopy(local.clone()));
     assert!(!local.exists());
 
     let (result, _) = fetch_locally(&file, &local, 10);
-    let (_, copy, doc) = pdf::fetched(result, pdf::CacheCopy(local.clone()), "");
+    let (_, keep, doc) = pdf::fetched(result, &local, "");
+    assert!(!keep && matches!(doc, Doc::TooLarge(_)));
+
+    // A fetch stopped midway deletes what it wrote.
+    std::fs::write(&local, b"%PDF-1.").unwrap();
+    let (_, keep, _) = pdf::fetched(Err("stopped".into()), &local, "");
+    let gone = !local.exists();
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(copy.is_none() && matches!(doc, Doc::TooLarge(_)));
+    assert!(!keep && gone);
 }
 
 #[test]

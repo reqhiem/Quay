@@ -52,7 +52,8 @@ pub(super) struct Document {
     pane: Rc<Cell<Bounds<Pixels>>>,
     /// What opened the file, tried again when it reloads.
     password: String,
-    /// A remote file's local copy, which the system viewer opens.
+    /// A remote file's local copy, which the system viewer opens once fetched. It's here from
+    /// the fetch's start, so quitting midway deletes it too.
     pub(super) copy: Option<CacheCopy>,
     pub(super) page_field: Entity<InputState>,
     pub(super) password_field: Entity<InputState>,
@@ -395,36 +396,36 @@ pub(super) fn read(path: &Path, password: &str) -> (Option<u64>, Doc) {
     }
 }
 
-/// Fetches a remote PDF into the cache and opens the copy, which stays for the system viewer.
+/// Fetches a remote PDF into `local` and opens it; `true` keeps the copy for the system viewer.
 pub(super) fn fetch(
     dest: &str,
     path: &Path,
+    local: &Path,
     password: &str,
     progress: impl FnMut(u64, u64) -> bool,
-) -> (Option<u64>, Option<CacheCopy>, Doc) {
-    let copy = match io::cache_file(path) {
-        Ok(local) => CacheCopy(local),
-        Err(e) => return (None, None, failed(e)),
-    };
-    let result = io::fetch(dest, path, &copy.0, MAX_PDF_BYTES, progress);
-    fetched(result, copy, password)
+) -> (Option<u64>, bool, Doc) {
+    let result = io::fetch(dest, path, local, MAX_PDF_BYTES, progress);
+    fetched(result, local, password)
 }
 
-/// Opens what a fetch copied into `copy`, keeping it unless it's over the cap.
+/// Opens what a fetch copied into `local`, and keeps the copy unless the fetch failed or the file
+/// is over the cap. Otherwise it's deleted here, even if the tab that wanted it has closed.
 pub(super) fn fetched(
     result: Result<Fetched, String>,
-    copy: CacheCopy,
+    local: &Path,
     password: &str,
-) -> (Option<u64>, Option<CacheCopy>, Doc) {
-    match result {
-        Ok(Fetched::Copied(_)) => {
-            let (len, doc) = read(&copy.0, password);
-            let keep = !matches!(doc, Doc::TooLarge(_));
-            (len, keep.then_some(copy), doc)
-        }
-        Ok(Fetched::TooLarge(len)) => (Some(len), None, too_large(len)),
-        Err(e) => (None, None, failed(e)),
+) -> (Option<u64>, bool, Doc) {
+    let copied = matches!(result, Ok(Fetched::Copied(_)));
+    let (len, doc) = match result {
+        Ok(Fetched::Copied(_)) => read(local, password),
+        Ok(Fetched::TooLarge(len)) => (Some(len), too_large(len)),
+        Err(e) => (None, failed(e)),
+    };
+    let keep = copied && !matches!(doc, Doc::TooLarge(_));
+    if !keep {
+        let _ = fs::remove_file(local);
     }
+    (len, keep, doc)
 }
 
 /// Opens `data` with `password`, or says why it can't.
@@ -570,23 +571,32 @@ impl FileView {
             return;
         };
         let password = doc.password.clone();
+        let mut local = None;
         if file.host != Host::Local {
             doc.copy = None;
+            match io::cache_file(&file.path) {
+                Ok(path) => local = Some(path),
+                Err(e) => {
+                    doc.set_state(failed(e), window, cx);
+                    return;
+                }
+            }
+            doc.copy = local.clone().map(CacheCopy);
             doc.set_state(Doc::Fetching(0), window, cx);
         }
         let (progress, fetched) = async_channel::unbounded();
         let read = cx.background_spawn(async move {
-            match &file.host {
-                Host::Local => {
-                    let disk = identity(&file.path);
-                    let (len, doc) = read(&file.path, &password);
-                    (disk, len, None, doc)
-                }
-                Host::Ssh(dest) => {
+            match (&file.host, local) {
+                (Host::Ssh(dest), Some(local)) => {
                     // Dropping the tab drops the receiver, which stops the copy.
                     let progress = |done, len| progress.try_send((done, len)).is_ok();
-                    let (len, copy, doc) = fetch(dest, &file.path, &password, progress);
-                    (None, len, copy, doc)
+                    let (len, keep, doc) = fetch(dest, &file.path, &local, &password, progress);
+                    (None, len, keep, doc)
+                }
+                _ => {
+                    let disk = identity(&file.path);
+                    let (len, doc) = read(&file.path, &password);
+                    (disk, len, true, doc)
                 }
             }
         });
@@ -601,14 +611,16 @@ impl FileView {
                 })
                 .ok();
             }
-            let (disk, len, copy, state) = read.await;
+            let (disk, len, keep, state) = read.await;
             this.update_in(cx, |this, window, cx| {
                 // Recorded on failure too: a half-written file is read again once it changes.
                 this.disk = disk;
                 this.stale = None;
                 if let Some(doc) = this.document_mut() {
                     doc.len = len;
-                    doc.copy = copy;
+                    if !keep {
+                        doc.copy = None;
+                    }
                     doc.set_state(state, window, cx);
                     cx.notify();
                 }
@@ -813,7 +825,11 @@ impl FileView {
         let doc = self.document()?;
         Some(match &self.file.host {
             Host::Local => Some(self.file.path.clone()),
-            Host::Ssh(_) => doc.copy.as_ref().map(|copy| copy.0.clone()),
+            Host::Ssh(_) => doc
+                .copy
+                .as_ref()
+                .filter(|_| !matches!(doc.state, Doc::Fetching(_)))
+                .map(|copy| copy.0.clone()),
         })
     }
 
