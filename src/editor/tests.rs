@@ -1,6 +1,9 @@
 use super::csv::parse_csv;
 use super::io::{SaveError, conflicts, decode, identity, remote_read, save_file, write_atomic};
-use super::{Fingerprint, Kind, kind};
+use super::{FileView, Fingerprint, Kind, kind};
+use crate::files::FilesPanel;
+use crate::project::{Host, Location};
+use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
@@ -133,5 +136,33 @@ fn write_atomic_should_keep_permissions_and_symlinks() {
         2,
         "temp file left behind"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui_kit::test]
+fn write_should_not_create_a_local_file_for_a_read_only_one(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = std::env::temp_dir().join(format!("quay-readonly-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("remote.txt");
+    let (window, view) = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let files = cx.new(|cx| FilesPanel::new(window, cx));
+            let location = Location {
+                host: Host::Ssh("quay-test.invalid".into()),
+                path: path.clone(),
+            };
+            cx.new(|cx| FileView::new(location, dir.clone(), files, window, cx))
+        })
+        .unwrap()
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.loaded(Ok("remote".into()), None, true, window, cx);
+            assert!(view.write(false, cx).is_ok());
+        })
+    })
+    .unwrap();
+    assert!(!path.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
