@@ -61,8 +61,12 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// Asks the workspace to open a file of the current worktree, by absolute path.
-pub struct OpenFile(pub Location);
+/// Asks the workspace to open a file of the current worktree, by absolute path: in the preview
+/// tab, or kept open when `keep`.
+pub struct OpenFile {
+    pub file: Location,
+    pub keep: bool,
+}
 
 pub struct OpenDiff {
     pub path: String,
@@ -258,7 +262,7 @@ impl FilesPanel {
             InputEvent::Change => this.update_hits(true, cx),
             InputEvent::PressEnter { .. } => {
                 if let Some(hit) = this.hits.get(this.hit) {
-                    this.open(&hit.path.clone(), cx);
+                    this.open(&hit.path.clone(), false, cx);
                 }
             }
             _ => {}
@@ -555,11 +559,14 @@ impl FilesPanel {
         file.path.strip_prefix(&self.worktree.path).ok()?.to_str()
     }
 
-    fn open(&self, relative: &str, cx: &mut Context<Self>) {
-        cx.emit(OpenFile(Location {
-            host: self.worktree.host.clone(),
-            path: self.worktree.path.join(relative),
-        }));
+    fn open(&self, relative: &str, keep: bool, cx: &mut Context<Self>) {
+        cx.emit(OpenFile {
+            file: Location {
+                host: self.worktree.host.clone(),
+                path: self.worktree.path.join(relative),
+            },
+            keep,
+        });
     }
 
     /// Rereads the tree and git changes now, e.g. after a save.
@@ -859,7 +866,9 @@ impl FilesPanel {
                     row.bg(theme.list_active).border_color(theme.ring)
                 })
                 .when(!selected, |row| row.hover(|s| s.bg(theme.list_hover)))
-                .on_click(cx.listener(move |this, _, _, cx| this.open(&path, cx)))
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    this.open(&path, event.click_count() > 1, cx)
+                }))
                 .child(Icon::new(icon).size_4().text_color(icon_color(icon, cx)))
                 .child(
                     div().flex_shrink_0().child(
@@ -988,8 +997,9 @@ impl Render for FilesPanel {
                             })
                         })
                         .when(!entry.is_folder() && !is_placeholder, |row| {
-                            row.on_click(move |_, _, cx| {
-                                panel.update(cx, |panel, cx| panel.open(&id, cx)).ok();
+                            row.on_click(move |event, _, cx| {
+                                let keep = event.click_count() > 1;
+                                panel.update(cx, |panel, cx| panel.open(&id, keep, cx)).ok();
                             })
                         })
                         .child(
@@ -1045,7 +1055,7 @@ impl Render for FilesPanel {
                     .filter(|e| !e.is_folder() && !e.is_disabled())
                 {
                     let id = entry.item().id.clone();
-                    this.open(&id, cx);
+                    this.open(&id, false, cx);
                 }
             }))
             .child(body);

@@ -108,6 +108,18 @@ pub(super) struct TabSet {
     pub(super) tabs: Vec<Tab>,
     pub(super) active: usize,
     pub(super) history: History<usize>,
+    /// The file tab a click replaces; it isn't kept until it is edited, saved or double-clicked.
+    pub(super) preview: Option<usize>,
+}
+
+/// Where a clicked file goes.
+#[derive(Debug, PartialEq)]
+pub(super) enum Place {
+    /// The tab already showing it.
+    Show(usize),
+    /// The preview tab, whose file it replaces.
+    Replace(usize),
+    New,
 }
 
 impl TabSet {
@@ -125,6 +137,9 @@ impl TabSet {
     pub(super) fn remove(&mut self, ix: usize) -> Tab {
         let tab = self.tabs.remove(ix);
         self.history.remove(tab.id());
+        if self.preview == Some(tab.id()) {
+            self.preview = None;
+        }
         if ix < self.active {
             self.active -= 1;
         }
@@ -134,6 +149,26 @@ impl TabSet {
             self.activate(self.active.min(self.tabs.len() - 1));
         }
         tab
+    }
+
+    /// The tab that `shows` the file, else the preview tab; never a terminal or diff tab.
+    pub(super) fn place(&self, shows: impl Fn(&Tab) -> bool) -> Place {
+        if let Some(ix) = self.tabs.iter().position(shows) {
+            Place::Show(ix)
+        } else if let Some(ix) = self.tabs.iter().position(|t| Some(t.id()) == self.preview) {
+            Place::Replace(ix)
+        } else {
+            Place::New
+        }
+    }
+
+    /// Keeps tab `id` open if it is the preview; whether it was.
+    pub(super) fn keep(&mut self, id: usize) -> bool {
+        let was = self.preview == Some(id);
+        if was {
+            self.preview = None;
+        }
+        was
     }
 }
 
@@ -226,31 +261,57 @@ impl Workspace {
         set.tabs.get_mut(set.active)
     }
 
-    /// Opens `path` in a file tab of the selected worktree, or focuses the tab that already
-    /// shows it.
+    /// Shows `file` in the selected worktree's preview tab, or kept open when `keep`; a tab that
+    /// already shows it gets focus instead.
     pub(super) fn open_file(
         &mut self,
         file: Location,
+        keep: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(key) = self.current.clone() else {
             return;
         };
-        let open = self.set().and_then(|set| {
-            set.tabs
-                .iter()
-                .position(|tab| matches!(tab, Tab::File(tab) if *tab.view.read(cx).file() == file))
+        let place = self.set().map_or(Place::New, |set| {
+            set.place(|tab| matches!(tab, Tab::File(tab) if *tab.view.read(cx).file() == file))
         });
-        if let Some(ix) = open {
-            return self.select_tab(ix, window, cx);
-        }
         let root = self.files.read(cx).worktree().path.clone();
-        self.add_file_tab(key, file, root, window, cx);
+        match place {
+            Place::Show(ix) => {
+                if keep && let Some(id) = self.set().map(|set| set.tabs[ix].id()) {
+                    self.keep_tab(id, cx);
+                }
+                return self.select_tab(ix, window, cx);
+            }
+            Place::Replace(ix) => {
+                let id = self.sets[&key].tabs[ix].id();
+                let tab = self.file_tab(id, file, root, window, cx);
+                let set = self.sets.entry(key).or_default();
+                set.tabs[ix] = tab;
+                set.activate(ix);
+                if keep {
+                    set.keep(id);
+                }
+            }
+            Place::New => {
+                let id = self.add_file_tab(key.clone(), file, root, window, cx);
+                if !keep {
+                    self.sets.entry(key).or_default().preview = Some(id);
+                }
+            }
+        }
         self.focus_active(window, cx);
         // File tabs count too: they block removing the worktree under an unsaved editor.
         self.sync_sidebar(cx);
         self.save_tabs(cx);
+    }
+
+    /// Keeps tab `id` open if it is a preview tab.
+    pub(super) fn keep_tab(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.sets.values_mut().any(|set| set.keep(id)) {
+            cx.notify();
+        }
     }
 
     pub(super) fn open_diff(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
@@ -280,6 +341,7 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Adds and activates a file tab; returns its id.
     fn add_file_tab(
         &mut self,
         key: Location,
@@ -287,22 +349,42 @@ impl Workspace {
         root: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> usize {
+        let id = self.next_pane_id();
+        let tab = self.file_tab(id, file, root, window, cx);
+        let set = self.sets.entry(key).or_default();
+        set.tabs.push(tab);
+        set.activate(set.tabs.len() - 1);
+        id
+    }
+
+    fn file_tab(
+        &mut self,
+        id: usize,
+        file: Location,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Tab {
         let files = self.files.clone();
         let view = cx.new(|cx| FileView::new(file, root, files, window, cx));
-        // The tab shows the file's unsaved state.
-        let dirty = cx.observe(&view, |_, _, cx| cx.notify());
-        let saved = cx.subscribe(&view, |this, _, FileEvent::Saved, cx| {
+        // The tab shows the file's unsaved state. An edit keeps a preview tab open for good, so
+        // an undo back to the saved text doesn't make it one again.
+        let dirty = cx.observe(&view, move |this, view, cx| {
+            if view.read(cx).is_dirty() {
+                this.keep_tab(id, cx);
+            }
+            cx.notify()
+        });
+        let saved = cx.subscribe(&view, move |this, _, FileEvent::Saved, cx| {
+            this.keep_tab(id, cx);
             this.files.update(cx, |files, cx| files.refresh(cx))
         });
-        let id = self.next_pane_id();
-        let set = self.sets.entry(key).or_default();
-        set.tabs.push(Tab::File(FileTab {
+        Tab::File(FileTab {
             id,
             view,
             _subscriptions: vec![dirty, saved],
-        }));
-        set.activate(set.tabs.len() - 1);
+        })
     }
 
     pub(super) fn new_tab_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -579,7 +661,7 @@ impl Workspace {
         for tab in saved.tabs {
             match tab {
                 SavedTab::File { file } => {
-                    self.add_file_tab(key.clone(), file, key.path.clone(), window, cx)
+                    self.add_file_tab(key.clone(), file, key.path.clone(), window, cx);
                 }
                 SavedTab::Panes {
                     agent,
@@ -671,7 +753,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     // Not a glob: gpui_kit's `test` macro would shadow the std one.
-    use super::{Agent, HashMap, Host, Layout, Location, PaneTab, Tab, TabSet, find_tab};
+    use super::{Agent, HashMap, Host, Layout, Location, PaneTab, Place, Tab, TabSet, find_tab};
 
     fn tab(id: usize) -> Tab {
         Tab::Panes(PaneTab {
@@ -727,5 +809,32 @@ mod tests {
         let mut set = set(&[1], 0);
         set.remove(0);
         assert!(set.active().is_none() && !set.history.can_go_back());
+    }
+
+    #[test]
+    fn place_should_show_an_open_file_else_replace_the_preview_else_open_a_tab() {
+        let mut set = set(&[1, 2, 3], 0);
+        assert_eq!(set.place(|tab| tab.id() == 3), Place::Show(2));
+        assert_eq!(set.place(|_| false), Place::New);
+        set.preview = Some(2);
+        assert_eq!(set.place(|tab| tab.id() == 3), Place::Show(2));
+        assert_eq!(set.place(|_| false), Place::Replace(1));
+    }
+
+    #[test]
+    fn keep_should_end_the_preview_only_for_its_tab() {
+        let mut set = set(&[1, 2], 0);
+        set.preview = Some(2);
+        assert!(!set.keep(1));
+        assert!(set.keep(2));
+        assert_eq!(set.place(|_| false), Place::New);
+    }
+
+    #[test]
+    fn remove_should_end_the_preview_with_its_tab() {
+        let mut set = set(&[1, 2], 0);
+        set.preview = Some(2);
+        set.remove(1);
+        assert_eq!(set.preview, None);
     }
 }
