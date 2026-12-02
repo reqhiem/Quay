@@ -107,9 +107,11 @@ pub fn palette() -> &'static Palette {
     }
 }
 
-const FONTS: [&[u8]; 5] = [
+const FONTS: [&[u8]; 7] = [
     include_bytes!("../assets/fonts/Geist-Regular.ttf"),
+    include_bytes!("../assets/fonts/Geist-Italic.ttf"),
     include_bytes!("../assets/fonts/Geist-Medium.ttf"),
+    include_bytes!("../assets/fonts/Geist-MediumItalic.ttf"),
     include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
     include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
     include_bytes!("../assets/fonts/GeistMono-Bold.ttf"),

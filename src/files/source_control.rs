@@ -268,9 +268,11 @@ impl FilesPanel {
                         .icon(IconName::FileDiff),
                     )
                     .item(
-                        act("Open file", |this, _, path, _, cx| this.open(&path, cx))
-                            .icon(IconName::File)
-                            .disabled(deleted),
+                        act("Open file", |this, _, path, _, cx| {
+                            this.open(&path, false, cx)
+                        })
+                        .icon(IconName::File)
+                        .disabled(deleted),
                     )
                     .when(!read_only, |menu| {
                         menu.item(if staged {

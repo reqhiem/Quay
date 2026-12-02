@@ -41,6 +41,7 @@ actions!(
         SplitRight,
         SplitDown,
         ClosePane,
+        KeepTabOpen,
         ToggleSidebar,
         ToggleFiles,
         EndTeam,
@@ -61,6 +62,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", SplitRight, None),
         KeyBinding::new("ctrl-shift-e", SplitDown, None),
         KeyBinding::new("ctrl-shift-w", ClosePane, None),
+        KeyBinding::new("ctrl-shift-k", KeepTabOpen, None),
         KeyBinding::new("ctrl-shift-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-f", ToggleFiles, None),
         KeyBinding::new("ctrl-enter", EndTeam, None),
@@ -130,7 +132,7 @@ impl Workspace {
             },
         );
         let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
-            this.open_file(event.0.clone(), window, cx)
+            this.open_file(event.file.clone(), event.keep, window, cx)
         });
         let diff = cx.subscribe(&files, |this, _, event: &OpenDiff, cx| {
             this.open_diff(event.path.clone(), event.staged, cx)
@@ -216,6 +218,11 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ClosePane, window, cx| this.close_focused(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &KeepTabOpen, _, cx| {
+                if let Some(id) = this.active_tab().map(Tab::id) {
+                    this.keep_tab(id, cx)
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
             )
