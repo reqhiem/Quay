@@ -615,7 +615,9 @@ impl Render for ProjectsSidebar {
                             .xsmall()
                             .icon(IconName::Plus)
                             .tooltip("Add project…")
-                            .on_click(cx.listener(|this, _, _, cx| this.add_project(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.add_project(window, cx)),
+                            ),
                     ),
             )
             .children(rows)
