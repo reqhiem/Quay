@@ -7,3 +7,4 @@ Icon=quay
 Terminal=false
 Categories=Development;
 StartupWMClass=io.github.reqhiem.Quay
+StartupNotify=true
