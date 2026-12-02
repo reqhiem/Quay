@@ -468,8 +468,10 @@ impl Workspace {
         let Some((key, ix)) = find_tab(&self.sets, id) else {
             return;
         };
-        if let Some(set) = self.sets.get_mut(&key) {
-            set.remove(ix);
+        if let Some(set) = self.sets.get_mut(&key)
+            && let Tab::Panes(tab) = set.remove(ix)
+        {
+            tab.panes.values().for_each(|pane| pane.end());
         }
         self.sync_sidebar(cx);
         self.save_tabs(cx);
@@ -535,7 +537,9 @@ impl Workspace {
             tab.focused = order[if ix == 0 { 1 } else { ix - 1 }];
         }
         tab.layout = layout;
-        tab.panes.remove(&closing);
+        if let Some(pane) = tab.panes.remove(&closing) {
+            pane.end();
+        }
         self.sync_sidebar(cx);
         self.save_tabs(cx);
         if self.current.as_ref() == Some(&key) {
@@ -592,7 +596,7 @@ impl Workspace {
                             agent: saved.agent,
                             yolo: saved.yolo,
                         };
-                        panes.insert(id, self.new_pane(id, launch, saved.session, window, cx));
+                        panes.insert(id, self.new_pane(id, launch, Some(saved), window, cx));
                     }
                     let order = layout.panes();
                     let tab_id = self.next_pane_id();
@@ -619,6 +623,8 @@ impl Workspace {
             set.activate(saved.active.min(set.tabs.len() - 1));
         }
         self.sync_sidebar(cx);
+        // A team saved without a tmux session got one.
+        self.save_tabs(cx);
     }
 
     pub(super) fn save_tabs(&mut self, cx: &App) {

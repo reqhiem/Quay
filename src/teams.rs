@@ -2,9 +2,9 @@
 //! a pane header. Quay lays the panes out in pixels, the lead in a full-height column on the left
 //! and teammates in a grid on the right, then has tmux give each pane the cells that fit in it.
 
+use std::hash::{BuildHasher as _, RandomState};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
@@ -15,10 +15,11 @@ use gpui_kit::*;
 
 use crate::agent::{Agent, Session};
 use crate::new_tab::Launch;
-use crate::project::Host;
-use crate::terminal::{PADDING, TerminalEvent, TerminalView, cell_size};
+use crate::project::{self, Host};
+use crate::terminal::{PADDING, TerminalEvent, TerminalView, cell_size, without_inherited_env};
 use crate::tmux::{Change, ControlClient, Layout, PaneId, PaneInfo};
 use crate::workspace::{HEADER_HEIGHT, header_bar};
+use crate::worktree::{self, quote};
 
 /// Claude rearranges panes as it spawns teammates: wait for it to settle before imposing ours.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -27,21 +28,109 @@ const SETTLE: Duration = Duration::from_millis(150);
 /// session id, already logged.
 const RESPAWN_WITHIN: Duration = Duration::from_secs(10);
 
-/// The control client for `launch`: a new session, unique to this tab, on Quay's tmux server.
-pub fn command(launch: &Launch, claude: Option<Session>) -> Command {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let session = format!("quay-{}-{n}", std::process::id());
-    let argv = launch.agent.tmux_control(
-        &launch.location,
-        &launch.path,
-        &session,
-        claude,
-        launch.yolo,
-    );
+/// The control client for `launch` on Quay's tmux server: attached to the team in `session`, or
+/// to a new one there when it is gone.
+pub fn command(launch: &Launch, session: &str, claude: Option<Session>) -> Command {
+    let argv =
+        launch
+            .agent
+            .tmux_control(&launch.location, &launch.path, session, claude, launch.yolo);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     command
+}
+
+/// A tmux session name for a new team, unique to its pane.
+pub fn session_name() -> String {
+    format!("{}{:016x}", prefix(), RandomState::new().hash_one(0u8))
+}
+
+/// How this Quay's session names start, keyed to its saved tabs: a Quay with other tabs on the
+/// same tmux server never sweeps them, nor the sessions earlier Quays named otherwise.
+fn prefix() -> String {
+    let tabs = project::config_file("tabs.json").unwrap_or_default();
+    let bytes = tabs.as_os_str().as_encoded_bytes();
+    // FNV-1a: the key must stay the same across builds.
+    let key = bytes.iter().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    });
+    format!("quay-{key:08x}-")
+}
+
+/// Ends the teams this Quay left running on `host`'s tmux server `server` that no tab will attach
+/// to: shown by no client, and not in `keep`, the saved tabs' sessions, or with a dead lead,
+/// which the tab resumes instead. Blocks on `host`.
+pub fn sweep(host: &Host, server: &str, keep: &[String]) {
+    let list = format!(
+        "tmux -L {server} list-panes -a -F '#{{session_attached}} #{{pane_dead}} #{{session_name}}'"
+    );
+    let Ok(listed) = on(host, &list).output() else {
+        return;
+    };
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let names: Vec<String> = stale(&listed, &prefix(), keep)
+        .into_iter()
+        .map(quote)
+        .collect();
+    if !names.is_empty() {
+        let kill = format!(
+            "for s in {}; do tmux -L {server} kill-session -t \"=$s\"; done",
+            names.join(" ")
+        );
+        let _ = on(host, &kill).output();
+    }
+}
+
+/// The sessions to end, from `list-panes -a` lines: clients, dead, then the session name, each
+/// session's lead first.
+fn stale<'a>(panes: &'a str, prefix: &str, keep: &[String]) -> Vec<&'a str> {
+    let mut seen = Vec::new();
+    panes
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, ' ');
+            let (clients, dead, name) = (fields.next()?, fields.next()?, fields.next()?);
+            if seen.contains(&name) {
+                return None;
+            }
+            seen.push(name);
+            let saved = keep.iter().any(|k| k == name);
+            (clients == "0" && name.starts_with(prefix) && (dead == "1" || !saved)).then_some(name)
+        })
+        .collect()
+}
+
+/// Ends the team in `session` on `host`'s tmux server `server`, off the main thread. By name, as
+/// its control client may be gone (a dropped ssh); a host Quay can't reach keeps it until the
+/// next sweep.
+pub fn end(host: &Host, server: &str, session: &str) -> std::thread::JoinHandle<()> {
+    let kill = format!(
+        "tmux -L {server} kill-session -t {}",
+        quote(&format!("={session}"))
+    );
+    let host = host.clone();
+    std::thread::spawn(move || drop(on(&host, &kill).output()))
+}
+
+/// A shell line ending the team in `session` on tmux server `server` if its lead has exited, so
+/// the client attaching next starts it again with the lead resumed instead of showing it dead.
+pub fn end_if_lead_exited(server: &str, session: &str) -> String {
+    let session = quote(&format!("={session}"));
+    format!(
+        "tmux -L {server} list-panes -s -t {session} -F '#{{pane_dead}}' 2>/dev/null | head -n 1 | grep -qx 1 && tmux -L {server} kill-session -t {session}"
+    )
+}
+
+/// `script` run by the shell on `host`.
+fn on(host: &Host, script: &str) -> Command {
+    match host {
+        Host::Local => {
+            let mut command = Command::new("sh");
+            without_inherited_env(command.args(["-c", script]));
+            command
+        }
+        Host::Ssh(dest) => worktree::ssh(dest, script),
+    }
 }
 
 struct TeamPane {

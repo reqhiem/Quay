@@ -56,6 +56,12 @@ pub enum Change {
     Exit,
 }
 
+/// True on tmux older than 3.5, whose sessions end with their client as before: after a client
+/// dies with output pending (a crash mid-flood), tmux 3.4 can segfault the whole server when the
+/// next client connects (see `TeamsView`).
+/// shortcut: compares strings, so a 3.10 counts as older; compare numbers once tmux gets there.
+const BEFORE_3_5: &str = "#{<:#{version},3.5}";
+
 const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{@quay_state} #{pane_title}\t#{pane_start_command}'";
 
 /// What a pane's header calls it: the `--agent-name` Claude Code started it with, else its title
@@ -115,13 +121,14 @@ struct Shared {
 
 /// One `tmux -C` client on plain pipes, the only client of its session. Pane output goes to
 /// per-pane inboxes, read by `TerminalView`s; layouts and pane lists come from [`changes`].
-/// Dropping it ends the session.
+/// Dropping it leaves the session running for the next client from tmux 3.5, and ends it before.
 ///
 /// [`changes`]: ControlClient::changes
 pub struct ControlClient(Arc<Shared>);
 
 impl ControlClient {
-    /// Starts `command`, a tmux invocation ending in `-C new-session ...`.
+    /// Starts `command`, a tmux invocation ending in `-C new-session ...`, which may attach to a
+    /// session an earlier client left running.
     pub fn spawn(mut command: Command) -> io::Result<Self> {
         let mut child = without_inherited_env(&mut command)
             .stdin(Stdio::piped())
@@ -148,10 +155,11 @@ impl ControlClient {
         });
         let reader = Arc::clone(&shared);
         std::thread::spawn(move || reader.read(stdout, child));
-        // Ends the session with its last client, so a Quay that quits or dies doesn't leave a team
-        // running. After a client dies with output pending (a crash mid-flood), tmux 3.4 can
-        // segfault the whole server when the next client connects: see `TeamsView`.
-        shared.send("set-option destroy-unattached on");
+        // A team outlives a Quay that quits or dies, for the next one to attach to. Not
+        // `if-shell`: the command it picks replies on its own, out of step with `asked`.
+        shared.send(&format!(
+            "set-option -F destroy-unattached '#{{?{BEFORE_3_5},on,off}}'"
+        ));
         // tmux pauses a pane this far behind instead of buffering its output without bound.
         shared.send("refresh-client -f pause-after=5");
         // A pane that exits stays, dead, so its exit code can show; closing it is up to the user.
@@ -222,7 +230,8 @@ impl ControlClient {
 
 impl Drop for ControlClient {
     fn drop(&mut self) {
-        self.0.send("kill-session");
+        self.0
+            .send(&format!("if-shell -F '{BEFORE_3_5}' kill-session"));
         // Closes stdin once the queue is written. The reader keeps draining until tmux closes
         // stdout: a control client whose output stops being read never exits.
         self.0.commands.lock().writer = None;
@@ -318,7 +327,12 @@ impl Shared {
 
     fn resume(&self, id: PaneId) {
         self.send(&format!("refresh-client -A '%{id}:continue'"));
-        // What the pane wrote while paused is gone: redraw it from what tmux shows now.
+        // What the pane wrote while paused is gone.
+        self.redraw(id);
+    }
+
+    /// Redraws `pane` from what tmux shows now.
+    fn redraw(&self, id: PaneId) {
         self.ask(&format!("capture-pane -p -e -t %{id}"), Ask::Capture(id));
         let cursor = format!("display-message -p -t %{id} '#{{cursor_x}} #{{cursor_y}}'");
         self.ask(&cursor, Ask::Cursor(id));
@@ -349,7 +363,10 @@ impl Shared {
             Ask::Nothing => {}
             Ask::Layout => {
                 if let Some(layout) = lines.first().and_then(|l| Layout::parse(&text(l))) {
+                    // Control mode sends an attached session's screens no output.
+                    let ids: Vec<PaneId> = layout.panes().iter().map(|(id, _)| *id).collect();
                     self.layout(layout);
+                    ids.into_iter().for_each(|id| self.redraw(id));
                 }
             }
             Ask::Panes => {

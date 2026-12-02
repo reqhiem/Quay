@@ -5,6 +5,7 @@ use gpui_kit::{App, Hsla, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::project::{Host, Location};
+use crate::teams;
 use crate::terminal::shell;
 use crate::theme::palette;
 use crate::worktree::remote_path;
@@ -171,10 +172,11 @@ impl Agent {
         }
     }
 
-    /// The argv of a tmux control client (`-C`, on plain pipes) for a new session `session`
-    /// on Quay's own tmux server (`-L quay`), running the agent in `path`; over `ssh -T` for a
-    /// remote location. No config file (`-f /dev/null`): a user's hooks or options would fight
-    /// the layout and pane handling Quay imposes.
+    /// The argv of a tmux control client (`-C`, on plain pipes) attached to session `session`
+    /// on Quay's own tmux server (`-L quay`), or to a new one running the agent in `path` when
+    /// there is none or its lead has exited; over `ssh -T` for a remote location. No config file
+    /// (`-f /dev/null`): a user's hooks or options would fight the layout and pane handling Quay
+    /// imposes.
     pub fn tmux_control(
         self,
         location: &Location,
@@ -183,23 +185,35 @@ impl Agent {
         claude: Option<Session>,
         yolo: bool,
     ) -> Vec<String> {
-        let tmux = ["tmux", "-L", "quay", "-f", "/dev/null", "-C", "new-session"];
+        let tmux = [
+            "tmux",
+            "-L",
+            "quay",
+            "-f",
+            "/dev/null",
+            "-C",
+            "new-session",
+            "-A",
+        ];
         let tmux = tmux
             .into_iter()
             .chain(["-s", session, "-x", "80", "-y", "24"])
             .map(String::from);
         let dir = path.to_string_lossy();
+        let revive = teams::end_if_lead_exited("quay", session);
         match &location.host {
             Host::Local => {
                 let run = self.command(location, path, claude, yolo);
                 let run = run.unwrap_or_else(|| vec![shell(), "-l".into()]);
                 let start = ["-c".into(), dir.into_owned(), "--".into()];
-                tmux.chain(start).chain(run).collect()
+                let sh = ["sh", "-c", &format!("{revive}; exec \"$@\""), "sh"];
+                let sh = sh.map(String::from).into_iter();
+                sh.chain(tmux).chain(start).chain(run).collect()
             }
             Host::Ssh(dest) => {
                 let tmux: Vec<String> = tmux.collect();
                 let remote = format!(
-                    "cd {} && exec {} {}",
+                    "{revive}; cd {} && exec {} {}",
                     remote_path(&dir),
                     tmux.join(" "),
                     quote(&self.run(claude, yolo))
@@ -270,11 +284,16 @@ mod tests {
     }
 
     #[test]
-    fn tmux_control_should_start_teams_on_the_quay_socket() {
+    fn tmux_control_should_attach_or_start_teams_on_the_quay_socket() {
         let argv =
             Agent::ClaudeTeams.tmux_control(&at(Host::Local), Path::new("/w"), "s1", None, true);
+        let revive = teams::end_if_lead_exited("quay", "s1");
         assert_eq!(
-            argv[..16],
+            argv[..4],
+            ["sh", "-c", &format!("{revive}; exec \"$@\""), "sh"]
+        );
+        assert_eq!(
+            argv[4..21],
             [
                 "tmux",
                 "-L",
@@ -283,6 +302,7 @@ mod tests {
                 "/dev/null",
                 "-C",
                 "new-session",
+                "-A",
                 "-s",
                 "s1",
                 "-x",
@@ -294,9 +314,9 @@ mod tests {
                 "--"
             ]
         );
-        assert_eq!(argv[17], "-lic");
+        assert_eq!(argv[22], "-lic");
         assert_eq!(
-            argv[18],
+            argv[23],
             format!(
                 "exec {} --dangerously-skip-permissions",
                 Agent::ClaudeTeams.line().unwrap()
@@ -314,7 +334,7 @@ mod tests {
         assert_eq!(
             remote[4],
             format!(
-                "cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -s s1 -x 80 -y 24 {}",
+                "{revive}; cd '/srv' && exec tmux -L quay -f /dev/null -C new-session -A -s s1 -x 80 -y 24 {}",
                 quote(&format!(
                     r#"exec "$SHELL" -lic {}"#,
                     quote(&format!("exec {line} --dangerously-skip-permissions"))
@@ -370,7 +390,7 @@ mod tests {
                 Agent::ClaudeTeams.tmux_control(&at(host), Path::new("/w"), "s1", None, true);
             let line = argv.last().unwrap();
             assert!(line.contains("QUAY_TEAM_LEAD=1 claude"));
-            let json = &line[line.find('{').unwrap()..=line.rfind('}').unwrap()];
+            let json = &line[line.find("{\"").unwrap()..=line.rfind('}').unwrap()];
             assert!(!json.contains(['\'', '\\']));
             let settings: serde_json::Value = serde_json::from_str(json).unwrap();
             let hook = &settings["hooks"]["PreToolUse"][0];

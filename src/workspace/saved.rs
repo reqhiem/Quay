@@ -45,6 +45,9 @@ pub(super) struct SavedPane {
     pub(super) agent: Agent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) session: Option<String>,
+    /// A team's tmux session, which outlives Quay for the restored tab to attach to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tmux: Option<String>,
     #[serde(default = "yes")]
     pub(super) yolo: bool,
 }
@@ -54,6 +57,13 @@ fn yes() -> bool {
 }
 
 impl SavedLayout {
+    fn panes(&self) -> Vec<&SavedPane> {
+        match self {
+            SavedLayout::Pane(pane) => vec![pane],
+            SavedLayout::Split { a, b, .. } => [a.panes(), b.panes()].concat(),
+        }
+    }
+
     pub(super) fn of(
         layout: &Layout,
         pane: &impl Fn(PaneId) -> SavedPane,
@@ -143,6 +153,20 @@ pub(super) fn merge<'a>(
     live
 }
 
+/// The tmux sessions of the teams saved on `host`.
+pub(super) fn teams(sets: &[SavedSet], host: &Host) -> Vec<String> {
+    sets.iter()
+        .filter(|set| set.worktree.host == *host)
+        .flat_map(|set| &set.tabs)
+        .filter_map(|tab| match tab {
+            SavedTab::Panes { layout, .. } => Some(layout.panes()),
+            SavedTab::File { .. } => None,
+        })
+        .flatten()
+        .filter_map(|pane| pane.tmux.clone())
+        .collect()
+}
+
 pub(super) fn load(projects: &[Project]) -> Vec<SavedSet> {
     let sets =
         project::config_file("tabs.json").map_or_else(Vec::new, |file| project::load_from(&file));
@@ -170,7 +194,15 @@ mod tests {
         SavedPane {
             agent,
             session: session.map(Into::into),
+            tmux: None,
             yolo: true,
+        }
+    }
+
+    fn team(session: Option<&str>, tmux: &str) -> SavedPane {
+        SavedPane {
+            tmux: Some(tmux.into()),
+            ..pane(Agent::ClaudeTeams, session)
         }
     }
 
@@ -238,20 +270,61 @@ mod tests {
     }
 
     #[test]
-    fn a_teams_pane_should_restore_with_its_leads_session() {
-        let team = SavedTab::Panes {
+    fn a_teams_pane_should_restore_with_its_leads_session_and_its_tmux_session() {
+        let tab = SavedTab::Panes {
             agent: Agent::ClaudeTeams,
-            layout: SavedLayout::Pane(pane(Agent::ClaudeTeams, Some("lead"))),
+            layout: SavedLayout::Pane(team(Some("lead"), "quay-1-2")),
             focused: 0,
         };
-        let json = serde_json::to_string(&team).unwrap();
+        let json = serde_json::to_string(&tab).unwrap();
         let SavedTab::Panes { layout, .. } = serde_json::from_str(&json).unwrap() else {
             unreachable!()
         };
         let (mut next, mut panes, mut ratios) = (0, Vec::new(), Vec::new());
         layout.build(&mut next, &mut panes, &mut ratios);
-        assert_eq!(panes, [(0, pane(Agent::ClaudeTeams, Some("lead")))]);
+        assert_eq!(panes, [(0, team(Some("lead"), "quay-1-2"))]);
         assert!(Agent::ClaudeTeams.resumes() && !Agent::Codex.resumes());
+    }
+
+    #[test]
+    fn a_teams_pane_saved_before_tmux_sessions_were_kept_should_restore_without_one() {
+        let pane: SavedPane =
+            serde_json::from_str(r#"{"agent":"claude-teams","session":"lead"}"#).unwrap();
+        assert_eq!(pane.tmux, None);
+    }
+
+    #[test]
+    fn teams_should_list_the_tmux_sessions_saved_on_the_host() {
+        let tabs = |a: &str, b: &str| {
+            let tab = |layout| SavedTab::Panes {
+                agent: Agent::ClaudeTeams,
+                layout,
+                focused: 0,
+            };
+            let split = SavedLayout::Split {
+                axis: Axis::Horizontal,
+                ratio: 0.5,
+                a: Box::new(SavedLayout::Pane(team(None, a))),
+                b: Box::new(SavedLayout::Pane(pane(Agent::Shell, None))),
+            };
+            vec![
+                tab(split),
+                file("/w/a.rs"),
+                tab(SavedLayout::Pane(team(None, b))),
+            ]
+        };
+        let host = Host::Ssh("box".into());
+        let remote = SavedSet {
+            worktree: Location {
+                host: host.clone(),
+                path: "/srv".into(),
+            },
+            active: 0,
+            tabs: tabs("r1", "r2"),
+        };
+        let sets = [strip("/w", tabs("l1", "l2"), 0), remote];
+        assert_eq!(teams(&sets, &Host::Local), ["l1", "l2"]);
+        assert_eq!(teams(&sets, &host), ["r1", "r2"]);
     }
 
     #[test]
