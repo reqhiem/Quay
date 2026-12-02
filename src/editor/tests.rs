@@ -978,6 +978,14 @@ fn unlock_should_flag_a_wrong_password_then_open_with_the_right_one(cx: &mut Tes
     };
     let wrong = unlock("nope", cx);
     let right = unlock("secret", cx);
+    // The pages take the keys back: `1` zooms to 100%.
+    cx.update_window(window, |_, window, _| window.refresh())
+        .unwrap();
+    cx.simulate_keystrokes(window, "1");
+    let zoom = view.read_with(cx, |view, _| view.document().unwrap().zoom());
     std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!((typed.as_str(), wrong, right), ("10-", Some(true), None));
+    assert_eq!(
+        (typed.as_str(), wrong, right, zoom),
+        ("10-", Some(true), None, Some(1.))
+    );
 }

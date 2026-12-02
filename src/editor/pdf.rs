@@ -629,13 +629,19 @@ impl FileView {
         self._load = cx.spawn_in(window, async move |this, cx| {
             let state = open.await;
             this.update_in(cx, |this, window, cx| {
-                if let Some(doc) = this.document_mut() {
-                    if matches!(state, Doc::Shown(_)) {
-                        doc.password = password;
-                    }
-                    doc.set_state(state, window, cx);
-                    cx.notify();
+                let Some(doc) = this.document_mut() else {
+                    return;
+                };
+                let shown = matches!(state, Doc::Shown(_));
+                if shown {
+                    doc.password = password;
                 }
+                doc.set_state(state, window, cx);
+                // The password field is gone: give the keys to the pages.
+                if shown {
+                    this.focus.focus(window, cx);
+                }
+                cx.notify();
             })
             .ok();
         });
