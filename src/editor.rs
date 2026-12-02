@@ -20,12 +20,30 @@ use crate::files::{FilesPanel, Tick};
 use crate::project::{Host, Location};
 use crate::workspace::HEADER_HEIGHT;
 
-actions!(editor, [Save]);
+actions!(
+    editor,
+    [
+        Save, ZoomIn, ZoomOut, ZoomToFit, PanLeft, PanRight, PanUp, PanDown
+    ]
+);
 
 const CONTEXT: &str = "FileView";
+/// Added to the file view's context while an image shows.
+const IMAGE_CONTEXT: &str = "ImageViewer";
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("ctrl-s", Save, Some(CONTEXT))]);
+    let image = Some(IMAGE_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-s", Save, Some(CONTEXT)),
+        KeyBinding::new("+", ZoomIn, image),
+        KeyBinding::new("=", ZoomIn, image),
+        KeyBinding::new("-", ZoomOut, image),
+        KeyBinding::new("0", ZoomToFit, image),
+        KeyBinding::new("left", PanLeft, image),
+        KeyBinding::new("right", PanRight, image),
+        KeyBinding::new("up", PanUp, image),
+        KeyBinding::new("down", PanDown, image),
+    ]);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

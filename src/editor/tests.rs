@@ -4,12 +4,12 @@ use super::io::{
     transfer, write_atomic,
 };
 use super::viewer::{
-    self, MAX_IMAGE_BYTES, Picture, State, Viewer, fit, human, open_local, within,
+    self, MAX_IMAGE_BYTES, Picture, State, Viewer, fit, human, open_local, place, within,
 };
 use super::{FileView, Fingerprint, Kind, kind};
 use crate::files::FilesPanel;
 use crate::project::{Host, Location};
-use gpui_kit::{AppContext as _, TestAppContext, WindowOptions, px, size};
+use gpui_kit::{AppContext as _, Bounds, Point, TestAppContext, WindowOptions, point, px, size};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
@@ -283,6 +283,54 @@ fn fit_should_shrink_to_the_room_but_never_enlarge() {
     let room = size(px(500.), px(300.));
     assert_eq!(fit(size(px(1000.), px(300.)), room), 0.5);
     assert_eq!(fit(size(px(100.), px(100.)), room), 1.);
+}
+
+fn pane(side: f32) -> Bounds<gpui_kit::Pixels> {
+    Bounds::new(Point::default(), size(px(side), px(side)))
+}
+
+fn zoomable(w: u32, h: u32, side: f32) -> Viewer {
+    let viewer = Viewer::new(None, viewer::decode(&png(w, h), None));
+    viewer.pane.set(pane(side));
+    viewer
+}
+
+#[test]
+fn place_should_centre_a_fitted_image_within_the_margin() {
+    let placed = place(size(px(400.), px(100.)), None, Point::default(), pane(232.));
+    assert_eq!(
+        placed,
+        Bounds::new(point(px(16.), px(91.)), size(px(200.), px(50.)))
+    );
+}
+
+#[test]
+fn place_should_pan_a_zoomed_image_only_as_far_as_it_overflows() {
+    let offset = point(px(1000.), px(-1000.));
+    let placed = place(size(px(400.), px(400.)), Some(1.), offset, pane(200.));
+    assert_eq!(placed.origin, point(px(0.), px(-200.)));
+}
+
+#[test]
+fn zoom_by_should_keep_the_point_under_the_pointer_still() {
+    let mut viewer = zoomable(400, 400, 200.);
+    viewer.zoom_by(2., point(px(50.), px(30.)));
+    assert_eq!(viewer.offset, point(px(-50.), px(-30.)));
+}
+
+#[test]
+fn zoom_to_fit_should_centre_the_image_again() {
+    let mut viewer = zoomable(400, 400, 200.);
+    viewer.zoom_by(2., point(px(50.), px(30.)));
+    viewer.zoom_to(None, Point::default());
+    assert_eq!((viewer.zoom, viewer.offset), (None, Point::default()));
+}
+
+#[test]
+fn zoom_by_should_stop_at_what_fits_when_that_is_below_the_minimum() {
+    let mut viewer = zoomable(4000, 10, 232.);
+    viewer.zoom_by(0.5, Point::default());
+    assert_eq!(viewer.zoom, Some(0.05));
 }
 
 fn image_label(

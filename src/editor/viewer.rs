@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use gpui_kit::component::progress::Progress;
 use super::io::{self, Fetched};
 use super::*;
 use crate::files::{FileOp, FileRequest};
+use crate::preferences::segmented;
 
 /// Larger files open outside Quay: reading one stalls the tab, and over SSH a 32 MB fetch takes
 /// about half a minute on a 10 Mbit/s link.
@@ -24,12 +26,25 @@ const MAX_PIXELS: u64 = 64 << 20;
 const MAX_SIDE: u32 = 8192;
 /// Between the pane's edge and a fitted image.
 const MARGIN: Pixels = px(16.);
+const ZOOM_STEP: f32 = 1.25;
+/// Zooming out stops here, or at what fits if that's smaller.
+const MIN_ZOOM: f32 = 0.1;
+const MAX_ZOOM: f32 = 32.;
+const PAN_STEP: Pixels = px(40.);
 
 /// An image tab's content.
 pub(super) struct Viewer {
     /// The file's size, once known.
     pub(super) len: Option<u64>,
     pub(super) state: State,
+    /// None fits the image to the pane.
+    pub(super) zoom: Option<f32>,
+    /// The image centre's distance from the pane's.
+    pub(super) offset: Point<Pixels>,
+    /// Where a drag to pan last was.
+    drag: Option<Point<Pixels>>,
+    /// The pane, as last painted.
+    pub(super) pane: Rc<Cell<Bounds<Pixels>>>,
 }
 
 pub(super) enum State {
@@ -50,7 +65,14 @@ pub(super) struct Picture {
 impl Viewer {
     pub(super) fn new(len: Option<u64>, picture: Result<Picture, State>) -> Self {
         let state = picture.map_or_else(|state| state, State::Shown);
-        Self { len, state }
+        Self {
+            len,
+            state,
+            zoom: None,
+            offset: Point::default(),
+            drag: None,
+            pane: Rc::default(),
+        }
     }
 
     /// The header's "1920 × 1080 · 248 KB", or only the size until the image shows.
@@ -62,6 +84,60 @@ impl Viewer {
         let (w, h) = (picture.size.width.as_f32(), picture.size.height.as_f32());
         let pixels = format!("{w:.0} × {h:.0}");
         Some(len.map_or_else(|| pixels.clone(), |len| format!("{pixels} · {len}")))
+    }
+
+    fn picture(&self) -> Option<&Picture> {
+        match &self.state {
+            State::Shown(picture) => Some(picture),
+            _ => None,
+        }
+    }
+
+    /// The scale shown, or the one that fits the pane.
+    fn scale(&self, zoom: Option<f32>) -> Option<f32> {
+        let picture = self.picture()?;
+        Some(zoom.unwrap_or_else(|| fit(picture.size, room(self.pane.get().size))))
+    }
+
+    /// Zooms to `zoom`, or to fit, keeping still the image point under `anchor`, which is relative
+    /// to the pane's centre.
+    pub(super) fn zoom_to(&mut self, zoom: Option<f32>, anchor: Point<Pixels>) {
+        let (Some(old), Some(new)) = (self.scale(self.zoom), self.scale(zoom)) else {
+            return;
+        };
+        if old <= 0. {
+            return;
+        }
+        self.zoom = zoom;
+        self.offset = anchor - (anchor - self.offset) * (new / old);
+        self.pan(Point::default());
+    }
+
+    /// Zooms by `factor`, at most down to what fits or the minimum, whichever is smaller.
+    pub(super) fn zoom_by(&mut self, factor: f32, anchor: Point<Pixels>) {
+        let (Some(scale), Some(fitted)) = (self.scale(self.zoom), self.scale(None)) else {
+            return;
+        };
+        let zoom = (scale * factor).clamp(MIN_ZOOM.min(fitted), MAX_ZOOM);
+        self.zoom_to(Some(zoom), anchor);
+    }
+
+    /// Moves the image by `by`, as far as it overflows the pane.
+    pub(super) fn pan(&mut self, by: Point<Pixels>) {
+        let Some(picture) = self.picture() else {
+            return;
+        };
+        let pane = self.pane.get();
+        let placed = place(picture.size, self.zoom, self.offset + by, pane);
+        self.offset = placed.center() - pane.center();
+    }
+
+    fn pannable(&self) -> bool {
+        let pane = self.pane.get().size;
+        self.picture().is_some_and(|picture| {
+            let shown = place(picture.size, self.zoom, self.offset, self.pane.get()).size;
+            shown.width > pane.width || shown.height > pane.height
+        })
     }
 }
 
@@ -249,8 +325,159 @@ pub(super) fn fit(image: Size<Pixels>, room: Size<Pixels>) -> f32 {
         .clamp(0., 1.)
 }
 
+fn room(pane: Size<Pixels>) -> Size<Pixels> {
+    size(pane.width - MARGIN * 2., pane.height - MARGIN * 2.)
+}
+
+/// Where an image of `natural` size paints in `pane`: at `zoom` or fitted, centred, then moved by
+/// `offset` as far as it overflows the pane.
+pub(super) fn place(
+    natural: Size<Pixels>,
+    zoom: Option<f32>,
+    offset: Point<Pixels>,
+    pane: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let scale = zoom.unwrap_or_else(|| fit(natural, room(pane.size)));
+    let shown = size(natural.width * scale, natural.height * scale);
+    let slack = |shown: Pixels, pane: Pixels| ((shown - pane) / 2.).max(px(0.));
+    let (x, y) = (
+        slack(shown.width, pane.size.width),
+        slack(shown.height, pane.size.height),
+    );
+    let offset = point(offset.x.clamp(-x, x), offset.y.clamp(-y, y));
+    let origin = pane.center() + offset - point(shown.width / 2., shown.height / 2.);
+    Bounds::new(origin, shown)
+}
+
 impl FileView {
-    pub(super) fn image_body(&self, viewer: &Viewer, cx: &mut Context<Self>) -> AnyElement {
+    fn update_viewer(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Viewer)) {
+        if let Body::Image(viewer) = &mut self.body {
+            update(viewer);
+            cx.notify();
+        }
+    }
+
+    /// Zoom and pan by key, while an image shows.
+    pub(super) fn on_image_actions(root: Div, cx: &mut Context<Self>) -> Div {
+        let center = Point::default();
+        let pan = |by: Point<Pixels>| move |viewer: &mut Viewer| viewer.pan(by);
+        root.on_action(cx.listener(move |this, _: &ZoomIn, _, cx| {
+            this.update_viewer(cx, |v| v.zoom_by(ZOOM_STEP, center))
+        }))
+        .on_action(cx.listener(move |this, _: &ZoomOut, _, cx| {
+            this.update_viewer(cx, |v| v.zoom_by(ZOOM_STEP.recip(), center))
+        }))
+        .on_action(cx.listener(move |this, _: &ZoomToFit, _, cx| {
+            this.update_viewer(cx, |v| v.zoom_to(None, center))
+        }))
+        .on_action(cx.listener(move |this, _: &PanLeft, _, cx| {
+            this.update_viewer(cx, pan(point(PAN_STEP, px(0.))))
+        }))
+        .on_action(cx.listener(move |this, _: &PanRight, _, cx| {
+            this.update_viewer(cx, pan(point(-PAN_STEP, px(0.))))
+        }))
+        .on_action(cx.listener(move |this, _: &PanUp, _, cx| {
+            this.update_viewer(cx, pan(point(px(0.), PAN_STEP)))
+        }))
+        .on_action(cx.listener(move |this, _: &PanDown, _, cx| {
+            this.update_viewer(cx, pan(point(px(0.), -PAN_STEP)))
+        }))
+    }
+
+    /// Fit | 100%, then − 66% +, once the image shows.
+    pub(super) fn zoom_controls(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let Body::Image(viewer) = &self.body else {
+            return None;
+        };
+        let scale = viewer.scale(viewer.zoom)?;
+        let entity = cx.entity();
+        let presets = [(None, "Fit", None), (Some(1.), "100%", None)];
+        let center = Point::default();
+        Some(
+            h_flex()
+                .gap_1()
+                .child(
+                    segmented(
+                        "zoom",
+                        None,
+                        &presets,
+                        viewer.zoom,
+                        false,
+                        cx,
+                        move |zoom, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.update_viewer(cx, |v| v.zoom_to(zoom, center))
+                            })
+                        },
+                    )
+                    .h_6()
+                    .w(rems(6.5)),
+                )
+                .child(
+                    Button::new("zoom-out")
+                        .icon(IconName::Minus)
+                        .ghost()
+                        .xsmall()
+                        .tooltip_with_action("Zoom out", &ZoomOut, Some(IMAGE_CONTEXT))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_viewer(cx, |v| v.zoom_by(ZOOM_STEP.recip(), center))
+                        })),
+                )
+                .child(
+                    div()
+                        .w(rems(2.25))
+                        .text_center()
+                        .child(format!("{:.0}%", scale * 100.)),
+                )
+                .child(
+                    Button::new("zoom-in")
+                        .icon(IconName::Plus)
+                        .ghost()
+                        .xsmall()
+                        .tooltip_with_action("Zoom in", &ZoomIn, Some(IMAGE_CONTEXT))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_viewer(cx, |v| v.zoom_by(ZOOM_STEP, center))
+                        })),
+                ),
+        )
+    }
+
+    /// Ctrl+scroll zooms at the pointer; scrolling alone pans.
+    fn scroll_image(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(window.line_height());
+        self.update_viewer(cx, |viewer| {
+            if event.modifiers.control {
+                let anchor = event.position - viewer.pane.get().center();
+                viewer.zoom_by(2f32.powf(delta.y.as_f32() / 200.), anchor);
+            } else {
+                viewer.pan(delta);
+            }
+        });
+    }
+
+    fn drag_image(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Body::Image(Viewer {
+            drag: Some(last), ..
+        }) = self.body
+        else {
+            return;
+        };
+        self.update_viewer(cx, |viewer| {
+            if event.pressed_button == Some(MouseButton::Left) {
+                viewer.pan(event.position - last);
+                viewer.drag = Some(event.position);
+            } else {
+                viewer.drag = None;
+            }
+        });
+    }
+
+    pub(super) fn image_body(
+        &self,
+        viewer: &Viewer,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let body = div().size_full().bg(cx.theme().sidebar);
         match &viewer.state {
             State::Fetching(done) => {
@@ -283,32 +510,53 @@ impl FileView {
             }
             State::Shown(picture) => {
                 let (image, natural) = (picture.image.clone(), picture.size);
-                body.child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, (), window, _| {
-                            let room = size(
-                                bounds.size.width - MARGIN * 2.,
-                                bounds.size.height - MARGIN * 2.,
-                            );
-                            let scale = fit(natural, room);
-                            let shown = size(natural.width * scale, natural.height * scale);
-                            let origin =
-                                bounds.center() - point(shown.width / 2., shown.height / 2.);
-                            let origin = point(origin.x.round(), origin.y.round());
-                            let painted = window.paint_image(
-                                bounds,
-                                Bounds::new(origin, shown),
-                                Corners::default(),
-                                image,
-                                0,
-                                false,
-                            );
-                            painted.ok();
-                        },
+                let (zoom, offset, pane) = (viewer.zoom, viewer.offset, viewer.pane.clone());
+                let ring = self.focus.is_focused(window) && window.last_input_was_keyboard();
+                body.border_1()
+                    .when(ring, |body| body.border_color(cx.theme().ring))
+                    .when(viewer.pannable(), |body| {
+                        if viewer.drag.is_some() {
+                            body.cursor_grabbing()
+                        } else {
+                            body.cursor_grab()
+                        }
+                    })
+                    .on_scroll(cx.listener(Self::scroll_image))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.update_viewer(cx, |v| v.drag = Some(event.position))
+                        }),
                     )
-                    .size_full(),
-                )
+                    .on_mouse_move(cx.listener(Self::drag_image))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.update_viewer(cx, |v| v.drag = None)),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, (), window, _| {
+                                // The fitted scale the header shows changes with the pane.
+                                if pane.replace(bounds).size != bounds.size {
+                                    window.request_animation_frame();
+                                }
+                                let placed = place(natural, zoom, offset, bounds);
+                                let origin =
+                                    point(placed.origin.x.round(), placed.origin.y.round());
+                                let painted = window.paint_image(
+                                    bounds,
+                                    Bounds::new(origin, placed.size),
+                                    Corners::default(),
+                                    image,
+                                    0,
+                                    false,
+                                );
+                                painted.ok();
+                            },
+                        )
+                        .size_full(),
+                    )
             }
             State::TooLarge(why) => {
                 let action = match self.file.host {

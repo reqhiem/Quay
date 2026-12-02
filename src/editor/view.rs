@@ -141,6 +141,7 @@ impl FileView {
                         ),
                 )
             })
+            .children(self.zoom_controls(cx))
             .when_some(format, |row, format| {
                 row.child(div().text_color(muted).child(format))
             })
@@ -175,7 +176,7 @@ impl Focusable for FileView {
 }
 
 impl Render for FileView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let body = match &self.body {
             Body::Loading => div().into_any_element(),
@@ -188,7 +189,7 @@ impl Render for FileView {
                 .child(Icon::new(IconName::File).size_8())
                 .child(notice.clone())
                 .into_any_element(),
-            Body::Image(viewer) => self.image_body(viewer, cx),
+            Body::Image(viewer) => self.image_body(viewer, window, cx),
             Body::Text {
                 editor,
                 preview: None,
@@ -211,11 +212,17 @@ impl Render for FileView {
                 ..
             } => DataTable::new(table).stripe(true).into_any_element(),
         };
+        let mut context = KeyContext::default();
+        context.add(CONTEXT);
+        if self.picture().is_some() {
+            context.add(IMAGE_CONTEXT);
+        }
         v_flex()
             .size_full()
-            .key_context(CONTEXT)
+            .key_context(context)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::save))
+            .map(|root| Self::on_image_actions(root, cx))
             .child(self.header(cx))
             .children(self.banner(cx))
             .child(div().flex_1().min_h_0().child(body))
