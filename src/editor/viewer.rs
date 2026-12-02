@@ -642,7 +642,7 @@ impl FileView {
     ) -> AnyElement {
         let body = div().size_full().bg(cx.theme().sidebar);
         match &viewer.state {
-            State::Rendering => body,
+            State::Rendering => body.child(opening(self.name(), cx)),
             State::Fetching(done) => {
                 let Host::Ssh(dest) = &self.file.host else {
                     return body.into_any_element();
@@ -713,6 +713,16 @@ impl FileView {
         }
         .into_any_element()
     }
+}
+
+/// "Opening a.png", faded in late: a quick load shows nothing, only a real wait does.
+pub(super) fn opening(name: String, cx: &App) -> impl IntoElement {
+    let late = |t: f32| ((t - 0.5) * 2.).max(0.);
+    empty_state(IconName::Loader, format!("Opening {name}"), "".into(), cx).with_animation(
+        "opening",
+        Animation::new(Duration::from_millis(400)).with_easing(late),
+        |state, delta| state.opacity(delta),
+    )
 }
 
 /// "Fetching from devbox", with the bytes `done` of `len` once known.

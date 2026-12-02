@@ -183,6 +183,11 @@ impl Render for FileView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let body = match &self.body {
+            Body::Loading if matches!(self.kind, Kind::Image | Kind::Svg) => div()
+                .size_full()
+                .bg(cx.theme().sidebar)
+                .child(viewer::opening(self.name(), cx))
+                .into_any_element(),
             Body::Loading => div().into_any_element(),
             Body::Notice(notice) => v_flex()
                 .size_full()
