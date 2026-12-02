@@ -325,6 +325,13 @@ fn animation<'a>(
     decoder: impl AnimationDecoder<'a> + ImageDecoder,
 ) -> Result<(Vec<Frame>, Size<Pixels>), State> {
     let (w, h) = decoder.dimensions();
+    // Unlike a still, frames aren't scaled down to what the GPU takes.
+    if w.max(h) > MAX_SIDE {
+        return Err(State::TooLarge(
+            format!("{w} × {h}. Animations over {MAX_SIDE} pixels on a side open outside Quay.")
+                .into(),
+        ));
+    }
     let mut frames = Vec::new();
     // Like gpui, a frame that fails to decode is skipped.
     for mut frame in decoder.into_frames().flatten() {

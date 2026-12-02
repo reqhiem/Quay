@@ -189,14 +189,22 @@ fn shown(picture: Result<Picture, State>) -> Picture {
     }
 }
 
-/// Two blank 4 × 5 frames.
-fn gif() -> Vec<u8> {
+/// Two blank frames of `w` × `h`.
+fn gif(w: u32, h: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
-    let frame = || image::Frame::new(image::RgbaImage::new(4, 5));
+    let frame = || image::Frame::new(image::RgbaImage::new(w, h));
     image::codecs::gif::GifEncoder::new(&mut bytes)
         .encode_frames([frame(), frame()])
         .unwrap();
     bytes
+}
+
+#[test]
+fn decode_should_refuse_an_animation_wider_than_the_gpu_takes() {
+    assert!(matches!(
+        viewer::decode(&gif(8193, 1), None),
+        Err(State::TooLarge(why)) if why.starts_with("8193 × 1. Animations over 8192")
+    ));
 }
 
 fn label(len: u64, picture: Result<Picture, State>) -> Option<String> {
@@ -219,7 +227,7 @@ fn decode_should_read_the_size_of_a_png() {
 
 #[test]
 fn decode_should_keep_every_frame_of_a_gif() {
-    let picture = shown(viewer::decode(&gif(), None));
+    let picture = shown(viewer::decode(&gif(4, 5), None));
     assert_eq!(picture.image.frame_count(), 2);
     assert_eq!(label(10, Ok(picture)).unwrap(), "4 × 5 · 10 B");
 }
@@ -383,7 +391,7 @@ fn reduce_motion_should_open_a_gif_paused(cx: &mut gpui_kit::TestAppContext) {
     let dir = std::env::temp_dir().join(format!("quay-gif-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("a.gif");
-    std::fs::write(&path, gif()).unwrap();
+    std::fs::write(&path, gif(4, 5)).unwrap();
     cx.update(|cx| cx.set_reduce_motion(true));
     let (_, view) = open_file(&path, cx);
     let playing = view.read_with(cx, |view, _| match &view.body {
