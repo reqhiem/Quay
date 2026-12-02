@@ -26,7 +26,7 @@ use crate::editor::{self, Choice, FileEvent, FileView, confirm};
 use crate::files::{self, DiffView, FileRequest, FilesPanel, OpenDiff, OpenFile};
 use crate::history::History;
 use crate::new_tab::{self, Launch};
-use crate::ports::PortsSummary;
+use crate::ports::{HostAnswered, PortsSummary};
 use crate::project::{self, Host, Location};
 use crate::quota::QuotaSummary;
 use crate::sidebar::{ProjectsSidebar, WorktreeSelected, WorktreeStatus};
@@ -137,6 +137,12 @@ impl Workspace {
         let diff = cx.subscribe(&files, |this, _, event: &OpenDiff, cx| {
             this.open_diff(event.path.clone(), event.staged, cx)
         });
+        let ports = cx.new(|_| PortsSummary::new());
+        // The status bar's ports fetch spares the sidebar a probe of the same host.
+        let answered = cx.subscribe(&ports, |this, _, event: &HostAnswered, cx| {
+            this.sidebar
+                .update(cx, |sidebar, cx| sidebar.host_answered(&event.0, cx))
+        });
         let file_op = cx.subscribe_in(
             &files,
             window,
@@ -168,11 +174,11 @@ impl Workspace {
             focus: cx.focus_handle(),
             sidebar_open: true,
             files_open: true,
-            ports: cx.new(|_| PortsSummary::new()),
+            ports,
             quota: cx.new(QuotaSummary::new),
             quota_window: None,
             _usage: Self::watch_usage(cx),
-            _subscriptions: vec![refresh, select, open, diff, file_op, quit],
+            _subscriptions: vec![refresh, select, open, diff, file_op, quit, answered],
         };
         this.sweep(&Host::Local);
         window.focus(&this.focus, cx);

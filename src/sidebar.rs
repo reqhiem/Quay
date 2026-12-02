@@ -319,6 +319,11 @@ impl ProjectsSidebar {
         .detach();
     }
 
+    /// Another ssh run on `dest` worked, so it needn't be probed for a while.
+    pub fn host_answered(&mut self, dest: &str, cx: &mut Context<Self>) {
+        self.answered(dest, Ok(()), false, cx);
+    }
+
     /// Probes the ssh hosts whose last answer is too old, a few at a time. A host still being
     /// listed is skipped: the listing answers for it.
     fn probe_due(&mut self, cx: &mut Context<Self>) {
