@@ -42,6 +42,11 @@ struct Snapshot {
     fetched_at: u64,
 }
 
+/// A fetch over ssh worked: the host answered.
+pub struct HostAnswered(pub String);
+
+impl EventEmitter<HostAnswered> for PortsSummary {}
+
 pub struct PortsSummary {
     host: Option<Host>,
     snapshot: Option<Result<Snapshot, String>>,
@@ -103,7 +108,7 @@ impl PortsSummary {
                 if this.generation != generation {
                     return;
                 }
-                this.apply(result);
+                this.apply(result, cx);
                 this.loading = false;
                 cx.notify();
             });
@@ -127,7 +132,7 @@ impl PortsSummary {
                         if this.generation != generation {
                             return false;
                         }
-                        this.apply(result);
+                        this.apply(result, cx);
                         this.loading = false;
                         cx.notify();
                         true
@@ -141,7 +146,10 @@ impl PortsSummary {
         })
     }
 
-    fn apply(&mut self, result: Result<Vec<ListeningPort>, String>) {
+    fn apply(&mut self, result: Result<Vec<ListeningPort>, String>, cx: &mut Context<Self>) {
+        if let (Ok(_), Some(Host::Ssh(dest))) = (&result, &self.host) {
+            cx.emit(HostAnswered(dest.clone()));
+        }
         self.snapshot = Some(result.map(|ports| Snapshot {
             ports,
             fetched_at: now(),
