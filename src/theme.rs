@@ -217,3 +217,38 @@ pub fn apply(appearance: Appearance, cx: &mut App) {
         theme.table_active = theme.list_active;
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{DARK, LIGHT};
+
+    /// WCAG 2 contrast ratio of two sRGB colours.
+    fn contrast(a: u32, b: u32) -> f64 {
+        let luminance = |c: u32| {
+            let [r, g, b] = [16, 8, 0].map(|shift| {
+                let v = f64::from((c >> shift) & 0xFF) / 255.0;
+                if v <= 0.040_45 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn host_status_colours_should_reach_3_to_1_on_the_sidebar_in_both_modes() {
+        for p in [&DARK, &LIGHT] {
+            // success and warning, on the sidebar and on the hovered button.
+            for fg in [p.ansi[2], p.ansi[3]] {
+                for bg in [p.sunken, p.hover] {
+                    let ratio = contrast(fg, bg);
+                    assert!(ratio >= 3.0, "#{fg:06X} on #{bg:06X}: {ratio:.2}");
+                }
+            }
+        }
+    }
+}

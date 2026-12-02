@@ -153,6 +153,19 @@ pub(super) struct ProjectState {
 }
 
 impl ProjectState {
+    /// The project's distinct ssh destinations, in location order.
+    pub(super) fn ssh_hosts(&self) -> Vec<&str> {
+        let mut hosts = Vec::new();
+        for state in &self.locations {
+            if let Host::Ssh(dest) = &state.location.host
+                && !hosts.contains(&dest.as_str())
+            {
+                hosts.push(dest.as_str());
+            }
+        }
+        hosts
+    }
+
     /// Stable across renames, unlike the name: a project always has a first location.
     pub(super) fn key(&self) -> String {
         let first = &self.locations[0].location;

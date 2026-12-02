@@ -1,6 +1,8 @@
-use std::io;
+use std::io::{self, Read as _};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::project::{Host, Location, Worktree};
 use crate::terminal::without_inherited_env;
@@ -157,6 +159,56 @@ fn ssh_failure(code: Option<i32>, stderr: &str) -> Option<SshFailure> {
     })
 }
 
+/// `true`, so that only ssh's own failures count.
+fn probe_command(dest: &str) -> Command {
+    ssh(dest, "true")
+}
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Whether ssh can run a command on `dest`. Blocks for up to [`PROBE_TIMEOUT`].
+pub fn probe(dest: &str) -> Result<(), SshError> {
+    let unreachable = |message| SshError {
+        failure: SshFailure::Unreachable,
+        message,
+    };
+    let mut child = probe_command(dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| unreachable(format!("Failed to run ssh: {e}")))?;
+    let start = Instant::now();
+    // ConnectTimeout bounds the connection, not a session that stalls after it.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < PROBE_TIMEOUT => {
+                thread::sleep(Duration::from_millis(100))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let secs = PROBE_TIMEOUT.as_secs();
+                return Err(unreachable(format!(
+                    "ssh: no answer from {dest} in {secs} s"
+                )));
+            }
+        }
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    match ssh_failure(status.code(), &stderr) {
+        None => Ok(()),
+        Some(failure) => Err(SshError {
+            failure,
+            message: stderr.trim().to_owned(),
+        }),
+    }
+}
+
 pub(crate) const NOT_A_REPO: &str = "Not a git repository";
 
 /// git's `fatal: not a git repository …` is noise for a plain folder.
@@ -280,6 +332,24 @@ mod tests {
             "ssh: connect to host box port 22: No route to host"
         );
         assert!(ssh_error(&io::Error::other("fatal: bad revision")).is_none());
+    }
+
+    #[test]
+    fn probe_command_should_never_prompt_and_run_true() {
+        let cmd = probe_command("box");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "--",
+                "box",
+                "true"
+            ]
+        );
     }
 
     #[test]

@@ -1,11 +1,15 @@
 use super::avatar::{AVATAR_SLOTS, color, letter};
+use super::host::{self, HostStatus, INTERVAL, Shown};
 use super::state::first_selection;
 use super::{
-    Host, Load, Location, LocationState, Selection, Worktree, WorktreeStatus, location_status,
-    start_selection,
+    Host, Load, Location, LocationState, ProjectState, Selection, Worktree, WorktreeStatus,
+    location_status, start_selection,
 };
 use crate::theme::palette;
+use crate::worktree::{SshError, SshFailure};
 use std::collections::HashMap;
+use std::io;
+use std::time::{Duration, Instant};
 
 fn worktree(path: &str) -> Worktree {
     Worktree {
@@ -252,4 +256,122 @@ fn start_selection_should_fall_back_to_a_local_location_that_cant_be_listed() {
         start_selection(Some(&saved), &location, &Err("gone".into())),
         Some(location)
     );
+}
+
+fn ssh_error(failure: SshFailure, message: &str) -> SshError {
+    SshError {
+        failure,
+        message: message.into(),
+    }
+}
+
+fn unreachable() -> Result<(), SshError> {
+    Err(ssh_error(
+        SshFailure::Unreachable,
+        "ssh: connect to host box port 22: Connection timed out",
+    ))
+}
+
+#[test]
+fn failed_probe_should_show_unreachable_with_ssh_last_words() {
+    let (mut status, start) = (HostStatus::default(), Instant::now());
+    assert!(status.start(start, false));
+    assert_eq!(status.shown(), Shown::Checking);
+    status.finish(unreachable(), start + Duration::from_secs(10));
+    assert_eq!(status.shown(), Shown::Failed(SshFailure::Unreachable));
+    let (title, detail, words) = status.describe("box", start + Duration::from_secs(22));
+    assert_eq!(title, "Unreachable · box");
+    assert_eq!(detail, "Last check 12 s ago · click to check now");
+    assert_eq!(
+        words.as_deref(),
+        Some("ssh: connect to host box port 22: Connection timed out")
+    );
+}
+
+#[test]
+fn probe_that_answers_after_a_failure_should_show_connected() {
+    let (mut status, start) = (HostStatus::default(), Instant::now());
+    status.record(unreachable(), start);
+    status.start(start + INTERVAL, false);
+    // A background re-check keeps the last answer on screen.
+    assert_eq!(status.shown(), Shown::Failed(SshFailure::Unreachable));
+    assert!(status.finish(Ok(()), start + INTERVAL));
+    assert_eq!(status.shown(), Shown::Connected);
+    // Only the first answer after the failure lists the unreached locations again.
+    assert!(!status.record(Ok(()), start + INTERVAL));
+    assert_eq!(
+        status.describe("box", start + INTERVAL).0,
+        "Connected · box"
+    );
+}
+
+#[test]
+fn click_during_a_background_probe_should_show_checking_without_a_second_probe() {
+    let (mut status, start) = (HostStatus::default(), Instant::now());
+    status.record(Ok(()), start);
+    assert!(status.start(start, false));
+    assert!(!status.start(start, true));
+    assert_eq!(status.shown(), Shown::Checking);
+}
+
+#[test]
+fn host_should_be_due_after_the_interval_unless_a_probe_runs() {
+    let (mut status, start) = (HostStatus::default(), Instant::now());
+    assert!(status.due(start));
+    status.record(Ok(()), start);
+    assert!(!status.due(start + INTERVAL - Duration::from_secs(1)));
+    assert!(status.due(start + INTERVAL));
+    status.start(start + INTERVAL, false);
+    assert!(!status.due(start + INTERVAL * 2));
+}
+
+#[test]
+fn host_key_failure_should_say_how_to_confirm_it() {
+    let mut status = HostStatus::default();
+    let message = "No ED25519 host key is known for box.\nHost key verification failed.";
+    status.record(Err(ssh_error(SshFailure::HostKey, message)), Instant::now());
+    let (title, detail, words) = status.describe("box", Instant::now());
+    assert_eq!(title, "Host key not confirmed · box");
+    assert_eq!(detail, "Run ssh box in a terminal to confirm it.");
+    assert_eq!(words.as_deref(), Some("Host key verification failed."));
+}
+
+#[test]
+fn listing_that_failed_after_ssh_ran_should_say_nothing_about_the_host() {
+    let git: io::Result<()> = Err(io::Error::other("fatal: not a git repository"));
+    assert!(host::evidence(&git).is_none());
+    let ssh: io::Result<()> = Err(io::Error::other(ssh_error(SshFailure::AuthFailed, "")));
+    assert!(matches!(
+        host::evidence(&ssh),
+        Some(Err(SshError {
+            failure: SshFailure::AuthFailed,
+            ..
+        }))
+    ));
+    assert!(matches!(host::evidence(&Ok(())), Some(Ok(()))));
+}
+
+#[test]
+fn ssh_hosts_should_be_distinct_in_location_order_and_none_for_local() {
+    let at = |host: Host| {
+        LocationState::new(Location {
+            host,
+            path: "/r".into(),
+        })
+    };
+    let project = |locations| ProjectState {
+        name: "app".into(),
+        expanded: true,
+        locations,
+        aliases: Vec::new(),
+    };
+    let ssh = |dest: &str| Host::Ssh(dest.into());
+    let mixed = project(vec![
+        at(ssh("staging")),
+        at(Host::Local),
+        at(ssh("prod")),
+        at(ssh("staging")),
+    ]);
+    assert_eq!(mixed.ssh_hosts(), ["staging", "prod"]);
+    assert!(project(vec![at(Host::Local)]).ssh_hosts().is_empty());
 }

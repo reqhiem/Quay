@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -33,12 +34,14 @@ pub const WIDTH: Rems = rems(17.5);
 
 mod avatar;
 mod forms;
+mod host;
 mod remove;
 mod rename;
 mod state;
 mod view;
 
 use avatar::Avatar;
+use host::{HostStatus, MAX_PROBES, TICK};
 use state::{
     Load, LocationState, ProjectState, host_key, location_status, start_selection, tabs_phrase,
 };
@@ -57,16 +60,32 @@ pub struct ProjectsSidebar {
     /// The open "add SSH location" form with the project it belongs to; `None` makes a new one.
     adding_ssh: Option<(Option<usize>, Entity<AddSshForm>)>,
     status: HashMap<Location, WorktreeStatus>,
+    /// Reachability by ssh destination, shared by every location on it.
+    hosts: HashMap<String, HostStatus>,
     /// The open inline name editor.
     renaming: Option<Renaming>,
     /// Takes focus when a form closes, so app shortcuts keep working.
     focus: FocusHandle,
+    _probes: Task<()>,
 }
 
 impl EventEmitter<WorktreeSelected> for ProjectsSidebar {}
 
 impl ProjectsSidebar {
-    pub fn new(projects: Vec<Project>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(projects: Vec<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let probes = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let ticked = this.update_in(cx, |this, window, cx| {
+                    if window.is_window_active() {
+                        this.probe_due(cx);
+                    }
+                });
+                if ticked.is_err() {
+                    break;
+                }
+            }
+        });
         let mut this = Self {
             focus: cx.focus_handle(),
             projects: Vec::new(),
@@ -76,6 +95,8 @@ impl ProjectsSidebar {
             adding_ssh: None,
             renaming: None,
             status: HashMap::new(),
+            hosts: HashMap::new(),
+            _probes: probes,
         };
         // Saved projects start collapsed but the one holding the saved selection, else the first.
         let expanded = this
@@ -253,13 +274,12 @@ impl ProjectsSidebar {
                 Host::Local => None,
             };
             let listing = worktree::list(&listed);
-            let ssh = listing
-                .as_ref()
-                .is_err_and(|e| worktree::ssh_error(e).is_some());
-            (listing.map_err(|e| e.to_string()), ssh, target)
+            let evidence = host::evidence(&listing);
+            (listing.map_err(|e| e.to_string()), evidence, target)
         });
         cx.spawn(async move |this, cx| {
-            let (result, ssh, target) = task.await;
+            let (result, evidence, target) = task.await;
+            let ssh = matches!(evidence, Some(Err(_)));
             this.update(cx, |this, cx| {
                 // Match by value: a removal meanwhile may have moved the location to another slot,
                 // or taken it away.
@@ -289,11 +309,87 @@ impl ProjectsSidebar {
                     let first = start_selection(this.restore.as_ref(), &location, &result);
                     this.select(first, cx);
                 }
+                if let (Host::Ssh(dest), Some(evidence)) = (&location.host, evidence) {
+                    this.answered(dest, evidence, false, cx);
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Probes the ssh hosts whose last answer is too old, a few at a time. A host still being
+    /// listed is skipped: the listing answers for it.
+    fn probe_due(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let running = self.hosts.values().filter(|h| h.probing()).count();
+        let mut due: Vec<String> = Vec::new();
+        let mut listing: Vec<&str> = Vec::new();
+        for state in self.projects.iter().flat_map(|p| &p.locations) {
+            if let Host::Ssh(dest) = &state.location.host {
+                if matches!(state.worktrees, Load::Loading) {
+                    listing.push(dest);
+                } else if !due.contains(dest) && self.hosts.get(dest).is_none_or(|h| h.due(now)) {
+                    due.push(dest.clone());
+                }
+            }
+        }
+        due.retain(|dest| !listing.contains(&dest.as_str()));
+        for dest in due.into_iter().take(MAX_PROBES.saturating_sub(running)) {
+            self.probe(dest, false, cx);
+        }
+    }
+
+    /// Runs `ssh <dest> true` unless a probe of `dest` already runs; `asked` shows it as checking.
+    fn probe(&mut self, dest: String, asked: bool, cx: &mut Context<Self>) {
+        let status = self.hosts.entry(dest.clone()).or_default();
+        let started = status.start(Instant::now(), asked);
+        cx.notify();
+        if !started {
+            return;
+        }
+        let probed = dest.clone();
+        let task = cx.background_spawn(async move { worktree::probe(&probed) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| this.answered(&dest, result, true, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// What an ssh run on `dest` found, from a probe or not. A host that answers after a failure
+    /// lists again the locations ssh couldn't reach, so its dot and their cards agree.
+    fn answered(
+        &mut self,
+        dest: &str,
+        result: Result<(), worktree::SshError>,
+        probe: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let status = self.hosts.entry(dest.to_owned()).or_default();
+        let back = if probe {
+            status.finish(result, Instant::now())
+        } else {
+            status.record(result, Instant::now())
+        };
+        if back {
+            let unreached: Vec<Location> = self
+                .projects
+                .iter()
+                .flat_map(|p| &p.locations)
+                .filter(|s| {
+                    s.location.host == Host::Ssh(dest.to_owned())
+                        && matches!(s.worktrees, Load::Failed { ssh: true, .. })
+                })
+                .map(|s| s.location.clone())
+                .collect();
+            for location in unreached {
+                self.load(location, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Lists `location` again, showing it as loading meanwhile.

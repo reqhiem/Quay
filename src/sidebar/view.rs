@@ -1,6 +1,9 @@
+use super::host::Shown;
 use super::*;
 use crate::project::display_name;
 use crate::theme::palette;
+use crate::worktree::SshFailure;
+use gpui_kit::component::spinner::Spinner;
 
 fn display_path(location: &Location) -> String {
     match &location.host {
@@ -148,9 +151,14 @@ impl ProjectsSidebar {
     }
 
     fn project_card(&self, p: usize, cx: &mut Context<Self>) -> AnyElement {
+        let key = self.projects[p].key();
+        let hosts: Vec<AnyElement> = self.projects[p]
+            .ssh_hosts()
+            .into_iter()
+            .map(|dest| self.host_button(&key, dest, cx))
+            .collect();
         let theme = cx.theme();
         let (muted, project) = (theme.muted_foreground, &self.projects[p]);
-        let key = project.key();
         let editor = self.editing(&Rename::Project(p));
         let sidebar = cx.entity().downgrade();
         let group = SharedString::from(format!("project:{key}"));
@@ -217,6 +225,9 @@ impl ProjectsSidebar {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(project.name.clone()),
             })
+            .when(!hosts.is_empty(), |row| {
+                row.child(h_flex().flex_shrink_0().gap_0p5().children(hosts))
+            })
             .when_some(meta, |row, (meta, waiting)| {
                 row.child(
                     div()
@@ -258,6 +269,62 @@ impl ProjectsSidebar {
                     move |this, window, cx| this.add_ssh_location(Some(p), window, cx),
                 ))
             })
+            .into_any_element()
+    }
+
+    /// The reachability of ssh host `dest`: a 16px button that checks it now, with its shape
+    /// telling the state apart, not only its colour.
+    fn host_button(&self, key: &str, dest: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let status = self.hosts.get(dest).cloned().unwrap_or_default();
+        let (label, _, _) = status.describe(dest, Instant::now());
+        // The 7px ring and dot of the design's status dot.
+        let dot = || div().size(rems(0.4375)).rounded_full();
+        let glyph = match status.shown() {
+            Shown::Unknown => dot()
+                .border(px(1.5))
+                .border_color(rgb(palette().text_subtle))
+                .into_any_element(),
+            Shown::Checking => Spinner::new()
+                .icon(IconName::LoaderCircle)
+                .color(theme.muted_foreground)
+                .with_size(px(12.))
+                .into_any_element(),
+            Shown::Connected => dot().bg(theme.success).into_any_element(),
+            Shown::Failed(failure) => Icon::new(match failure {
+                SshFailure::Unreachable => IconName::TriangleAlert,
+                SshFailure::AuthFailed => IconName::Lock,
+                SshFailure::HostKey => IconName::ShieldAlert,
+            })
+            .size_3()
+            .text_color(theme.warning)
+            .into_any_element(),
+        };
+        let button = h_flex()
+            .id(ElementId::from(format!("host-status:{key}:{dest}")))
+            .size_4()
+            .flex_shrink_0()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .border_2()
+            .border_color(transparent_black());
+        let (tip, checked) = (dest.to_owned(), dest.to_owned());
+        actionable(button, false, cx)
+            .role(Role::Button)
+            .aria_label(label)
+            .tooltip(move |window, cx| {
+                let (dest, status) = (tip.clone(), status.clone());
+                Tooltip::element(move |_, cx| host_tooltip(&dest, &status, cx))
+                    .py_1()
+                    .build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // Don't also toggle the project card underneath.
+                cx.stop_propagation();
+                this.probe(checked.clone(), true, cx)
+            }))
+            .child(glyph)
             .into_any_element()
     }
 
@@ -542,6 +609,27 @@ impl ProjectsSidebar {
             })
             .into_any_element()
     }
+}
+
+/// State and host, then the last check, then ssh's own words in mono.
+fn host_tooltip(dest: &str, status: &HostStatus, cx: &App) -> Div {
+    let theme = cx.theme();
+    let (title, detail, words) = status.describe(dest, Instant::now());
+    v_flex()
+        .max_w(rems(17.5))
+        .gap_0p5()
+        .text_xs()
+        .line_height(rems(1.125))
+        .child(div().font_weight(FontWeight::MEDIUM).child(title))
+        .child(div().text_color(theme.muted_foreground).child(detail))
+        .when_some(words, |tip, words| {
+            tip.child(
+                div()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(words),
+            )
+        })
 }
 
 fn menu_item(
