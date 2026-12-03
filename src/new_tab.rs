@@ -112,8 +112,9 @@ pub fn open(
                     .child(
                         Button::new("open")
                             .primary()
-                            .child("Open tab")
-                            .child(kbd("enter"))
+                            .label("Open tab")
+                            .child(enter_hint(cx))
+                            .tooltip("Enter")
                             .on_click({
                                 let view = view.clone();
                                 move |_, window, cx| {
@@ -125,13 +126,28 @@ pub fn open(
     });
 }
 
-pub(crate) fn kbd(key: &str) -> Kbd {
+fn kbd(key: &str) -> Kbd {
     Kbd::new(Keystroke {
         modifiers: Modifiers::default(),
         key: key.into(),
         key_char: None,
     })
     .outline()
+}
+
+pub(crate) fn enter_hint(cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .debug_selector(|| "kbd:enter".into())
+        .flex_shrink_0()
+        .py_0p5()
+        .px_1()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.tokens.background)
+        .rounded(theme.radius.half())
+        .text_color(theme.muted_foreground)
+        .child(Icon::new(IconName::CornerDownLeft).size_3())
 }
 
 /// The next enabled agent from `from` in direction `step`, or `from` when there is none.
@@ -377,7 +393,56 @@ impl Render for NewTab {
 
 #[cfg(test)]
 mod tests {
-    use super::{pick, step};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, EmptyView, TestAppContext, VisualTestContext};
+
+    use super::{open, pick, step};
+    use crate::agent::Agent;
+    use crate::project::{Host, Location};
+
+    #[gpui_kit::test]
+    fn enter_should_launch_from_the_open_button_and_its_hint(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| EmptyView)).unwrap()
+        });
+        let launched = Rc::new(Cell::new(None));
+        cx.update_window(window, |_, window, cx| {
+            let launched = launched.clone();
+            let worktree = Location {
+                host: Host::Local,
+                path: "/w".into(),
+            };
+            open(
+                window,
+                cx,
+                "w".into(),
+                None,
+                worktree,
+                |_, _| None,
+                move |launch, _, _| launched.set(Some(launch.agent)),
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let button = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let button = window.find("open");
+                assert_eq!(button.label(), Some("Open tab"));
+                button.bounds()
+            })
+            .unwrap();
+        let hint = VisualTestContext::from_window(window, cx).debug_bounds("kbd:enter");
+        assert!(hint.is_some_and(|hint| button.contains(&hint.center())));
+
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(launched.get(), Some(Agent::ClaudeCode));
+    }
 
     #[test]
     fn step_should_skip_disabled_agents_and_stop_at_the_ends() {
