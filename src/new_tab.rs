@@ -6,9 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, WindowExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Icon, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -384,28 +382,32 @@ impl Render for NewTab {
                 )
             })
             .child(
+                // Fixed so Shell, which builds neither child, keeps the dialog's height.
                 v_flex()
+                    .debug_selector(|| "ask-band".into())
+                    .h(rems(2.625))
                     .items_start()
                     .pl(rems(0.6875))
                     .gap_1()
-                    .when(shell, |band| band.invisible())
-                    .child(
-                        Checkbox::new("normal-mode")
-                            .label("Ask before each action")
-                            .checked(self.ask_permission)
-                            .disabled(shell)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.ask_permission = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .pl_6()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("When off, the agent runs commands and edits files without asking."),
-                    ),
+                    .when(!shell, |band| {
+                        band.child(
+                            Checkbox::new("normal-mode")
+                                .label("Ask before each action")
+                                .checked(self.ask_permission)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.ask_permission = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "ask-helper".into())
+                                .pl_6()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("When off, the agent runs commands and edits files without asking."),
+                        )
+                    }),
             )
     }
 }
@@ -424,6 +426,8 @@ mod tests {
     use super::{NewTab, open, pick, step};
     use crate::agent::Agent;
     use crate::project::{Host, Location};
+    use crate::settings::{Appearance, InterfaceSize};
+    use crate::theme;
 
     const ASK: &str = "Ask before each action";
 
@@ -490,29 +494,66 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn shell_should_hide_the_checkbox_from_view_clicks_and_tab(cx: &mut TestAppContext) {
+    fn shell_should_not_build_the_checkbox(cx: &mut TestAppContext) {
         let (window, view) = mount(Rc::default(), cx);
         let box_at = cx
             .update_window(window, |_, window, _| {
                 window.find_by_label(ASK).bounds().center()
             })
             .unwrap();
-        cx.simulate_keystrokes(window, "5");
+        let mut built = Vec::new();
+        for key in ["5", "1", "5"] {
+            cx.simulate_keystrokes(window, key);
+            built.push(
+                cx.update_window(window, |_, window, _| {
+                    window.try_find_by_label(ASK).is_some()
+                })
+                .unwrap(),
+            );
+        }
         cx.update_window(window, |_, window, cx| {
             window.pointer_down(box_at, MouseButton::Left, cx);
             window.pointer_up(box_at, MouseButton::Left, cx);
         })
         .unwrap();
         cx.simulate_keystrokes(window, "tab");
-        let shown = cx
-            .update_window(window, |_, window, _| {
-                window.try_find_by_label(ASK).is_some_and(|b| b.visible())
-            })
-            .unwrap();
         assert_eq!(
-            (state(&view, cx), checkbox_focused(window, &view, cx), shown),
-            ((Agent::Shell, false), false, false)
+            (built, state(&view, cx), checkbox_focused(window, &view, cx)),
+            (vec![false, true, false], (Agent::Shell, false), false)
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_band_should_keep_its_height_on_shell_and_scale_with_the_interface(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _) = mount(Rc::default(), cx);
+        let mut heights = Vec::new();
+        for size in InterfaceSize::ALL {
+            cx.update(|cx| {
+                theme::apply(
+                    Appearance {
+                        size,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            cx.simulate_keystrokes(window, "1");
+            let mut vcx = VisualTestContext::from_window(window, cx);
+            let agent = vcx.debug_bounds("ask-band").unwrap();
+            let helper = vcx.debug_bounds("ask-helper").unwrap();
+            assert!(helper.bottom() <= agent.bottom(), "{size:?} overflows");
+            cx.simulate_keystrokes(window, "5");
+            let shell = VisualTestContext::from_window(window, cx).debug_bounds("ask-band");
+            assert_eq!(
+                shell.map(|b| b.size.height),
+                Some(agent.size.height),
+                "{size:?}"
+            );
+            heights.push(agent.size.height);
+        }
+        assert!(heights.is_sorted() && heights[0] < heights[2]);
     }
 
     #[gpui_kit::test]
