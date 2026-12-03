@@ -12,6 +12,7 @@ use gpui_kit::*;
 
 use crate::agent::{Agent, Session};
 use crate::project::{Host, Location};
+use crate::theme::palette;
 
 /// What the dialog asks the workspace to open.
 pub struct Launch {
@@ -278,7 +279,8 @@ impl NewTab {
         let note = self.notes[i].clone();
         let off = note.is_some();
         let (text, muted) = if off {
-            (theme.muted_foreground, theme.muted_foreground)
+            let subtle = rgb(palette().text_subtle).into();
+            (subtle, subtle)
         } else {
             (theme.foreground, theme.muted_foreground)
         };
@@ -286,6 +288,7 @@ impl NewTab {
             .id(("agent", i))
             .role(Role::RadioButton)
             .aria_label(agent.label())
+            .when_some(note.clone(), |row, note| row.aria_description(note))
             .h_9()
             .w_full()
             .px_2p5()
@@ -309,7 +312,7 @@ impl NewTab {
                 Icon::empty()
                     .path(agent.icon_path())
                     .size_4()
-                    .text_color(agent.tint(cx)),
+                    .text_color(if off { muted } else { agent.tint(cx) }),
             )
             .child(
                 div()
