@@ -267,18 +267,35 @@ impl ProjectsSidebar {
     }
 
     fn load(&self, location: Location, cx: &mut Context<Self>) {
-        let listed = location.clone();
-        let task = cx.background_spawn(async move {
-            let target = match &listed.host {
+        let host = location.host.clone();
+        // Resolved apart from the listing, so the host's tooltip names it while ssh still waits.
+        let target = cx.background_spawn(async move {
+            match &host {
                 Host::Ssh(dest) => crate::project::ssh_target(dest),
                 Host::Local => None,
-            };
+            }
+        });
+        let listed = location.clone();
+        let task = cx.background_spawn(async move {
             let listing = worktree::list(&listed);
             let evidence = host::evidence(&listing);
-            (listing.map_err(|e| e.to_string()), evidence, target)
+            (listing.map_err(|e| e.to_string()), evidence)
         });
         cx.spawn(async move |this, cx| {
-            let (result, evidence, target) = task.await;
+            let target = target.await;
+            this.update(cx, |this, cx| {
+                for state in this
+                    .projects
+                    .iter_mut()
+                    .flat_map(|p| &mut p.locations)
+                    .filter(|state| state.location == location)
+                {
+                    state.target.clone_from(&target);
+                }
+                cx.notify();
+            })
+            .ok();
+            let (result, evidence) = task.await;
             let ssh = matches!(evidence, Some(Err(_)));
             this.update(cx, |this, cx| {
                 // Match by value: a removal meanwhile may have moved the location to another slot,
@@ -289,7 +306,6 @@ impl ProjectsSidebar {
                     .flat_map(|p| &mut p.locations)
                     .filter(|state| state.location == location)
                 {
-                    state.target.clone_from(&target);
                     state.worktrees = match &result {
                         Ok(list) => {
                             state.known = list.clone();
