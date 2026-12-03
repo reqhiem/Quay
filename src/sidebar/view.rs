@@ -299,7 +299,8 @@ impl ProjectsSidebar {
     }
 
     /// An ssh card's host icon: the Server icon with its host's status as a chip on the
-    /// bottom-right corner. The whole 20px lane is the button.
+    /// bottom-right corner. The whole 20px lane is the button; it overhangs a 16px slot right
+    /// and down, so the Server icon keeps the Laptop's column.
     fn host_icon(
         &self,
         id: &str,
@@ -324,9 +325,10 @@ impl ProjectsSidebar {
         // The focus border is always there, transparent, so focus doesn't shift the icon.
         let lane = div()
             .id(ElementId::from(format!("host:{id}")))
-            .relative()
+            .absolute()
+            .top_0()
+            .left_0()
             .size_5()
-            .flex_shrink_0()
             .rounded_sm()
             .border_2()
             .border_color(transparent_black())
@@ -339,7 +341,11 @@ impl ProjectsSidebar {
                     .text_color(muted),
             )
             .child(chip);
-        self.host_status(lane, dest, status, target, cx)
+        div()
+            .relative()
+            .size_4()
+            .flex_shrink_0()
+            .child(self.host_status(lane, dest, status, target, cx))
             .into_any_element()
     }
 
@@ -566,24 +572,33 @@ impl ProjectsSidebar {
             .child(
                 h_flex()
                     .gap_1p5()
-                    .overflow_hidden()
-                    .child(match &editor {
-                        Some(input) => div().flex_1().min_w_0().child(Input::new(input).small()),
-                        None => div()
+                    .child(
+                        // Clips only these, so the host icon's lane can overhang the row.
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(rems(0.8125))
-                            .line_height(rems(1.25))
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(unreachable, |name| name.text_color(muted))
-                            .child(name),
-                    })
-                    .children(if unreachable || editor.is_some() {
-                        Vec::new()
-                    } else {
-                        self.status_badges(&key, cx)
-                    })
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(match &editor {
+                                Some(input) => {
+                                    div().flex_1().min_w_0().child(Input::new(input).small())
+                                }
+                                None => div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(rems(0.8125))
+                                    .line_height(rems(1.25))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .when(unreachable, |name| name.text_color(muted))
+                                    .child(name),
+                            })
+                            .children(if unreachable || editor.is_some() {
+                                Vec::new()
+                            } else {
+                                self.status_badges(&key, cx)
+                            }),
+                    )
                     .child(match host::of(&self.hosts, &key.host) {
                         Some((dest, status)) => {
                             self.host_icon(&id, dest, status, state.target.clone(), cx)
