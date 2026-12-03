@@ -375,3 +375,71 @@ fn ssh_hosts_should_be_distinct_in_location_order_and_none_for_local() {
     assert_eq!(mixed.ssh_hosts(), ["staging", "prod"]);
     assert!(project(vec![at(Host::Local)]).ssh_hosts().is_empty());
 }
+
+fn project_on(hosts: &[&str], expanded: bool) -> ProjectState {
+    ProjectState {
+        name: "app".into(),
+        expanded,
+        locations: hosts
+            .iter()
+            .map(|dest| {
+                LocationState::new(Location {
+                    host: Host::Ssh((*dest).into()),
+                    path: "/r".into(),
+                })
+            })
+            .collect(),
+        aliases: Vec::new(),
+    }
+}
+
+fn statuses(failing: &str, answering: &str) -> HashMap<String, HostStatus> {
+    let (mut down, mut up) = (HostStatus::default(), HostStatus::default());
+    down.record(unreachable(), Instant::now());
+    up.record(Ok(()), Instant::now());
+    HashMap::from([(failing.into(), down), (answering.into(), up)])
+}
+
+#[test]
+fn shown_hosts_should_be_none_on_an_expanded_project() {
+    let hosts = statuses("staging", "prod");
+    assert!(
+        project_on(&["staging", "prod"], true)
+            .shown_hosts(&hosts)
+            .is_empty()
+    );
+}
+
+#[test]
+fn shown_hosts_should_be_only_the_failing_ones_on_a_collapsed_project() {
+    let hosts = statuses("staging", "prod");
+    let project = project_on(&["prod", "staging", "dev"], false);
+    assert_eq!(project.shown_hosts(&hosts), ["staging"]);
+}
+
+#[test]
+fn shown_hosts_should_keep_a_failing_host_while_a_click_rechecks_it() {
+    let mut hosts = statuses("staging", "prod");
+    if let Some(status) = hosts.get_mut("staging") {
+        status.start(Instant::now(), true);
+    }
+    let project = project_on(&["staging"], false);
+    assert_eq!(project.shown_hosts(&hosts), ["staging"]);
+}
+
+#[test]
+fn host_of_should_give_a_local_card_no_status() {
+    let hosts = statuses("staging", "prod");
+    assert!(host::of(&hosts, &Host::Local).is_none());
+}
+
+#[test]
+fn host_of_should_give_an_ssh_card_its_host_status() {
+    let hosts = statuses("staging", "prod");
+    let staging = Host::Ssh("staging".into());
+    let shown = host::of(&hosts, &staging).map(|(dest, status)| (dest, status.shown()));
+    assert_eq!(
+        shown,
+        Some(("staging", Shown::Failed(SshFailure::Unreachable)))
+    );
+}
