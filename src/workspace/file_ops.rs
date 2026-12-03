@@ -4,7 +4,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputGroup, InputState};
 
 use super::*;
 use crate::files::{FileOp, FileRequest, download, ops};
-use crate::new_tab::kbd;
+use crate::new_tab::enter_hint;
 
 struct RenameDialog {
     input: Entity<InputState>,
@@ -121,11 +121,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title: SharedString = format!("Rename \"{}\"", file_name(&path)).into();
-        let workspace = cx.weak_entity();
-        let dialog = cx.new(|cx| RenameDialog::new(path, is_dir, workspace, window, cx));
         // The menu that asked is gone, so Cancel must not return focus there.
         self.focus_active(window, cx);
+        Self::open_rename(path, is_dir, cx.weak_entity(), window, cx);
+    }
+
+    fn open_rename(
+        path: PathBuf,
+        is_dir: bool,
+        workspace: WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let title: SharedString = format!("Rename \"{}\"", file_name(&path)).into();
+        let dialog = cx.new(|cx| RenameDialog::new(path, is_dir, workspace, window, cx));
         let initial_focus = Cell::new(true);
         window.open_dialog(cx, move |modal, window, cx| {
             if initial_focus.replace(false) {
@@ -133,6 +142,7 @@ impl Workspace {
                 input.update(cx, |input, cx| input.focus(window, cx));
             }
             let rename = dialog.clone();
+            let disabled = rename.read(cx).problem(cx).is_err();
             modal
                 .title(title.clone())
                 .close_button(false)
@@ -151,9 +161,10 @@ impl Workspace {
                         .child(
                             Button::new("rename")
                                 .primary()
-                                .child("Rename")
-                                .child(kbd("enter"))
-                                .disabled(rename.read(cx).problem(cx).is_err())
+                                .label("Rename")
+                                .child(enter_hint(cx).when(disabled, |hint| hint.opacity(0.5)))
+                                .tooltip("Enter")
+                                .disabled(disabled)
                                 .on_click(move |_, window, cx| {
                                     rename.update(cx, |dialog, cx| dialog.rename(window, cx))
                                 }),
@@ -365,5 +376,43 @@ impl Workspace {
         for id in gone {
             self.close_tab_now(id, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, EmptyView, TestAppContext, VisualTestContext, WeakEntity};
+
+    use super::Workspace;
+
+    #[gpui_kit::test]
+    fn rename_should_show_its_enter_hint_inside_the_button(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| EmptyView)).unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            Workspace::open_rename(
+                "/w/a.txt".into(),
+                false,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let button = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let button = window.find("rename");
+                assert_eq!(button.label(), Some("Rename"));
+                button.bounds()
+            })
+            .unwrap();
+        let hint = VisualTestContext::from_window(window, cx).debug_bounds("kbd:enter");
+        assert!(hint.is_some_and(|hint| button.contains(&hint.center())));
     }
 }
