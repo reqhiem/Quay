@@ -659,6 +659,7 @@ pub(crate) use confirm::{Choice, confirm};
 use csv::Csv;
 use io::{Identity, SaveError, identity, read, save_file};
 use pdf::Document;
+pub(crate) use pdf::{WORKER as PDF_WORKER, serve as serve_pdf};
 use viewer::{State, Viewer, decode, open_local, open_remote};
 
 #[cfg(test)]
