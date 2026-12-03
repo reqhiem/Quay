@@ -3,6 +3,7 @@ mod agent;
 mod assets;
 mod clipboard_image;
 mod crash_log;
+mod drag;
 mod editor;
 mod files;
 mod history;
@@ -62,6 +63,7 @@ fn main() {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
         preferences::init(cx);
+        drag::init(cx);
         workspace::init(cx);
         let options = WindowOptions {
             app_id: Some(APP_ID.into()),

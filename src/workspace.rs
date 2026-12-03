@@ -221,6 +221,7 @@ impl Render for Workspace {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .capture_any_mouse_down(|_, _, cx| crate::drag::pressed(cx))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                 this.split_shell(Axis::Horizontal, window, cx)

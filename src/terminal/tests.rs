@@ -12,14 +12,17 @@ use alacritty_terminal::{
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
 };
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    WindowOptions, WindowingRequest, point, px, size,
+    AppContext as _, Context, InteractiveElement as _, IntoElement, Keystroke, Modifiers,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, TestAppContext, Window, WindowOptions,
+    WindowingRequest, div, point, px, size,
 };
 
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
 use super::{
-    Emulator, TerminalEvent, TerminalView, key_bytes, links, paste_bytes, spawn, window_size,
+    Emulator, TerminalEvent, TerminalView, drag, key_bytes, links, paste_bytes, spawn, window_size,
     writer,
 };
 
@@ -636,4 +639,84 @@ fn ctrl_and_cmd_click_on_link_take_precedence_over_mouse_mode() {
         ]
     );
     assert_eq!(mode_bytes.borrow().len(), 4);
+}
+
+/// A drag source beside a terminal, with the press hook Quay's workspace root has.
+struct DragBeside(gpui_kit::Entity<TerminalView>);
+
+struct Ghost;
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl Render for DragBeside {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .size_full()
+            .capture_any_mouse_down(|_, _, cx| drag::pressed(cx))
+            .child(
+                div()
+                    .id("source")
+                    .w(px(40.))
+                    .h_full()
+                    .on_drag((), |_, _, _, cx| cx.new(|_| Ghost)),
+            )
+            .child(div().flex_1().h_full().child(self.0.clone()))
+    }
+}
+
+#[gpui_kit::test]
+fn esc_ends_a_drag_and_its_press_reaches_no_program(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        drag::init(cx);
+    });
+    let sent = Rc::new(RefCell::new(Vec::<u8>::new()));
+    let sink = Rc::clone(&sent);
+    let (window, _) = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let mut emulator = Emulator::new(40, 5);
+            // Button-event tracking: motion with a button held is reported.
+            emulator.feed(b"\x1b[?1002h\x1b[?1006h");
+            let write = move |bytes: &[u8]| sink.borrow_mut().extend_from_slice(bytes);
+            let term = cx.new(|cx| {
+                TerminalView::with(emulator, None, Some(Box::new(write)), None, false, cx)
+            });
+            let focus = term.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            cx.new(|_| DragBeside(term))
+        })
+        .expect("test window")
+    });
+    let source = point(px(20.), px(30.));
+    let over_terminal = point(px(200.), px(30.));
+
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_down(source, MouseButton::Left, cx);
+        window.pointer_move(source + point(px(4.), px(0.)), Some(MouseButton::Left), cx);
+        window.pointer_move(over_terminal, Some(MouseButton::Left), cx);
+        assert!(cx.has_active_drag());
+        window.press("escape", cx);
+    })
+    .expect("window");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        assert!(!cx.has_active_drag());
+        let further = over_terminal + point(px(60.), px(20.));
+        window.pointer_move(further, Some(MouseButton::Left), cx);
+        assert!(!cx.has_active_drag(), "the drag started again");
+        window.pointer_up(further, MouseButton::Left, cx);
+        assert!(sent.borrow().is_empty(), "sent {:?}", sent.borrow());
+
+        window.press("escape", cx);
+        assert_eq!(*sent.borrow(), b"\x1b");
+        window.pointer_down(further, MouseButton::Left, cx);
+        assert!(sent.borrow().len() > 1, "a new press isn't reported");
+    })
+    .expect("window");
 }
