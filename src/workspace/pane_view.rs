@@ -160,7 +160,7 @@ impl Workspace {
                         .downcast_ref::<DraggedPath>()
                     {
                         Some(d) => d.0.host == host,
-                        None => local,
+                        None => local && dragged.is::<ExternalPaths>(),
                     }
                 };
                 // The terminal has no click handling of its own, so clicking a pane focuses it here,
