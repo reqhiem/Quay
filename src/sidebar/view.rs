@@ -692,8 +692,8 @@ fn status_glyph(shown: Shown, size: Pixels, cx: &App) -> AnyElement {
     }
 }
 
-/// State and host, then what ssh resolves the host to, then the last check, then ssh's own
-/// words in mono.
+/// State and host, then what ssh resolves the host to when that says more, then the last check,
+/// then ssh's own words in mono.
 fn host_tooltip(dest: &str, target: Option<&str>, status: &HostStatus, cx: &App) -> Div {
     let theme = cx.theme();
     let (title, detail, words) = status.describe(dest, Instant::now());
@@ -703,7 +703,7 @@ fn host_tooltip(dest: &str, target: Option<&str>, status: &HostStatus, cx: &App)
         .text_xs()
         .line_height(rems(1.125))
         .child(div().font_weight(FontWeight::MEDIUM).child(title))
-        .when_some(target, |tip, target| {
+        .when_some(target.filter(|t| *t != dest), |tip, target| {
             tip.child(
                 div()
                     .text_color(theme.muted_foreground)
