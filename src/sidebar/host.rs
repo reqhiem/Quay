@@ -125,6 +125,22 @@ impl HostStatus {
     }
 }
 
+/// What a host's tooltip says: its status's title, detail and ssh's last words, or only that it
+/// isn't connected while no opened location has connected to it (`status` is `None`).
+pub(super) fn describe(
+    status: Option<&HostStatus>,
+    dest: &str,
+    now: Instant,
+) -> (String, Option<String>, Option<String>) {
+    match status {
+        Some(status) => {
+            let (title, detail, words) = status.describe(dest, now);
+            (title, Some(detail), words)
+        }
+        None => (format!("Not connected · {dest}"), None, None),
+    }
+}
+
 /// What a card's host icon shows: its ssh host's status, nothing for a local host.
 pub(super) fn of<'a>(
     hosts: &HashMap<String, HostStatus>,

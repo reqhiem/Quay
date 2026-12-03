@@ -266,6 +266,8 @@ impl ProjectsSidebar {
             project.aliases.retain(|(key, _)| !state.owns(key));
             state
         };
+        let projects = &self.projects;
+        self.hosts.retain(|dest, _| connected(projects, dest));
         // Don't stay on a worktree that is no longer listed, or on the location itself, nor
         // wait for a saved selection it held.
         if self.selected.as_ref().is_some_and(|sel| state.owns(sel))

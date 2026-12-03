@@ -293,20 +293,25 @@ impl ProjectsSidebar {
             .rounded_full()
             .border_2()
             .border_color(transparent_black());
-        self.host_status(button, dest, status, target, cx)
+        let checked = dest.to_owned();
+        let check =
+            move |this: &mut Self, cx: &mut Context<Self>| this.probe(checked.clone(), true, cx);
+        self.host_status(button, dest, Some(status), target, check, cx)
             .child(glyph)
             .into_any_element()
     }
 
     /// An ssh card's host icon: the Server icon with its host's status as a chip on the
     /// bottom-right corner. The whole 20px lane is the button; it overhangs a 16px slot right
-    /// and down, so the Server icon keeps the Laptop's column.
+    /// and down, so the Server icon keeps the Laptop's column. A click checks the host now, or
+    /// opens `location` while no opened location has connected to the host (`status` is `None`).
     fn host_icon(
         &self,
         id: &str,
         dest: &str,
-        status: HostStatus,
+        status: Option<HostStatus>,
         target: Option<String>,
+        location: Location,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -321,7 +326,11 @@ impl ProjectsSidebar {
             .border_1()
             .border_color(strong)
             .bg(raised)
-            .child(status_glyph(status.shown(), px(9.), cx));
+            .child(status_glyph(
+                status.as_ref().map_or(Shown::Unknown, HostStatus::shown),
+                px(9.),
+                cx,
+            ));
         // The focus border is always there, transparent, so focus doesn't shift the icon.
         let lane = div()
             .id(ElementId::from(format!("host:{id}")))
@@ -341,38 +350,50 @@ impl ProjectsSidebar {
                     .text_color(muted),
             )
             .child(chip);
+        let (checked, connected) = (dest.to_owned(), status.is_some());
+        let click = move |this: &mut Self, cx: &mut Context<Self>| {
+            if connected {
+                this.probe(checked.clone(), true, cx)
+            } else {
+                this.open(&location, cx)
+            }
+        };
         div()
             .relative()
             .size_4()
             .flex_shrink_0()
-            .child(self.host_status(lane, dest, status, target, cx))
+            .child(self.host_status(lane, dest, status, target, click, cx))
             .into_any_element()
     }
 
-    /// Makes `button` show `dest`'s status: its label, its tooltip, and a click that checks now.
+    /// Makes `button` show `dest`'s status, `None` while not connected: its label, its tooltip,
+    /// and `click`.
     fn host_status(
         &self,
         button: Stateful<Div>,
         dest: &str,
-        status: HostStatus,
+        status: Option<HostStatus>,
         target: Option<String>,
+        click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (label, _, _) = status.describe(dest, Instant::now());
-        let (tip, checked) = (dest.to_owned(), dest.to_owned());
+        let (label, _, _) = host::describe(status.as_ref(), dest, Instant::now());
+        let tip = dest.to_owned();
         actionable(button, false, cx)
             .role(Role::Button)
             .aria_label(label)
             .tooltip(move |window, cx| {
                 let (dest, target, status) = (tip.clone(), target.clone(), status.clone());
-                Tooltip::element(move |_, cx| host_tooltip(&dest, target.as_deref(), &status, cx))
-                    .py_1()
-                    .build(window, cx)
+                Tooltip::element(move |_, cx| {
+                    host_tooltip(&dest, target.as_deref(), status.as_ref(), cx)
+                })
+                .py_1()
+                .build(window, cx)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 // Don't also toggle or select the card underneath.
                 cx.stop_propagation();
-                this.probe(checked.clone(), true, cx)
+                click(this, cx)
             }))
     }
 
@@ -506,6 +527,7 @@ impl ProjectsSidebar {
             key.path.display()
         );
         let unreachable = matches!(folder.meta, Meta::Unreachable(..));
+        let unopened = !state.opened();
         let icon = if matches!(folder.meta, Meta::Branch(_)) {
             IconName::GitBranch
         } else {
@@ -530,8 +552,10 @@ impl ProjectsSidebar {
                         .text_color(muted)
                         .child(text),
                 )
-                .child(Icon::new(IconName::Terminal).size_3p5().text_color(subtle))
-                .child(div().text_color(subtle).child(tabs.to_string())),
+                .when(!unopened, |meta| {
+                    meta.child(Icon::new(IconName::Terminal).size_3p5().text_color(subtle))
+                        .child(div().text_color(subtle).child(tabs.to_string()))
+                }),
         };
 
         let hint = h_flex().h(rems(1.125)).text_xs().text_color(subtle).child(
@@ -543,10 +567,10 @@ impl ProjectsSidebar {
         );
         let selected = self.selected.as_ref() == Some(&key);
         let select = folder.selectable.then(|| key.clone());
-        let (click_key, menu_key) = (key.clone(), key.clone());
+        let (click_key, menu_key, opened) = (key.clone(), key.clone(), loc.clone());
         let sidebar = cx.entity().downgrade();
         let plain = matches!(&state.worktrees, Load::Loaded(list) if list.is_empty());
-        let loading = matches!(state.worktrees, Load::Loading);
+        let loading = matches!(state.worktrees, Load::Loading | Load::Unopened);
         let (location, remove_location, remove_worktree) =
             (loc.clone(), folder.remove_location, folder.remove_worktree);
         card(id.clone(), selected, cx)
@@ -557,6 +581,8 @@ impl ProjectsSidebar {
                     if event.click_count() >= 2 {
                         let target = Rename::Folder(p, click_key.clone());
                         this.start_rename(target, window, cx);
+                    } else if unopened {
+                        this.open(&opened, cx);
                     } else if let Some(key) = &select {
                         this.select(Some(key.clone()), cx);
                     }
@@ -601,7 +627,9 @@ impl ProjectsSidebar {
                     )
                     .child(match host::of(&self.hosts, &key.host) {
                         Some((dest, status)) => {
-                            self.host_icon(&id, dest, status, state.target.clone(), cx)
+                            let status = connected(&self.projects, dest).then_some(status);
+                            let target = state.target.clone();
+                            self.host_icon(&id, dest, status, target, loc.clone(), cx)
                         }
                         None => div()
                             .id(ElementId::from(format!("host:{id}")))
@@ -694,9 +722,9 @@ fn status_glyph(shown: Shown, size: Pixels, cx: &App) -> AnyElement {
 
 /// State and host, then what ssh resolves the host to when that says more, then the last check,
 /// then ssh's own words in mono.
-fn host_tooltip(dest: &str, target: Option<&str>, status: &HostStatus, cx: &App) -> Div {
+fn host_tooltip(dest: &str, target: Option<&str>, status: Option<&HostStatus>, cx: &App) -> Div {
     let theme = cx.theme();
-    let (title, detail, words) = status.describe(dest, Instant::now());
+    let (title, detail, words) = host::describe(status, dest, Instant::now());
     v_flex()
         .max_w(rems(17.5))
         .gap_0p5()
@@ -710,7 +738,9 @@ fn host_tooltip(dest: &str, target: Option<&str>, status: &HostStatus, cx: &App)
                     .child(target.to_owned()),
             )
         })
-        .child(div().text_color(theme.muted_foreground).child(detail))
+        .when_some(detail, |tip, detail| {
+            tip.child(div().text_color(theme.muted_foreground).child(detail))
+        })
         .when_some(words, |tip, words| {
             tip.child(
                 div()

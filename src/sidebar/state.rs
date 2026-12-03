@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use super::host::HostStatus;
 use crate::agent::Agent;
@@ -79,6 +80,51 @@ pub(super) fn start_selection(
     )
 }
 
+/// What a listing of `location` selects when a click opened it: `None` when no click waits on
+/// it (the user picked another worktree meanwhile), else as `first_selection`, which leaves an
+/// unreachable host unselected.
+pub(super) fn clicked_selection(
+    opening: Option<&Location>,
+    location: &Location,
+    listed: &Result<Vec<Worktree>, String>,
+) -> Option<Option<Location>> {
+    (opening == Some(location)).then(|| first_selection(location, listed))
+}
+
+/// Whether a location on ssh host `dest` has been opened, which connects to it.
+pub(super) fn connected(projects: &[ProjectState], dest: &str) -> bool {
+    projects
+        .iter()
+        .flat_map(|p| &p.locations)
+        .any(|s| s.opened() && matches!(&s.location.host, Host::Ssh(d) if d == dest))
+}
+
+/// The ssh hosts to probe now: those with an opened location whose last answer is too old. A
+/// host still being listed is skipped: the listing answers for it.
+pub(super) fn due_hosts(
+    projects: &[ProjectState],
+    hosts: &HashMap<String, HostStatus>,
+    now: Instant,
+) -> Vec<String> {
+    let mut due: Vec<String> = Vec::new();
+    let mut listing: Vec<&str> = Vec::new();
+    for state in projects.iter().flat_map(|p| &p.locations) {
+        let Host::Ssh(dest) = &state.location.host else {
+            continue;
+        };
+        match state.worktrees {
+            Load::Unopened => {}
+            Load::Loading => listing.push(dest),
+            _ if !due.contains(dest) && hosts.get(dest).is_none_or(|h| h.due(now)) => {
+                due.push(dest.clone());
+            }
+            _ => {}
+        }
+    }
+    due.retain(|dest| !listing.contains(&dest.as_str()));
+    due
+}
+
 /// "1 tab", "3 tabs".
 pub(super) fn tabs_phrase(n: usize) -> String {
     if n == 1 {
@@ -89,6 +135,8 @@ pub(super) fn tabs_phrase(n: usize) -> String {
 }
 
 pub(super) enum Load {
+    /// Not listed this run: an SSH location waits for a click, so its host isn't connected.
+    Unopened,
     Loading,
     Loaded(Vec<Worktree>),
     /// `ssh` when ssh itself failed: the host, not the folder.
@@ -117,6 +165,29 @@ impl LocationState {
         }
     }
 
+    /// A saved location at startup: local ones and the saved selection's are listed now, other
+    /// SSH ones wait to be opened.
+    pub(super) fn at_start(location: Location, saved: Option<&Selection>) -> Self {
+        let open = location.host == Host::Local || saved.is_some_and(|s| s.location == location);
+        Self {
+            worktrees: if open { Load::Loading } else { Load::Unopened },
+            ..Self::new(location)
+        }
+    }
+
+    pub(super) fn opened(&self) -> bool {
+        !matches!(self.worktrees, Load::Unopened)
+    }
+
+    /// Marks an unopened location as being listed; `false` when it was already opened.
+    pub(super) fn open(&mut self) -> bool {
+        let unopened = !self.opened();
+        if unopened {
+            self.worktrees = Load::Loading;
+        }
+        unopened
+    }
+
     /// Whether `key` is this location or one of its listed worktrees.
     pub(super) fn owns(&self, key: &Location) -> bool {
         key.host == self.location.host
@@ -126,7 +197,7 @@ impl LocationState {
     /// The worktree rows to show; a failed reload keeps the last listing's.
     pub(super) fn rows(&self) -> &[Worktree] {
         match &self.worktrees {
-            Load::Loading => &[],
+            Load::Unopened | Load::Loading => &[],
             Load::Loaded(list) => list,
             Load::Failed { .. } => &self.known,
         }
@@ -137,7 +208,7 @@ impl LocationState {
     pub(super) fn selectable(&self, selected: bool, tabs: usize) -> bool {
         let rows = self.rows();
         match &self.worktrees {
-            Load::Loading => selected || tabs > 0,
+            Load::Unopened | Load::Loading => selected || tabs > 0,
             _ => {
                 !rows.iter().any(|w| w.path == self.location.path)
                     && (rows.is_empty() || selected || tabs > 0)
