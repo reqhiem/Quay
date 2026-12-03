@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -85,12 +85,16 @@ pub(crate) fn run(command: &mut Command, input: Option<&str>, timeout: Duration)
     } else {
         Stdio::null()
     };
+    // A session of its own, so its process group (agy's MCP servers and browser opener too)
+    // dies with it, and an interactive login shell finds no terminal to stop itself on.
+    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        command.pre_exec(|| rustix::process::setsid().map(drop).map_err(io::Error::from));
+    }
     let mut child = command
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        // agy starts MCP servers and a browser opener; a kill must reach them too.
-        .process_group(0)
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
