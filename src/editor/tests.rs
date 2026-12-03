@@ -968,6 +968,78 @@ fn page(view: &gpui_kit::Entity<FileView>, cx: &mut TestAppContext) -> Option<us
 }
 
 #[gpui_kit::test]
+fn pdf_should_open_only_once_drawn_and_hold_no_slot_before(cx: &mut TestAppContext) {
+    use futures_util::FutureExt;
+    let dir = std::env::temp_dir().join(format!("quay-pdf-lazy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.pdf");
+    std::fs::write(&path, pdf(2)).unwrap();
+    std::fs::write(dir.join("a.txt"), "").unwrap();
+    cx.executor().allow_parking();
+    let (window, shown) = open_file(&dir.join("a.txt"), cx);
+    let hidden = cx
+        .update_window(window, |_, window, cx| {
+            let files = shown.read(cx).files.clone();
+            cx.new(|cx| {
+                let file = crate::project::Location {
+                    host: crate::project::Host::Local,
+                    path: path.clone(),
+                };
+                FileView::new(file, dir.clone(), files, window, cx)
+            })
+        })
+        .unwrap();
+    settle(&hidden, cx);
+    let slots = cx.update(|cx| cx.default_global::<pdf::Slots>().clone());
+    let free = (slots.take().now_or_never(), slots.take().now_or_never());
+    let loading = hidden.read_with(cx, |view, _| matches!(view.body, super::Body::Loading));
+    let both_free = free.0.is_some() && free.1.is_some();
+    drop(free);
+    cx.update_window(window, |_, window, cx| {
+        hidden.update(cx, |view, cx| {
+            gpui_kit::Render::render(view, window, cx);
+        });
+    })
+    .unwrap();
+    settle(&hidden, cx);
+    let opened = hidden.read_with(cx, |view, _| {
+        view.document().is_some_and(|d| d.layout().is_some())
+    });
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            hidden.update(cx, |view, cx| {
+                gpui_kit::Render::render(view, window, cx);
+            });
+        })
+        .unwrap();
+        settle(&hidden, cx);
+    };
+    hidden.update(cx, |view, _| view.document_mut().unwrap().go_to(1));
+    std::fs::write(&path, pdf(3)).unwrap();
+    cx.update_window(window, |_, window, cx| {
+        hidden.update(cx, |view, cx| view.check_disk(window, cx))
+    })
+    .unwrap();
+    settle(&hidden, cx);
+    let shown_len = |cx: &mut TestAppContext| {
+        hidden.read_with(cx, |view, _| {
+            let doc = view.document().unwrap();
+            (doc.layout().map(|layout| layout.len()), doc.page)
+        })
+    };
+    let waiting = shown_len(cx);
+    let slots_free = slots.take().now_or_never().is_some();
+    draw(cx);
+    let reloaded = shown_len(cx);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!((loading, both_free, opened), (true, true, true));
+    assert_eq!(
+        (waiting, slots_free, reloaded),
+        ((Some(2), 1), true, (Some(3), 1))
+    );
+}
+
+#[gpui_kit::test]
 fn page_keys_should_turn_pages_only_in_the_pdf(cx: &mut TestAppContext) {
     let (dir, window, view) = open_pdf(&pdf(5), "pdf-keys", cx);
     cx.update(super::init);
