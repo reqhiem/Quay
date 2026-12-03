@@ -18,7 +18,7 @@ use super::git::{
 use super::watch::{
     Inbox, Unwatched, Watches, limit_note, on_event, relevant, rewatch, start_watching, watch_tree,
 };
-use super::{Change, FilesPanel, Kind, Load};
+use super::{Change, FilesPanel, Kind, Load, Snapshot};
 use crate::project::{Host, Location};
 use crate::worktree::git_cmd;
 
@@ -315,6 +315,36 @@ fn events_in_skipped_dirs_and_reads_wake_nothing() {
 }
 
 #[test]
+fn a_skipped_entry_should_wake_only_when_it_comes_or_goes() {
+    use notify::EventKind::{Create, Modify, Remove};
+    use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode};
+    // As a snapshot fills it: `target/` keeps git's trailing slash.
+    let skip = [
+        PathBuf::from("/w/app/target/"),
+        PathBuf::from("/w/app/app.log"),
+    ];
+    let wakes = |kind, path| {
+        inbox_after(event(kind, path), &skip)
+            .lock()
+            .unwrap()
+            .pending
+    };
+    for kind in [
+        Remove(RemoveKind::Folder),
+        Modify(ModifyKind::Name(RenameMode::From)),
+        Create(CreateKind::Folder),
+    ] {
+        assert!(wakes(kind, "/w/app/target"), "{kind:?}");
+        assert!(!wakes(kind, "/w/app/target/debug"), "{kind:?}");
+    }
+    assert!(wakes(Remove(RemoveKind::File), "/w/app/app.log"));
+    assert!(!wakes(
+        Modify(ModifyKind::Data(DataChange::Any)),
+        "/w/app/app.log"
+    ));
+}
+
+#[test]
 fn only_relevant_folder_removals_and_moves_should_be_kept_for_the_budget() {
     use notify::event::{ModifyKind, RemoveKind, RenameMode};
     let skip = [PathBuf::from("/w/app/target")];
@@ -517,6 +547,36 @@ fn a_checkout_should_watch_a_new_dir_git_no_longer_ignores() {
     rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
     assert!(watches.lock().unwrap().dirs.contains(&generated));
     assert!(!skip.lock().unwrap().contains(&generated));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_ignored_dir_deleted_and_made_again_wakes_but_stays_unwatched() {
+    let dir = std::env::temp_dir().join(format!("quay-watch-rebuilt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("target/debug")).unwrap();
+    let mut init = git_cmd();
+    init.arg("-C").arg(&dir).args(["init", "-q"]);
+    assert!(init.status().unwrap().success());
+    fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+    let (inbox, skip) = (Shared::default(), Shared::default());
+    let (watches, _) = start_watching(&dir, Shared::clone(&inbox), Shared::clone(&skip)).unwrap();
+    let before = watches.lock().unwrap().dirs.clone();
+    let wait = |until: &dyn Fn(&Inbox) -> bool| {
+        (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            until(&inbox.lock().unwrap())
+        })
+    };
+
+    // `cargo clean`, then `cargo build`.
+    fs::remove_dir_all(dir.join("target")).unwrap();
+    assert!(wait(&|i| i.gone.iter().any(|d| d.ends_with("target"))));
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
+    fs::create_dir_all(dir.join("target/debug")).unwrap();
+    assert!(wait(&|i| i.new_dirs.iter().any(|d| d.ends_with("target"))));
+    rewatch(&watches, &dir, &inbox, &skip, false).unwrap();
+    assert_eq!(watches.lock().unwrap().dirs, before);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1135,4 +1195,83 @@ fn hovering_a_change_row_shows_its_actions(cx: &mut TestAppContext) {
         assert!(shown(window, "stage:b.rs"));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_round_should_reread_opened_ignored_folders_even_when_git_saw_no_change(
+    cx: &mut TestAppContext,
+) {
+    let dir = std::env::temp_dir().join(format!("quay-ignored-reread-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for sub in ["build/x/deep", "build/y"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    cx.update(gpui_kit::init);
+    let (_, panel) = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut panel = FilesPanel::new(window, cx);
+                panel.worktree = Location {
+                    host: Host::Local,
+                    path: dir.clone(),
+                };
+                panel.state = Load::Loaded;
+                panel.show_ignored = true;
+                panel.ignored_dirs = vec!["build".into()];
+                for id in ["build", "build/x"] {
+                    panel.expanded.insert(id.into());
+                    panel.load_ignored_dir(id.into(), cx);
+                }
+                panel
+            })
+        })
+        .unwrap()
+    });
+    cx.run_until_parked();
+    let round = |cx: &mut TestAppContext| {
+        panel.update(cx, |panel, cx| {
+            let unchanged = Snapshot {
+                git: true,
+                branch: None,
+                detached: None,
+                files: Vec::new(),
+                ignored_files: Vec::new(),
+                ignored_dirs: vec!["build".into()],
+                changes: Vec::new(),
+                skip: Vec::new(),
+            };
+            panel.apply(Ok(unchanged), cx);
+        });
+        cx.run_until_parked();
+    };
+    let listed = |id: &str, cx: &mut TestAppContext| {
+        panel.read_with(cx, |panel, _| {
+            panel.ignored_children.get(id).map(|e| e.dirs.clone())
+        })
+    };
+    let open = |id: &str, cx: &mut TestAppContext| {
+        panel.read_with(cx, |panel, _| panel.expanded.contains(id))
+    };
+    assert_eq!(
+        listed("build", cx),
+        Some(vec!["build/x".into(), "build/y".into()])
+    );
+
+    fs::remove_dir_all(dir.join("build/y")).unwrap();
+    round(cx);
+    assert_eq!(listed("build", cx), Some(vec!["build/x".into()]));
+
+    // `rm -rf build && mkdir -p build/z`: new children, and the old ones forgotten.
+    fs::remove_dir_all(dir.join("build")).unwrap();
+    fs::create_dir_all(dir.join("build/z")).unwrap();
+    round(cx);
+    assert_eq!(listed("build", cx), Some(vec!["build/z".into()]));
+    assert_eq!(listed("build/x", cx), None);
+    assert!(!open("build/x", cx));
+
+    fs::remove_dir_all(dir.join("build")).unwrap();
+    round(cx);
+    assert_eq!(listed("build", cx), None);
+    assert!(!open("build", cx));
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -1,8 +1,10 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::ops::Range;
-use std::panic::{self, AssertUnwindSafe};
+use std::process::{Child, Command, Stdio};
+use std::thread;
 
 use async_channel::{Receiver, Sender};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -11,6 +13,7 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache};
 use image::{Frame, RgbaImage};
+use serde::{Deserialize, Serialize};
 
 use super::io::{self, Fetched};
 use super::viewer::{
@@ -29,9 +32,13 @@ const SIDE: Pixels = px(40.);
 const MAX_PAGE_PIXELS: f32 = (16 << 20) as f32;
 /// The largest page the PDF format allows, in points.
 const MAX_PAGE: f32 = 14_400.;
-/// Pages rendering at once across Quay. A render can't be stopped once it starts, so a page the
-/// renderer never finishes holds a worker thread: at most this many can.
-const RENDERS: usize = 2;
+/// Workers running at once across Quay, opening files or rendering pages, each up to [`LIMITS`].
+const WORKERS: usize = 2;
+/// The argument that runs Quay as a PDF worker.
+pub(crate) const WORKER: &str = "--pdf-worker";
+/// What a worker may use: bytes of address space and seconds of CPU. Past either, the kernel ends
+/// it, so a hostile PDF fails on its own instead of taking Quay down.
+pub(super) const LIMITS: (u64, u64) = (2 << 30, 10);
 /// What a page of a malformed size shows as: US Letter.
 const LETTER: Size<f32> = Size {
     width: 612.,
@@ -59,7 +66,7 @@ pub(super) struct Document {
     pub(super) page_field: Entity<InputState>,
     pub(super) password_field: Entity<InputState>,
     /// Trying a password, apart from loading so neither cancels the other.
-    _unlock: Task<()>,
+    pub(super) _unlock: Task<()>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -79,7 +86,8 @@ pub(super) enum Doc {
 }
 
 pub(super) struct Pages {
-    pdf: Arc<Pdf>,
+    /// The file, which each page's worker opens again.
+    data: PdfData,
     pub(super) layout: Arc<Layout>,
     /// The pages in view and next to it, as last rendered.
     bitmaps: HashMap<usize, Bitmap>,
@@ -345,7 +353,7 @@ impl Zoomable for Document {
     }
 }
 
-/// A count of slots, each taken until its [`Slot`] drops. The app's global holds [`RENDERS`].
+/// A count of slots, each taken until its [`Slot`] drops. The app's global holds [`WORKERS`].
 #[derive(Clone)]
 pub(super) struct Slots(Sender<()>, Receiver<()>);
 
@@ -353,7 +361,7 @@ impl Global for Slots {}
 
 impl Default for Slots {
     fn default() -> Self {
-        Self::new(RENDERS)
+        Self::new(WORKERS)
     }
 }
 
@@ -388,80 +396,228 @@ impl Drop for CacheCopy {
     }
 }
 
-/// Reads a local PDF and opens it, refusing one over the size limit before reading it.
-pub(super) fn read(path: &Path, password: &str) -> (Option<u64>, Doc) {
+/// Reads a local PDF, refusing one over the size limit before reading it: its bytes to open, or
+/// what shows instead.
+pub(super) fn read(path: &Path) -> (Option<u64>, Result<PdfData, Doc>) {
     match read_capped(path, MAX_PDF_BYTES) {
-        Err(e) => (None, failed(e)),
-        Ok((len, _)) if len > MAX_PDF_BYTES => (Some(len), too_large(len)),
-        Ok((len, bytes)) => (Some(len), open(bytes.into(), password)),
+        Err(e) => (None, Err(failed(e))),
+        Ok((len, _)) if len > MAX_PDF_BYTES => (Some(len), Err(too_large(len))),
+        Ok((len, bytes)) => (Some(len), Ok(bytes.into())),
     }
 }
 
-/// Fetches a remote PDF into `local` and opens it; `true` keeps the copy for the system viewer.
+/// Fetches a remote PDF into `local` and reads it; `true` keeps the copy for the system viewer.
 pub(super) fn fetch(
     dest: &str,
     path: &Path,
     local: &Path,
-    password: &str,
     progress: impl FnMut(u64, u64) -> bool,
-) -> (Option<u64>, bool, Doc) {
+) -> (Option<u64>, bool, Result<PdfData, Doc>) {
     let result = io::fetch(dest, path, local, MAX_PDF_BYTES, progress);
-    fetched(result, local, password)
+    fetched(result, local)
 }
 
-/// Opens what a fetch copied into `local`, and keeps the copy unless the fetch failed or the file
+/// Reads what a fetch copied into `local`, and keeps the copy unless the fetch failed or the file
 /// is over the cap. Otherwise it's deleted here, even if the tab that wanted it has closed.
 pub(super) fn fetched(
     result: Result<Fetched, String>,
     local: &Path,
-    password: &str,
-) -> (Option<u64>, bool, Doc) {
+) -> (Option<u64>, bool, Result<PdfData, Doc>) {
     let copied = matches!(result, Ok(Fetched::Copied(_)));
-    let (len, doc) = match result {
-        Ok(Fetched::Copied(_)) => read(local, password),
-        Ok(Fetched::TooLarge(len)) => (Some(len), too_large(len)),
-        Err(e) => (None, failed(e)),
+    let (len, read) = match result {
+        Ok(Fetched::Copied(_)) => read(local),
+        Ok(Fetched::TooLarge(len)) => (Some(len), Err(too_large(len))),
+        Err(e) => (None, Err(failed(e))),
     };
-    let keep = copied && !matches!(doc, Doc::TooLarge(_));
+    let keep = copied && !matches!(read, Err(Doc::TooLarge(_)));
     if !keep {
         let _ = fs::remove_file(local);
     }
-    (len, keep, doc)
+    (len, keep, read)
 }
 
-/// Opens `data` with `password`, or says why it can't.
-pub(super) fn open(data: PdfData, password: &str) -> Doc {
-    // A malformed file may panic the parser: it fails, not the app.
-    let opened = panic::catch_unwind(AssertUnwindSafe(|| {
-        Pdf::new_with_password(data.clone(), password)
-    }));
-    let pdf = match opened {
-        Err(_) => return failed("Quay's PDF reader failed on it."),
-        Ok(Err(error)) => {
-            return match why(error) {
-                Some(why) => failed(why),
-                None => Doc::Locked {
-                    data,
-                    wrong: !password.is_empty(),
-                },
-            };
-        }
-        Ok(Ok(pdf)) => pdf,
+/// Opens `data` with `password` in a worker held to `limits`, or says why it can't.
+pub(super) async fn open(data: PdfData, password: String, limits: (u64, u64)) -> Doc {
+    let request = Request {
+        password,
+        page: None,
+        limits,
     };
-    let sizes = pdf
+    let opened = run(&request, data.clone())
+        .await
+        .and_then(|reply| serde_json::from_slice::<Opened>(&reply).ok());
+    match opened {
+        None => failed("Quay's PDF reader failed on it, or ran out of memory or time."),
+        Some(Err(None)) => Doc::Locked {
+            data,
+            wrong: !request.password.is_empty(),
+        },
+        Some(Err(Some(why))) => failed(why),
+        Some(Ok(sizes)) if sizes.is_empty() => failed("It has no pages."),
+        Some(Ok(sizes)) => Doc::Shown(Pages {
+            data,
+            layout: Arc::new(Layout::new(
+                sizes.into_iter().map(|(w, h)| size(w, h)).collect(),
+            )),
+            bitmaps: HashMap::new(),
+            rendering: HashMap::new(),
+        }),
+    }
+}
+
+/// Renders page `index` at `scale` in a worker held to `limits`; `None` when it fails on the page.
+pub(super) async fn render(
+    data: PdfData,
+    password: String,
+    index: usize,
+    scale: f32,
+    limits: (u64, u64),
+) -> Option<Arc<RenderImage>> {
+    let request = Request {
+        password,
+        page: Some((index, scale)),
+        limits,
+    };
+    let mut pixels = run(&request, data).await?;
+    let size = pixels.split_off(pixels.len().checked_sub(8)?);
+    let (width, height) = size.split_at(4);
+    let image = RgbaImage::from_raw(
+        u32::from_le_bytes(width.try_into().ok()?),
+        u32::from_le_bytes(height.try_into().ok()?),
+        pixels,
+    )?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
+}
+
+/// What a worker does with the PDF that follows it on stdin.
+#[derive(Serialize, Deserialize)]
+struct Request {
+    password: String,
+    /// The page to render and its scale; `None` opens the file.
+    page: Option<(usize, f32)>,
+    /// See [`LIMITS`].
+    limits: (u64, u64),
+}
+
+/// A worker's answer to opening a file: its pages' sizes, or why it won't open, `None` when a
+/// password would open it.
+type Opened = Result<Vec<(f32, f32)>, Option<String>>;
+
+/// A worker process, killed and reaped when dropped.
+pub(super) struct Worker(pub(super) Child);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Quay run again as a PDF worker; under test, the test binary's own worker test.
+fn worker() -> Command {
+    // Not `current_exe()`: once an upgrade replaces Quay on disk, that path is the new build.
+    let mut command = Command::new("/proc/self/exe");
+    if cfg!(test) {
+        command
+            .args(["--exact", "editor::tests::pdf_worker", "--nocapture"])
+            .env("QUAY_PDF_WORKER", "1");
+    } else {
+        command.arg(WORKER);
+    }
+    command
+}
+
+/// Runs `request` on `data` in a worker and returns its answer. Dropping the future kills the
+/// worker.
+async fn run(request: &Request, data: PdfData) -> Option<Vec<u8>> {
+    let mut header = serde_json::to_vec(request).ok()?;
+    header.push(b'\n');
+    let child = worker()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut worker = Worker(child.ok()?);
+    let (mut stdin, mut stdout) = (worker.0.stdin.take()?, worker.0.stdout.take()?);
+    let (send, answer) = async_channel::bounded(1);
+    // The pipes block, so they get a thread: the future stays free to be dropped.
+    thread::Builder::new()
+        .spawn(move || {
+            let sent = stdin
+                .write_all(&header)
+                .and_then(|()| stdin.write_all(data.as_ref()));
+            drop(stdin);
+            let mut out = Vec::new();
+            let read = sent.and_then(|()| stdout.read_to_end(&mut out));
+            let _ = send.send_blocking(read.map(|_| out));
+        })
+        .ok()?;
+    let mut out = answer.recv().await.ok()?.ok()?;
+    worker.0.wait().ok()?.success().then_some(())?;
+    // The length comes last: a test binary run as the worker prints its banner first.
+    let len = usize::try_from(u64::from_le_bytes(*out.last_chunk()?)).ok()?;
+    let end = out.len() - 8;
+    out.truncate(end);
+    out.drain(..end.checked_sub(len)?);
+    Some(out)
+}
+
+/// Runs Quay as a PDF worker: a [`Request`] and the PDF on stdin, the answer on stdout with its
+/// length last.
+pub(crate) fn serve() -> ! {
+    let mut input = std::io::stdin().lock();
+    let mut header = Vec::new();
+    let answer = input
+        .read_until(b'\n', &mut header)
+        .ok()
+        .and_then(|_| serde_json::from_slice::<Request>(&header).ok())
+        .and_then(|request| {
+            limit(request.limits).ok()?;
+            let mut data = Vec::new();
+            input.read_to_end(&mut data).ok()?;
+            match request.page {
+                None => serde_json::to_vec(&opened(data, &request.password)).ok(),
+                Some((index, scale)) => rasterize(data, &request.password, index, scale),
+            }
+        });
+    let mut out = std::io::stdout().lock();
+    let written = answer.is_some_and(|answer| {
+        out.write_all(&answer)
+            .and_then(|()| out.write_all(&(answer.len() as u64).to_le_bytes()))
+            .and_then(|()| out.flush())
+            .is_ok()
+    });
+    std::process::exit(if written { 0 } else { 1 })
+}
+
+/// Holds the worker to `limits`, makes it the first process the kernel kills when memory runs
+/// short, and keeps a crash from dumping core.
+fn limit((memory, cpu): (u64, u64)) -> rustix::io::Result<()> {
+    use rustix::process::{
+        DumpableBehavior, Resource, getrlimit, set_dumpable_behavior, setrlimit,
+    };
+    // Before going non-dumpable, which makes `/proc/self` root's and this write fail.
+    let _ = fs::write("/proc/self/oom_score_adj", "1000");
+    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+    for (resource, cap) in [(Resource::As, memory), (Resource::Cpu, cpu)] {
+        let mut limit = getrlimit(resource);
+        limit.current = Some(limit.maximum.map_or(cap, |max| max.min(cap)));
+        setrlimit(resource, limit)?;
+    }
+    Ok(())
+}
+
+fn opened(data: Vec<u8>, password: &str) -> Opened {
+    let pdf =
+        Pdf::new_with_password(data, password).map_err(|error| why(error).map(String::from))?;
+    Ok(pdf
         .pages()
         .iter()
-        .map(|page| page_size(page.render_dimensions()))
-        .collect::<Vec<_>>();
-    if sizes.is_empty() {
-        return failed("It has no pages.");
-    }
-    Doc::Shown(Pages {
-        pdf: Arc::new(pdf),
-        layout: Arc::new(Layout::new(sizes)),
-        bitmaps: HashMap::new(),
-        rendering: HashMap::new(),
-    })
+        .map(|page| {
+            let size = page_size(page.render_dimensions());
+            (size.width, size.height)
+        })
+        .collect())
 }
 
 /// Why a PDF won't open, or `None` when a password would open it.
@@ -497,30 +653,28 @@ pub(super) fn parse_page(text: &str, count: usize) -> Option<usize> {
     Some(page.clamp(1, count) - 1)
 }
 
-/// Rasterizes page `index` at `scale`, or smaller to stay within the GPU's limit and the pixel
-/// budget; `None` when the renderer fails on it.
-fn render_page(pdf: &Pdf, index: usize, scale: f32) -> Option<Arc<RenderImage>> {
+/// Page `index` at `scale`, or smaller to stay within the GPU's limit and the pixel budget, as
+/// BGRA followed by its width and height.
+fn rasterize(data: Vec<u8>, password: &str, index: usize, scale: f32) -> Option<Vec<u8>> {
+    let pdf = Pdf::new_with_password(data, password).ok()?;
     let page = pdf.pages().get(index)?;
-    let pixmap = panic::catch_unwind(AssertUnwindSafe(|| {
-        // The page's own size, not the one shown: the renderer sizes the bitmap from it.
-        let (width, height) = page.render_dimensions();
-        let scale = (scale * page_size((width, height)).width / width)
-            .min(MAX_SIDE as f32 / width.max(height))
-            .min((MAX_PAGE_PIXELS / (width * height)).sqrt());
-        let settings = PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: WHITE,
-        };
-        hayro::render(
-            page,
-            &RenderCache::new(),
-            &Default::default(),
-            &Default::default(),
-            &settings,
-        )
-    }))
-    .ok()?;
+    // The page's own size, not the one shown: the renderer sizes the bitmap from it.
+    let (width, height) = page.render_dimensions();
+    let scale = (scale * page_size((width, height)).width / width)
+        .min(MAX_SIDE as f32 / width.max(height))
+        .min((MAX_PAGE_PIXELS / (width * height)).sqrt());
+    let settings = PixmapSettings {
+        x_scale: scale,
+        y_scale: scale,
+        bg_color: WHITE,
+    };
+    let pixmap = hayro::render(
+        page,
+        &RenderCache::new(),
+        &Default::default(),
+        &Default::default(),
+        &settings,
+    );
     let (width, height) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
     if width == 0 || height == 0 {
         return None;
@@ -528,8 +682,9 @@ fn render_page(pdf: &Pdf, index: usize, scale: f32) -> Option<Arc<RenderImage>> 
     // The background is opaque, so premultiplied or not is the same.
     let mut pixels = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
     bgra(&mut pixels);
-    let image = RgbaImage::from_raw(width, height, pixels)?;
-    Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
+    pixels.extend(width.to_le_bytes());
+    pixels.extend(height.to_le_bytes());
+    Some(pixels)
 }
 
 fn too_large(len: u64) -> Doc {
@@ -593,16 +748,17 @@ impl FileView {
                 (Host::Ssh(dest), Some(local)) => {
                     // Dropping the tab drops the receiver, which stops the copy.
                     let progress = |done, len| progress.try_send((done, len)).is_ok();
-                    let (len, keep, doc) = fetch(dest, &file.path, &local, &password, progress);
-                    (None, len, keep, doc)
+                    let (len, keep, read) = fetch(dest, &file.path, &local, progress);
+                    (None, len, keep, read)
                 }
                 _ => {
                     let disk = identity(&file.path);
-                    let (len, doc) = read(&file.path, &password);
-                    (disk, len, true, doc)
+                    let (len, read) = read(&file.path);
+                    (disk, len, true, read)
                 }
             }
         });
+        let slots = cx.default_global::<Slots>().clone();
         self._load = cx.spawn_in(window, async move |this, cx| {
             while let Ok((done, len)) = fetched.recv().await {
                 this.update_in(cx, |this, window, cx| {
@@ -614,7 +770,14 @@ impl FileView {
                 })
                 .ok();
             }
-            let (disk, len, keep, state) = read.await;
+            let (disk, len, keep, read) = read.await;
+            let state = match read {
+                Ok(data) => {
+                    let _slot = slots.take().await;
+                    cx.background_spawn(open(data, password, LIMITS)).await
+                }
+                Err(state) => state,
+            };
             this.update_in(cx, |this, window, cx| {
                 // Recorded on failure too: a half-written file is read again once it changes.
                 this.disk = disk;
@@ -642,10 +805,13 @@ impl FileView {
         };
         let (data, bytes) = (data.clone(), data.clone());
         let password = doc.password_field.read(cx).value().to_string();
-        let tried = password.clone();
-        let open = cx.background_spawn(async move { open(bytes, &tried) });
+        let slots = cx.default_global::<Slots>().clone();
         doc._unlock = cx.spawn_in(window, async move |this, cx| {
-            let state = open.await;
+            let state = {
+                let _slot = slots.take().await;
+                cx.background_spawn(open(bytes, password.clone(), LIMITS))
+                    .await
+            };
             this.update_in(cx, |this, window, cx| {
                 let Some(doc) = this.document_mut() else {
                     return;
@@ -726,6 +892,7 @@ impl FileView {
         let Some(scale) = doc.scale_now() else {
             return;
         };
+        let password = doc.password.clone();
         let Doc::Shown(pages) = &mut doc.state else {
             return;
         };
@@ -754,14 +921,14 @@ impl FileView {
             if current || pages.rendering.contains_key(&page) {
                 continue;
             }
-            let (pdf, slots) = (pages.pdf.clone(), slots.clone());
+            let (data, password, slots) = (pages.data.clone(), password.clone(), slots.clone());
             let task = cx.spawn_in(window, async move |this, cx| {
-                // Dropping the task frees a waiting slot; a running render keeps its slot.
+                // Dropping the task frees a waiting slot, or kills the worker holding one.
                 let slot = slots.take().await;
                 let image = cx
                     .background_spawn(async move {
                         let _slot = slot;
-                        render_page(&pdf, page, device)
+                        render(data, password, page, device, LIMITS).await
                     })
                     .await;
                 this.update_in(cx, |this, window, cx| {

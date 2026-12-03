@@ -102,7 +102,11 @@ pub fn open(
                             .flex_1()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("↑↓ choose · 1–5 pick · N ask"),
+                            .child(if view.read(cx).shell() {
+                                "↑↓ choose · 1–5 pick"
+                            } else {
+                                "↑↓ choose · 1–5 pick · N ask"
+                            }),
                     )
                     .child(
                         Button::new("cancel")
@@ -112,8 +116,9 @@ pub fn open(
                     .child(
                         Button::new("open")
                             .primary()
-                            .child("Open tab")
-                            .child(kbd("enter"))
+                            .label("Open tab")
+                            .child(enter_hint(cx))
+                            .tooltip("Enter")
                             .on_click({
                                 let view = view.clone();
                                 move |_, window, cx| {
@@ -125,13 +130,28 @@ pub fn open(
     });
 }
 
-pub(crate) fn kbd(key: &str) -> Kbd {
+fn kbd(key: &str) -> Kbd {
     Kbd::new(Keystroke {
         modifiers: Modifiers::default(),
         key: key.into(),
         key_char: None,
     })
     .outline()
+}
+
+pub(crate) fn enter_hint(cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .debug_selector(|| "kbd:enter".into())
+        .flex_shrink_0()
+        .py_0p5()
+        .px_1()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.tokens.background)
+        .rounded(theme.radius.half())
+        .text_color(theme.muted_foreground)
+        .child(Icon::new(IconName::CornerDownLeft).size_3())
 }
 
 /// The next enabled agent from `from` in direction `step`, or `from` when there is none.
@@ -185,6 +205,17 @@ impl NewTab {
         this
     }
 
+    fn shell(&self) -> bool {
+        Agent::ALL[self.agent] == Agent::Shell
+    }
+
+    /// Shell hides the checkbox, so focus on it falls back to the dialog.
+    fn leave_checkbox(&self, window: &mut Window, cx: &mut App) {
+        if self.shell() && self.focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+
     fn enabled(&self) -> [bool; 5] {
         self.notes.each_ref().map(Option::is_none)
     }
@@ -223,7 +254,7 @@ impl NewTab {
         true
     }
 
-    fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         if event.keystroke.modifiers.modified() {
             return;
@@ -232,15 +263,14 @@ impl NewTab {
         match key {
             "up" => self.agent = step(&enabled, self.agent, -1),
             "down" => self.agent = step(&enabled, self.agent, 1),
-            "r" => return self.recheck(cx),
-            "n" if Agent::ALL[self.agent] != Agent::Shell => {
-                self.ask_permission = !self.ask_permission
-            }
+            "r" => self.recheck(cx),
+            "n" if !self.shell() => self.ask_permission = !self.ask_permission,
             _ => match pick(&enabled, key) {
                 Some(i) => self.agent = i,
                 None => return,
             },
         }
+        self.leave_checkbox(window, cx);
         cx.notify();
     }
 
@@ -271,8 +301,9 @@ impl NewTab {
             })
             .when(!off, |row| {
                 row.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.agent = i;
+                        this.leave_checkbox(window, cx);
                         cx.notify();
                     }))
             })
@@ -324,19 +355,21 @@ impl Render for NewTab {
         let rows: Vec<_> = (0..Agent::ALL.len()).map(|i| self.option(i, cx)).collect();
         let theme = cx.theme();
         let teams_missing = self.notes[Agent::ClaudeTeams as usize].is_some();
+        let shell = self.shell();
         let on_host = match &self.worktree.host {
             Host::Local => "this machine".to_string(),
             Host::Ssh(dest) => dest.clone(),
         };
         v_flex()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| this.key(event, window, cx)))
             .gap_3()
             .py_2()
             .child(v_flex().children(rows))
             .when(teams_missing, |col| {
                 col.child(
                     h_flex()
+                        .debug_selector(|| "tmux-callout".into())
                         .gap_2()
                         .items_start()
                         .px_2p5()
@@ -352,13 +385,15 @@ impl Render for NewTab {
             })
             .child(
                 v_flex()
+                    .items_start()
                     .pl(rems(0.6875))
                     .gap_1()
+                    .when(shell, |band| band.invisible())
                     .child(
                         Checkbox::new("normal-mode")
                             .label("Ask before each action")
                             .checked(self.ask_permission)
-                            .disabled(Agent::ALL[self.agent] == Agent::Shell)
+                            .disabled(shell)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.ask_permission = *checked;
                                 cx.notify();
@@ -377,7 +412,214 @@ impl Render for NewTab {
 
 #[cfg(test)]
 mod tests {
-    use super::{pick, step};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, EmptyView, Entity, MouseButton, SharedString,
+        TestAppContext, VisualTestContext, point, px,
+    };
+
+    use super::{NewTab, open, pick, step};
+    use crate::agent::Agent;
+    use crate::project::{Host, Location};
+
+    const ASK: &str = "Ask before each action";
+
+    /// Mounts the dialog's body as the window, focused. `missing` names the agent reported
+    /// missing; `Shell`, which is never asked, stands for all of them.
+    fn mount(
+        missing: Rc<Cell<Option<Agent>>>,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<NewTab>) {
+        cx.update(gpui_kit::init);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                let worktree = Location {
+                    host: Host::Local,
+                    path: "/w".into(),
+                };
+                let missing = Rc::new(move |_: &Location, agent: Agent| {
+                    missing
+                        .get()
+                        .is_some_and(|m| m == agent || m == Agent::Shell)
+                        .then(|| SharedString::from("not found"))
+                });
+                cx.new(|cx| NewTab::new(worktree, missing, Rc::new(|_, _, _| {}), cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            let focus = view.read(cx).focus.clone();
+            focus.focus(window, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (window, view)
+    }
+
+    fn state(view: &Entity<NewTab>, cx: &mut TestAppContext) -> (Agent, bool) {
+        view.read_with(cx, |view, _| (Agent::ALL[view.agent], view.ask_permission))
+    }
+
+    fn checkbox_focused(
+        window: AnyWindowHandle,
+        view: &Entity<NewTab>,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        cx.update_window(window, |_, window, cx| {
+            let focus = &view.read(cx).focus;
+            focus.contains_focused(window, cx) && !focus.is_focused(window)
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn n_should_do_nothing_on_shell(cx: &mut TestAppContext) {
+        let (window, view) = mount(Rc::default(), cx);
+        cx.simulate_keystrokes(window, "5 n");
+        assert_eq!(state(&view, cx), (Agent::Shell, false));
+    }
+
+    #[gpui_kit::test]
+    fn ask_should_be_kept_across_shell(cx: &mut TestAppContext) {
+        let (window, view) = mount(Rc::default(), cx);
+        cx.simulate_keystrokes(window, "n 5 3");
+        assert_eq!(state(&view, cx), (Agent::Codex, true));
+    }
+
+    #[gpui_kit::test]
+    fn shell_should_hide_the_checkbox_from_view_clicks_and_tab(cx: &mut TestAppContext) {
+        let (window, view) = mount(Rc::default(), cx);
+        let box_at = cx
+            .update_window(window, |_, window, _| {
+                window.find_by_label(ASK).bounds().center()
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window, "5");
+        cx.update_window(window, |_, window, cx| {
+            window.pointer_down(box_at, MouseButton::Left, cx);
+            window.pointer_up(box_at, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(window, "tab");
+        let shown = cx
+            .update_window(window, |_, window, _| {
+                window.try_find_by_label(ASK).is_some_and(|b| b.visible())
+            })
+            .unwrap();
+        assert_eq!(
+            (state(&view, cx), checkbox_focused(window, &view, cx), shown),
+            ((Agent::Shell, false), false, false)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn focus_on_the_checkbox_should_return_to_the_dialog_on_shell(cx: &mut TestAppContext) {
+        let missing = Rc::new(Cell::new(None));
+        let (window, view) = mount(missing.clone(), cx);
+        let shell_row = cx
+            .update_window(window, |_, window, _| {
+                let checkbox = window.find_by_label(ASK).bounds();
+                point(checkbox.center().x, checkbox.top() - px(24.))
+            })
+            .unwrap();
+        let mut returned = Vec::new();
+
+        cx.simulate_keystrokes(window, "tab");
+        assert!(checkbox_focused(window, &view, cx));
+        cx.simulate_keystrokes(window, "5");
+        returned.push((state(&view, cx).0, checkbox_focused(window, &view, cx)));
+
+        cx.simulate_keystrokes(window, "1 tab");
+        assert!(checkbox_focused(window, &view, cx));
+        cx.update_window(window, |_, window, cx| {
+            window.pointer_down(shell_row, MouseButton::Left, cx);
+            window.pointer_up(shell_row, MouseButton::Left, cx);
+        })
+        .unwrap();
+        returned.push((state(&view, cx).0, checkbox_focused(window, &view, cx)));
+
+        cx.simulate_keystrokes(window, "1 tab");
+        assert!(checkbox_focused(window, &view, cx));
+        missing.set(Some(Agent::Shell));
+        cx.simulate_keystrokes(window, "r");
+        returned.push((state(&view, cx).0, checkbox_focused(window, &view, cx)));
+
+        assert_eq!(returned, [(Agent::Shell, false); 3]);
+    }
+
+    #[gpui_kit::test]
+    fn recheck_should_move_onto_shell_and_keep_ask(cx: &mut TestAppContext) {
+        let missing = Rc::new(Cell::new(None));
+        let (window, view) = mount(missing.clone(), cx);
+        cx.simulate_keystrokes(window, "n");
+        missing.set(Some(Agent::Shell));
+        cx.simulate_keystrokes(window, "r 1 up");
+        assert_eq!(state(&view, cx), (Agent::Shell, true));
+    }
+
+    #[gpui_kit::test]
+    fn missing_tmux_should_show_the_callout_until_recheck(cx: &mut TestAppContext) {
+        let missing = Rc::new(Cell::new(Some(Agent::ClaudeTeams)));
+        let (window, view) = mount(missing.clone(), cx);
+        let callout = |cx: &mut TestAppContext| {
+            VisualTestContext::from_window(window, cx)
+                .debug_bounds("tmux-callout")
+                .is_some()
+        };
+        let shown = callout(cx);
+        cx.simulate_keystrokes(window, "2");
+        let picked = state(&view, cx).0;
+        missing.set(None);
+        cx.simulate_keystrokes(window, "r 2");
+        assert_eq!(
+            (shown, picked, callout(cx), state(&view, cx).0),
+            (true, Agent::ClaudeCode, false, Agent::ClaudeTeams)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn enter_should_launch_from_the_open_button_and_its_hint(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| EmptyView)).unwrap()
+        });
+        let launched = Rc::new(Cell::new(None));
+        cx.update_window(window, |_, window, cx| {
+            let launched = launched.clone();
+            let worktree = Location {
+                host: Host::Local,
+                path: "/w".into(),
+            };
+            open(
+                window,
+                cx,
+                "w".into(),
+                None,
+                worktree,
+                |_, _| None,
+                move |launch, _, _| launched.set(Some((launch.agent, launch.yolo))),
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let button = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let button = window.find("open");
+                assert_eq!(button.label(), Some("Open tab"));
+                button.bounds()
+            })
+            .unwrap();
+        let hint = VisualTestContext::from_window(window, cx).debug_bounds("kbd:enter");
+        assert!(hint.is_some_and(|hint| button.contains(&hint.center())));
+
+        cx.simulate_keystrokes(window, "n enter");
+        assert_eq!(launched.get(), Some((Agent::ClaudeCode, false)));
+    }
 
     #[test]
     fn step_should_skip_disabled_agents_and_stop_at_the_ends() {

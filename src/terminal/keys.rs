@@ -62,6 +62,10 @@ pub(super) fn key_bytes(keystroke: &Keystroke, app_cursor: bool) -> Option<Vec<u
         _ => format!("\x1b[1;{code}{end}"),
     };
     let key = keystroke.key.as_str();
+    // Quay moves tabs with these, as GNOME Terminal does.
+    if *held == Modifiers::control_shift() && matches!(key, "pageup" | "pagedown") {
+        return None;
+    }
     if held.control && !held.shift && !held.alt {
         match key {
             "backspace" => return Some(b"\x1b\x7f".to_vec()),

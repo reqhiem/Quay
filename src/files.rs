@@ -250,6 +250,8 @@ impl FilesPanel {
                 this.lookup_pr(cx);
                 if this.polling() {
                     this.load(cx);
+                } else {
+                    this.reread_ignored(cx);
                 }
             }
         });
@@ -620,10 +622,12 @@ impl FilesPanel {
                     return;
                 }
                 match result {
+                    Ok(entries) if this.ignored_children.get(&key) == Some(&entries) => return,
                     Ok(entries) => {
                         this.ignored_children.insert(key, entries);
                     }
                     Err(_) => {
+                        this.ignored_children.remove(&key);
                         this.expanded.remove(&id);
                     }
                 }
@@ -633,6 +637,24 @@ impl FilesPanel {
             .ok();
         });
         self.dir_loads.insert(map_key, handle);
+    }
+
+    /// Rereads the ignored folders opened so far, in place: they have no watch.
+    fn reread_ignored(&mut self, cx: &mut Context<Self>) {
+        if self.worktree.host != Host::Local {
+            return;
+        }
+        // ponytail: every folder opened so far, each round, and one tree rebuild per changed one;
+        // only expanded ones, batched, if many open folders make rounds slow.
+        let ids: Vec<SharedString> = self
+            .ignored_children
+            .keys()
+            .cloned()
+            .map(Into::into)
+            .collect();
+        for id in ids {
+            self.load_ignored_dir(id, cx);
+        }
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -701,6 +723,8 @@ impl FilesPanel {
     fn apply(&mut self, result: Result<Snapshot, String>, cx: &mut Context<Self>) {
         match result {
             Ok(s) => {
+                // Even when git's lists didn't change: they say nothing about inside ignored dirs.
+                self.reread_ignored(cx);
                 // A plain folder's list comes from the watcher, which finds its nested repos.
                 if s.git {
                     *self.skip.lock().unwrap() =

@@ -95,12 +95,17 @@ pub(super) fn on_event(
         }
     };
     let rescan = event.need_rescan();
+    // A skipped entry coming or going changes the tree; writes to it and churn inside it don't.
+    let own = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
     let paths: Vec<_> = {
         let skip = skip.lock().unwrap();
         event
             .paths
             .iter()
-            .filter(|p| relevant(p, root, &skip))
+            .filter(|p| relevant(p, root, &skip) || (own && skip.iter().any(|s| s == *p)))
             .collect()
     };
     if !rescan && paths.is_empty() {
