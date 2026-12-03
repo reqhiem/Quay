@@ -170,6 +170,7 @@ pub struct FileView {
     drag: Option<Point<Pixels>>,
     files: Entity<FilesPanel>,
     focus: FocusHandle,
+    pdf_wanted: bool,
     _load: Task<()>,
     _render: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -216,6 +217,7 @@ impl FileView {
             drag: None,
             files,
             focus: cx.focus_handle(),
+            pdf_wanted: false,
             _load: Task::ready(()),
             _render: Task::ready(()),
             _subscriptions: vec![status, tick, release, quit],
@@ -248,9 +250,11 @@ impl FileView {
 
     /// Reads the file in the background. Unsaved edits are kept, and flagged, unless `discard`.
     fn load(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Opened by the next render, so a tab nobody shows takes no worker.
+        self.pdf_wanted = self.kind == Kind::Pdf;
         match self.kind {
             Kind::Image => return self.load_image(window, cx),
-            Kind::Pdf => return self.load_pdf(window, cx),
+            Kind::Pdf => return cx.notify(),
             _ => {}
         }
         let source = self.file.clone();

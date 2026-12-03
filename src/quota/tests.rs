@@ -401,6 +401,22 @@ fn run_kills_the_whole_process_group_on_timeout_and_on_quit() {
     let dir = std::env::temp_dir().join(format!("quay-run-group-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
 
+    let stat = run(
+        Command::new("sh").args(["-c", r#"read -r stat < /proc/$$/stat; echo "$stat""#]),
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let (pid, rest) = stat.split_once(" (").unwrap();
+    let ids: Vec<_> = rest
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    // state, ppid, process group, session: a session of its own, so no terminal to stop on.
+    assert_eq!((ids[2], ids[3]), (pid, pid));
+
     let (out, pid) = run_with_grandchild(&dir.join("timeout"), Duration::from_secs(2));
     assert_eq!(out, None);
     assert!(gone_soon(&pid.unwrap()));

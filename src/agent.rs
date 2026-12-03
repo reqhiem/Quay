@@ -1,14 +1,17 @@
+use std::iter;
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, Hsla, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::project::{Host, Location};
-use crate::teams;
-use crate::terminal::shell;
+use crate::terminal::{shell, without_inherited_env};
 use crate::theme::palette;
-use crate::worktree::remote_path;
+use crate::worktree::{self, remote_path};
+use crate::{quota, teams};
 
 /// In the order of the new-tab picker (keys 1-5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +247,73 @@ impl Agent {
             None => r#"exec "$SHELL" -l"#.into(),
         }
     }
+}
+
+const FOUND: &str = "quay-lookup:";
+
+/// The programs the agents run, each once.
+fn programs() -> Vec<&'static str> {
+    let mut programs: Vec<_> = Agent::ALL
+        .into_iter()
+        .filter(|agent| *agent != Agent::Shell)
+        .map(Agent::program)
+        .collect();
+    programs.dedup();
+    programs
+}
+
+/// Looks up, without running anything, tmux the way Teams starts it and each agent's program
+/// the way it launches, in `location`'s folder. Prints a marker per program found, and one at
+/// the end; see [`not_found`]. Only `;` and `&&` reach the login shell, which may be fish or csh.
+pub fn lookup_command(location: &Location) -> Command {
+    let found = |program: &str| format!("command -v {program} && echo {FOUND}{program}");
+    let login: Vec<_> = iter::once("sh").chain(programs()).map(found).collect();
+    let login = format!("{}; echo {FOUND}end", login.join("; "));
+    let script = format!(
+        r#"{}; cd {} && exec "${{SHELL:-/bin/sh}}" -lic {}"#,
+        found("tmux"),
+        remote_path(&location.path.to_string_lossy()),
+        quote(&login)
+    );
+    let mut cmd = match &location.host {
+        Host::Local => {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            cmd
+        }
+        Host::Ssh(dest) => worktree::ssh(dest, &format!("sh -c {}", quote(&script))),
+    };
+    without_inherited_env(&mut cmd);
+    cmd
+}
+
+/// Runs [`lookup_command`], giving up after 20 s; its output, or `None` when it didn't finish.
+pub fn look_up(location: &Location) -> Option<String> {
+    quota::run(&mut lookup_command(location), None, Duration::from_secs(20))
+}
+
+/// The programs a [`lookup_command`] output reports missing, `None` unless it ran to the end.
+/// A login shell where `command -v` can't find `sh` (csh has no `command`) reports none.
+pub fn not_found(out: &str) -> Option<Vec<&'static str>> {
+    let found: Vec<_> = out
+        .split(FOUND)
+        .skip(1)
+        .filter_map(|marked| marked.split_whitespace().next())
+        .collect();
+    if !found.contains(&"end") {
+        return None;
+    }
+    let login = if found.contains(&"sh") {
+        programs()
+    } else {
+        Vec::new()
+    };
+    Some(
+        iter::once("tmux")
+            .chain(login)
+            .filter(|program| !found.contains(program))
+            .collect(),
+    )
 }
 
 /// Single-quotes `s` for a POSIX shell.
@@ -497,5 +567,88 @@ mod tests {
             assert!(!line(agent, false).unwrap()[2].contains("dangerously"));
         }
         assert_eq!(line(Agent::Shell, true), None);
+    }
+
+    #[test]
+    fn not_found_should_read_markers_only_and_need_the_end() {
+        let all = "quay-lookup:tmux\nquay-lookup:sh\nquay-lookup:claude\nquay-lookup:codex\n\
+                   quay-lookup:agy\nquay-lookup:end\n";
+        let noisy = "Welcome to box\n\x1b]0;box\x07quay-lookup:tmux\n/usr/bin/sh\nquay-lookup:sh\n\
+                     alias claude='claude --verbose'\nquay-lookup:claude\nquay-lookup:agy\n\
+                     quay-lookup:end\nlogout\n";
+        let csh = "command: Command not found.\ncommand: Command not found.\nquay-lookup:end\n";
+        let cases = [
+            all,
+            noisy,
+            "quay-lookup:tmux quay-lookup:sh quay-lookup:end",
+            csh,
+            "",
+            "quay-lookup:tmux\nquay-lookup:sh\nquay-lookup:claude\n",
+        ];
+        assert_eq!(
+            cases.map(not_found),
+            [
+                Some(vec![]),
+                Some(vec!["codex"]),
+                Some(vec!["claude", "codex", "agy"]),
+                Some(vec!["tmux"]),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn lookup_should_find_programs_on_path_locally_and_over_ssh_and_run_none() {
+        let dir = std::env::temp_dir().join(format!("quay-lookup-{}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ran = dir.join("ran");
+        for stub in ["claude", "agy"] {
+            let path = bin.join(stub);
+            std::fs::write(&path, format!("#!/bin/sh\n: > '{}'\n", ran.display())).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
+        // Written by a child: exec'ing a file this process wrote can fail with ETXTBSY while a
+        // parallel test's fork still holds the write fd. It stands in for `-lic`, skipping profiles.
+        let login = dir.join("login");
+        let wrote = Command::new("/bin/sh")
+            .args(["-c", r#"printf '#!/bin/sh\nexec /bin/sh -c "$2"\n' > "$1""#])
+            .arg("sh")
+            .arg(&login)
+            .status()
+            .unwrap();
+        std::fs::set_permissions(&login, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        assert!(wrote.success());
+
+        let missing = [Host::Local, Host::Ssh("box".into())].map(|host| {
+            let mut cmd = lookup_command(&Location {
+                host,
+                path: dir.clone(),
+            });
+            if cmd.get_program() == "ssh" {
+                assert!(cmd.get_args().any(|arg| arg == "BatchMode=yes"));
+                let remote = cmd.get_args().last().unwrap().to_owned();
+                cmd = Command::new("sh");
+                cmd.arg("-c").arg(remote);
+            }
+            let out = cmd
+                .env("PATH", &bin)
+                .env("SHELL", &login)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            not_found(&String::from_utf8_lossy(&out.stdout))
+        });
+        let ran = ran.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            missing,
+            [Some(vec!["tmux", "codex"]), Some(vec!["tmux", "codex"])]
+        );
+        assert!(!ran);
     }
 }

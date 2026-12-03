@@ -99,6 +99,15 @@ impl Workspace {
                     this.keep_tab(id, cx);
                 }
             }))
+            // A slip released before the strip redraws with its drop zones lands here.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if this.dragged(cx) == Some(ix) {
+                        this.drop_tab(id, Some(ix), ix, window, cx);
+                    }
+                }),
+            )
             .when(many, |tab| {
                 let label = label.clone();
                 tab.on_drag(DraggedTab(id), move |_, offset, _, cx| {
@@ -174,12 +183,14 @@ impl Workspace {
                 tab.child(self.drop_slot(
                     half().left(lead).right(relative(0.5)).border_l_2(),
                     from,
+                    Some(ix),
                     ix,
                     cx,
                 ))
                 .child(self.drop_slot(
                     half().left(relative(0.5)).right(px(-1.)).border_r_2(),
                     from,
+                    Some(ix),
                     ix + 1,
                     cx,
                 ))
@@ -195,15 +206,24 @@ impl Workspace {
         set.tabs.iter().position(|tab| tab.id() == id)
     }
 
-    /// Makes `zone` drop the tab dragged `from` into `slot`, its border lit as the insertion
-    /// line unless the drop wouldn't move the tab.
-    fn drop_slot(&self, zone: Div, from: usize, slot: usize, cx: &Context<Self>) -> Div {
+    /// Makes `zone`, on a half of tab `on`, drop the tab dragged `from` into `slot`, its border
+    /// lit as the insertion line unless the drop wouldn't move the tab.
+    fn drop_slot(
+        &self,
+        zone: Div,
+        from: usize,
+        on: Option<usize>,
+        slot: usize,
+        cx: &Context<Self>,
+    ) -> Div {
         let ring = cx.theme().ring;
         let len = self.set().map_or(0, |set| set.tabs.len());
         zone.when(landing(len, from, slot).is_some(), |zone| {
             zone.drag_over::<DraggedTab>(move |style, _, _, _| style.border_color(ring))
         })
-        .on_drop(cx.listener(move |this, tab: &DraggedTab, _, cx| this.move_tab(tab.0, slot, cx)))
+        .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
+            this.drop_tab(tab.0, on, slot, window, cx)
+        }))
     }
 
     /// One 32px row per Figma: logo, menu, sidebar toggle, tabs, new tab, drag space,
@@ -375,7 +395,7 @@ impl Workspace {
                             .pl_0p5()
                             .border_l_2()
                             .when_some(dragged, |zone, from| {
-                                self.drop_slot(zone, from, tab_count, cx)
+                                self.drop_slot(zone, from, None, tab_count, cx)
                             })
                             .child(
                                 icon_button("new-tab", IconName::Plus)
