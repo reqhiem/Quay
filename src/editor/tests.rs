@@ -713,12 +713,45 @@ fn open_should_fail_on_garbage_and_on_no_pages() {
     assert!(matches!(open(pdf(0), ""), Doc::Failed(_)));
 }
 
+/// 1.5 KB whose object stream inflates to 512 MiB through two Flate filters, on open.
+const BOMB: &[u8] = include_bytes!("fixtures/bomb.pdf");
+/// 1.5 KB whose page draws a Form XObject that draws ten more, four levels deep: 18 s of CPU in
+/// a debug build.
+const FAN_OUT: &[u8] = include_bytes!("fixtures/fanout.pdf");
+/// Room for the test binary itself, not for the bomb.
+const TIGHT_MEMORY: u64 = 384 << 20;
+
 /// The PDF worker, when a test runs this binary as one; otherwise it passes at once.
 #[test]
 fn pdf_worker() {
     if std::env::var_os("QUAY_PDF_WORKER").is_some() {
         pdf::serve();
     }
+}
+
+#[test]
+fn open_should_fail_a_pdf_that_inflates_past_the_memory_limit() {
+    let limits = (TIGHT_MEMORY, pdf::LIMITS.1);
+    let open = |data: &[u8]| block_on(pdf::open(data.to_vec().into(), String::new(), limits));
+    assert_eq!(pages(&open(&pdf(1))), Some(1));
+    assert!(matches!(open(BOMB), Doc::Failed(_)));
+}
+
+#[test]
+fn render_should_stop_a_page_past_the_cpu_limit() {
+    let limits = (pdf::LIMITS.0, 1);
+    let render = |data: &[u8]| {
+        block_on(pdf::render(
+            data.to_vec().into(),
+            String::new(),
+            0,
+            1.,
+            limits,
+        ))
+    };
+    assert!(render(&pdf(1)).is_some());
+    assert_eq!(pages(&open(FAN_OUT.to_vec(), "")), Some(1));
+    assert!(render(FAN_OUT).is_none());
 }
 
 #[test]
