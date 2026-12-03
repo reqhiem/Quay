@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::host::HostStatus;
 use crate::agent::Agent;
 use crate::project::{Host, Location, Selection, Worktree};
 
@@ -164,6 +165,25 @@ impl ProjectState {
             }
         }
         hosts
+    }
+
+    /// The hosts its card shows: none while expanded, where the folder cards show them, else
+    /// those whose last answer failed, so a drop isn't missed.
+    pub(super) fn shown_hosts(&self, hosts: &HashMap<String, HostStatus>) -> Vec<&str> {
+        if self.expanded {
+            return Vec::new();
+        }
+        let mut shown = self.ssh_hosts();
+        shown.retain(|dest| hosts.get(*dest).is_some_and(HostStatus::failing));
+        shown
+    }
+
+    /// What ssh resolves `dest` to, from the first location on it that knows.
+    pub(super) fn target(&self, dest: &str) -> Option<String> {
+        self.locations
+            .iter()
+            .filter(|s| matches!(&s.location.host, Host::Ssh(d) if d == dest))
+            .find_map(|s| s.target.clone())
     }
 
     /// Stable across renames, unlike the name: a project always has a first location.
