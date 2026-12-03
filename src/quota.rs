@@ -528,8 +528,8 @@ fn until(secs: u64) -> String {
 
 mod fetch;
 mod window;
-pub(crate) use fetch::kill_running;
 use fetch::{FetchOutcome, fetch};
+pub(crate) use fetch::{kill_running, run};
 pub use window::{init, open_window};
 
 #[cfg(test)]
