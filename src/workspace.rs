@@ -116,6 +116,8 @@ pub struct Workspace {
     quota: Entity<QuotaSummary>,
     /// The hotkey's floating card, if one is open; stale once it closes itself.
     quota_window: Option<AnyWindowHandle>,
+    /// The last tab drag's ghost; see [`Workspace::dragged`].
+    dragging: Option<WeakEntity<title_bar::TabGhost>>,
     _usage: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -181,6 +183,7 @@ impl Workspace {
             ports,
             quota: cx.new(QuotaSummary::new),
             quota_window: None,
+            dragging: None,
             _usage: Self::watch_usage(cx),
             _subscriptions: vec![refresh, select, open, diff, file_op, quit, answered],
         };

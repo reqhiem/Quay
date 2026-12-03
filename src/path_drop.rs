@@ -13,15 +13,20 @@ pub struct DragLabel(pub SharedString, pub bool);
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let icon = icon_for(&self.0, self.1, false);
-        h_flex()
-            .h(rems(1.625))
-            .px_2()
-            .gap_1p5()
-            .popover_style(cx)
-            .text_size(rems(0.8125))
+        drag_label(cx)
             .child(Icon::new(icon).size_4().text_color(icon_color(icon, cx)))
             .child(self.0.clone())
     }
+}
+
+/// The chip that follows the pointer while something is dragged.
+pub fn drag_label(cx: &App) -> Div {
+    h_flex()
+        .h(rems(1.625))
+        .px_2()
+        .gap_1p5()
+        .popover_style(cx)
+        .text_size(rems(0.8125))
 }
 
 pub fn path_text<'a>(paths: impl IntoIterator<Item = &'a Path>, root: &Path) -> String {
