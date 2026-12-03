@@ -95,6 +95,15 @@ fn keys_send_xterm_bytes() {
     assert_eq!(sent("delete", false), Some(b"\x1b[3~".to_vec()));
     assert_eq!(sent("ctrl-delete", false), Some(b"\x1bd".to_vec()));
     assert_eq!(sent("ctrl-f12", false), Some(b"\x1b[24;5~".to_vec()));
+    // Ctrl+Shift+Page Up/Down move tabs; every other Page Up/Down still reaches the program.
+    assert_eq!(sent("ctrl-shift-pageup", false), None);
+    assert_eq!(sent("ctrl-shift-pagedown", false), None);
+    assert_eq!(sent("ctrl-pageup", false), Some(b"\x1b[5;5~".to_vec()));
+    assert_eq!(sent("shift-pagedown", false), Some(b"\x1b[6;2~".to_vec()));
+    assert_eq!(
+        sent("ctrl-alt-shift-pageup", false),
+        Some(b"\x1b[5;8~".to_vec())
+    );
     let with_text = |modifiers, text: &str| Keystroke {
         modifiers,
         key: text.into(),

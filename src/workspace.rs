@@ -42,6 +42,8 @@ actions!(
         SplitDown,
         ClosePane,
         KeepTabOpen,
+        MoveTabLeft,
+        MoveTabRight,
         ToggleSidebar,
         ToggleFiles,
         EndTeam,
@@ -63,6 +65,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-e", SplitDown, None),
         KeyBinding::new("ctrl-shift-w", ClosePane, None),
         KeyBinding::new("ctrl-shift-k", KeepTabOpen, None),
+        KeyBinding::new("ctrl-shift-pageup", MoveTabLeft, None),
+        KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, None),
         KeyBinding::new("ctrl-shift-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-f", ToggleFiles, None),
         KeyBinding::new("ctrl-enter", EndTeam, None),
@@ -112,6 +116,8 @@ pub struct Workspace {
     quota: Entity<QuotaSummary>,
     /// The hotkey's floating card, if one is open; stale once it closes itself.
     quota_window: Option<AnyWindowHandle>,
+    /// The last tab drag's ghost; see [`Workspace::dragged`].
+    dragging: Option<WeakEntity<title_bar::TabGhost>>,
     _usage: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -177,6 +183,7 @@ impl Workspace {
             ports,
             quota: cx.new(QuotaSummary::new),
             quota_window: None,
+            dragging: None,
             _usage: Self::watch_usage(cx),
             _subscriptions: vec![refresh, select, open, diff, file_op, quit, answered],
         };
@@ -229,6 +236,8 @@ impl Render for Workspace {
                     this.keep_tab(id, cx)
                 }
             }))
+            .on_action(cx.listener(|this, _: &MoveTabLeft, _, cx| this.shift_tab(false, cx)))
+            .on_action(cx.listener(|this, _: &MoveTabRight, _, cx| this.shift_tab(true, cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
             )
