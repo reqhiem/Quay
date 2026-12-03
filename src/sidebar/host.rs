@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
 
+use crate::project::Host;
 use crate::worktree::{self, SshError, SshFailure};
 
 /// How long a host's last answer stands before it is probed again.
@@ -32,6 +34,11 @@ pub(super) enum Shown {
 impl HostStatus {
     pub(super) fn probing(&self) -> bool {
         self.probing.is_some()
+    }
+
+    /// Whether the last answer was a failure; a re-check keeps it so until the host answers.
+    pub(super) fn failing(&self) -> bool {
+        matches!(self.last, Some((_, Err(_))))
     }
 
     /// Whether the last answer is too old and no probe runs.
@@ -115,6 +122,33 @@ impl HostStatus {
             detail,
             words.map(|l| l.trim().to_owned()),
         )
+    }
+}
+
+/// What a host's tooltip says: its status's title, detail and ssh's last words, or only that it
+/// isn't connected while no opened location has connected to it (`status` is `None`).
+pub(super) fn describe(
+    status: Option<&HostStatus>,
+    dest: &str,
+    now: Instant,
+) -> (String, Option<String>, Option<String>) {
+    match status {
+        Some(status) => {
+            let (title, detail, words) = status.describe(dest, now);
+            (title, Some(detail), words)
+        }
+        None => (format!("Not connected · {dest}"), None, None),
+    }
+}
+
+/// What a card's host icon shows: its ssh host's status, nothing for a local host.
+pub(super) fn of<'a>(
+    hosts: &HashMap<String, HostStatus>,
+    host: &'a Host,
+) -> Option<(&'a str, HostStatus)> {
+    match host {
+        Host::Ssh(dest) => Some((dest, hosts.get(dest).cloned().unwrap_or_default())),
+        Host::Local => None,
     }
 }
 

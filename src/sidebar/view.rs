@@ -1,4 +1,4 @@
-use super::host::Shown;
+use super::host::{self, Shown};
 use super::*;
 use crate::project::display_name;
 use crate::theme::palette;
@@ -151,14 +151,17 @@ impl ProjectsSidebar {
     }
 
     fn project_card(&self, p: usize, cx: &mut Context<Self>) -> AnyElement {
-        let key = self.projects[p].key();
-        let hosts: Vec<AnyElement> = self.projects[p]
-            .ssh_hosts()
+        let (key, project) = (self.projects[p].key(), &self.projects[p]);
+        let hosts: Vec<AnyElement> = project
+            .shown_hosts(&self.hosts)
             .into_iter()
-            .map(|dest| self.host_button(&key, dest, cx))
+            .map(|dest| {
+                let status = self.hosts.get(dest).cloned().unwrap_or_default();
+                self.host_button(&key, dest, status, project.target(dest), cx)
+            })
             .collect();
         let theme = cx.theme();
-        let (muted, project) = (theme.muted_foreground, &self.projects[p]);
+        let muted = theme.muted_foreground;
         let editor = self.editing(&Rename::Project(p));
         let sidebar = cx.entity().downgrade();
         let group = SharedString::from(format!("project:{key}"));
@@ -272,60 +275,126 @@ impl ProjectsSidebar {
             .into_any_element()
     }
 
-    /// The reachability of ssh host `dest`: a 16px button that checks it now, with its shape
-    /// telling the state apart, not only its colour.
-    fn host_button(&self, key: &str, dest: &str, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let status = self.hosts.get(dest).cloned().unwrap_or_default();
-        let (label, _, _) = status.describe(dest, Instant::now());
-        // The 7px ring and dot of the design's status dot.
-        let dot = || div().size(rems(0.4375)).rounded_full();
-        let glyph = match status.shown() {
-            Shown::Unknown => dot()
-                .border(px(1.5))
-                .border_color(rgb(palette().text_subtle))
-                .into_any_element(),
-            Shown::Checking => Spinner::new()
-                .icon(IconName::LoaderCircle)
-                .color(theme.muted_foreground)
-                .with_size(px(12.))
-                .into_any_element(),
-            Shown::Connected => dot().bg(theme.success).into_any_element(),
-            Shown::Failed(failure) => Icon::new(match failure {
-                SshFailure::Unreachable => IconName::TriangleAlert,
-                SshFailure::AuthFailed => IconName::Lock,
-                SshFailure::HostKey => IconName::ShieldAlert,
-            })
-            .size_3()
-            .text_color(theme.warning)
-            .into_any_element(),
-        };
+    /// A failing ssh host on a collapsed project card: a 16px button with the bare glyph.
+    fn host_button(
+        &self,
+        key: &str,
+        dest: &str,
+        status: HostStatus,
+        target: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let glyph = status_glyph(status.shown(), px(12.), cx);
         let button = h_flex()
             .id(ElementId::from(format!("host-status:{key}:{dest}")))
             .size_4()
             .flex_shrink_0()
             .justify_center()
             .rounded_full()
-            .cursor_pointer()
             .border_2()
             .border_color(transparent_black());
-        let (tip, checked) = (dest.to_owned(), dest.to_owned());
+        let checked = dest.to_owned();
+        let check =
+            move |this: &mut Self, cx: &mut Context<Self>| this.probe(checked.clone(), true, cx);
+        self.host_status(button, dest, Some(status), target, check, cx)
+            .child(glyph)
+            .into_any_element()
+    }
+
+    /// An ssh card's host icon: the Server icon with its host's status as a chip on the
+    /// bottom-right corner. The whole 20px lane is the button; it overhangs a 16px slot right
+    /// and down, so the Server icon keeps the Laptop's column. A click checks the host now, or
+    /// opens `location` while no opened location has connected to the host (`status` is `None`).
+    fn host_icon(
+        &self,
+        id: &str,
+        dest: &str,
+        status: Option<HostStatus>,
+        target: Option<String>,
+        location: Location,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, raised, strong) = (theme.muted_foreground, theme.popover, theme.input);
+        let chip = h_flex()
+            .absolute()
+            .left(px(6.))
+            .top(px(6.))
+            .size_3()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(strong)
+            .bg(raised)
+            .child(status_glyph(
+                status.as_ref().map_or(Shown::Unknown, HostStatus::shown),
+                px(9.),
+                cx,
+            ));
+        // The focus border is always there, transparent, so focus doesn't shift the icon.
+        let lane = div()
+            .id(ElementId::from(format!("host:{id}")))
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_5()
+            .rounded_sm()
+            .border_2()
+            .border_color(transparent_black())
+            .child(
+                Icon::new(IconName::Server)
+                    .absolute()
+                    .left(px(-2.))
+                    .top(px(-2.))
+                    .size_4()
+                    .text_color(muted),
+            )
+            .child(chip);
+        let (checked, connected) = (dest.to_owned(), status.is_some());
+        let click = move |this: &mut Self, cx: &mut Context<Self>| {
+            if connected {
+                this.probe(checked.clone(), true, cx)
+            } else {
+                this.open(&location, cx)
+            }
+        };
+        div()
+            .relative()
+            .size_4()
+            .flex_shrink_0()
+            .child(self.host_status(lane, dest, status, target, click, cx))
+            .into_any_element()
+    }
+
+    /// Makes `button` show `dest`'s status, `None` while not connected: its label, its tooltip,
+    /// and `click`.
+    fn host_status(
+        &self,
+        button: Stateful<Div>,
+        dest: &str,
+        status: Option<HostStatus>,
+        target: Option<String>,
+        click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (label, _, _) = host::describe(status.as_ref(), dest, Instant::now());
+        let tip = dest.to_owned();
         actionable(button, false, cx)
             .role(Role::Button)
             .aria_label(label)
             .tooltip(move |window, cx| {
-                let (dest, status) = (tip.clone(), status.clone());
-                Tooltip::element(move |_, cx| host_tooltip(&dest, &status, cx))
-                    .py_1()
-                    .build(window, cx)
+                let (dest, target, status) = (tip.clone(), target.clone(), status.clone());
+                Tooltip::element(move |_, cx| {
+                    host_tooltip(&dest, target.as_deref(), status.as_ref(), cx)
+                })
+                .py_1()
+                .build(window, cx)
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                // Don't also toggle the project card underneath.
+                // Don't also toggle or select the card underneath.
                 cx.stop_propagation();
-                this.probe(checked.clone(), true, cx)
+                click(this, cx)
             }))
-            .child(glyph)
-            .into_any_element()
     }
 
     /// The cards of location `l` in project `p`: the location itself while it is a place to
@@ -458,6 +527,7 @@ impl ProjectsSidebar {
             key.path.display()
         );
         let unreachable = matches!(folder.meta, Meta::Unreachable(..));
+        let unopened = !state.opened();
         let icon = if matches!(folder.meta, Meta::Branch(_)) {
             IconName::GitBranch
         } else {
@@ -482,8 +552,10 @@ impl ProjectsSidebar {
                         .text_color(muted)
                         .child(text),
                 )
-                .child(Icon::new(IconName::Terminal).size_3p5().text_color(subtle))
-                .child(div().text_color(subtle).child(tabs.to_string())),
+                .when(!unopened, |meta| {
+                    meta.child(Icon::new(IconName::Terminal).size_3p5().text_color(subtle))
+                        .child(div().text_color(subtle).child(tabs.to_string()))
+                }),
         };
 
         let hint = h_flex().h(rems(1.125)).text_xs().text_color(subtle).child(
@@ -495,10 +567,10 @@ impl ProjectsSidebar {
         );
         let selected = self.selected.as_ref() == Some(&key);
         let select = folder.selectable.then(|| key.clone());
-        let (click_key, menu_key) = (key.clone(), key.clone());
+        let (click_key, menu_key, opened) = (key.clone(), key.clone(), loc.clone());
         let sidebar = cx.entity().downgrade();
         let plain = matches!(&state.worktrees, Load::Loaded(list) if list.is_empty());
-        let loading = matches!(state.worktrees, Load::Loading);
+        let loading = matches!(state.worktrees, Load::Loading | Load::Unopened);
         let (location, remove_location, remove_worktree) =
             (loc.clone(), folder.remove_location, folder.remove_worktree);
         card(id.clone(), selected, cx)
@@ -509,6 +581,8 @@ impl ProjectsSidebar {
                     if event.click_count() >= 2 {
                         let target = Rename::Folder(p, click_key.clone());
                         this.start_rename(target, window, cx);
+                    } else if unopened {
+                        this.open(&opened, cx);
                     } else if let Some(key) = &select {
                         this.select(Some(key.clone()), cx);
                     }
@@ -524,38 +598,46 @@ impl ProjectsSidebar {
             .child(
                 h_flex()
                     .gap_1p5()
-                    .overflow_hidden()
-                    .child(match &editor {
-                        Some(input) => div().flex_1().min_w_0().child(Input::new(input).small()),
-                        None => div()
+                    .child(
+                        // Clips only these, so the host icon's lane can overhang the row.
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(rems(0.8125))
-                            .line_height(rems(1.25))
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(unreachable, |name| name.text_color(muted))
-                            .child(name),
-                    })
-                    .children(if unreachable || editor.is_some() {
-                        Vec::new()
-                    } else {
-                        self.status_badges(&key, cx)
-                    })
-                    .child(
-                        div()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(match &editor {
+                                Some(input) => {
+                                    div().flex_1().min_w_0().child(Input::new(input).small())
+                                }
+                                None => div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(rems(0.8125))
+                                    .line_height(rems(1.25))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .when(unreachable, |name| name.text_color(muted))
+                                    .child(name),
+                            })
+                            .children(if unreachable || editor.is_some() {
+                                Vec::new()
+                            } else {
+                                self.status_badges(&key, cx)
+                            }),
+                    )
+                    .child(match host::of(&self.hosts, &key.host) {
+                        Some((dest, status)) => {
+                            let status = connected(&self.projects, dest).then_some(status);
+                            let target = state.target.clone();
+                            self.host_icon(&id, dest, status, target, loc.clone(), cx)
+                        }
+                        None => div()
                             .id(ElementId::from(format!("host:{id}")))
                             .flex_shrink_0()
-                            .child(
-                                Icon::new(match key.host {
-                                    Host::Local => IconName::Laptop,
-                                    Host::Ssh(_) => IconName::Server,
-                                })
-                                .size_4()
-                                .text_color(muted),
-                            )
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
-                    ),
+                            .child(Icon::new(IconName::Laptop).size_4().text_color(muted))
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .into_any_element(),
+                    }),
             )
             .child(if editor.is_some() { hint } else { meta })
             .context_menu(move |menu, _, _| {
@@ -611,17 +693,54 @@ impl ProjectsSidebar {
     }
 }
 
-/// State and host, then the last check, then ssh's own words in mono.
-fn host_tooltip(dest: &str, status: &HostStatus, cx: &App) -> Div {
+/// The host status's shape, `size` across: shape tells the states apart, not only colour.
+fn status_glyph(shown: Shown, size: Pixels, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let (title, detail, words) = status.describe(dest, Instant::now());
+    // The design's status dot and ring: 7px beside a 12px glyph.
+    let dot = || div().size(size * (7. / 12.)).rounded_full();
+    match shown {
+        Shown::Unknown => dot()
+            .border(size * 0.125)
+            .border_color(rgb(palette().text_subtle))
+            .into_any_element(),
+        Shown::Checking => Spinner::new()
+            .icon(IconName::LoaderCircle)
+            .color(theme.muted_foreground)
+            .with_size(size)
+            .into_any_element(),
+        Shown::Connected => dot().bg(theme.success).into_any_element(),
+        Shown::Failed(failure) => Icon::new(match failure {
+            SshFailure::Unreachable => IconName::TriangleAlert,
+            SshFailure::AuthFailed => IconName::Lock,
+            SshFailure::HostKey => IconName::ShieldAlert,
+        })
+        .with_size(size)
+        .text_color(theme.warning)
+        .into_any_element(),
+    }
+}
+
+/// State and host, then what ssh resolves the host to when that says more, then the last check,
+/// then ssh's own words in mono.
+fn host_tooltip(dest: &str, target: Option<&str>, status: Option<&HostStatus>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let (title, detail, words) = host::describe(status, dest, Instant::now());
     v_flex()
         .max_w(rems(17.5))
         .gap_0p5()
         .text_xs()
         .line_height(rems(1.125))
         .child(div().font_weight(FontWeight::MEDIUM).child(title))
-        .child(div().text_color(theme.muted_foreground).child(detail))
+        .when_some(target.filter(|t| *t != dest), |tip, target| {
+            tip.child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(target.to_owned()),
+            )
+        })
+        .when_some(detail, |tip, detail| {
+            tip.child(div().text_color(theme.muted_foreground).child(detail))
+        })
         .when_some(words, |tip, words| {
             tip.child(
                 div()

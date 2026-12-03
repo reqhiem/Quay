@@ -3,7 +3,7 @@ use super::host::{self, HostStatus, INTERVAL, Shown};
 use super::state::first_selection;
 use super::{
     Host, Load, Location, LocationState, ProjectState, Selection, Worktree, WorktreeStatus,
-    location_status, start_selection,
+    clicked_selection, connected, due_hosts, location_status, start_selection,
 };
 use crate::theme::palette;
 use crate::worktree::{SshError, SshFailure};
@@ -374,4 +374,215 @@ fn ssh_hosts_should_be_distinct_in_location_order_and_none_for_local() {
     ]);
     assert_eq!(mixed.ssh_hosts(), ["staging", "prod"]);
     assert!(project(vec![at(Host::Local)]).ssh_hosts().is_empty());
+}
+
+fn project_on(hosts: &[&str], expanded: bool) -> ProjectState {
+    ProjectState {
+        name: "app".into(),
+        expanded,
+        locations: hosts
+            .iter()
+            .map(|dest| {
+                LocationState::new(Location {
+                    host: Host::Ssh((*dest).into()),
+                    path: "/r".into(),
+                })
+            })
+            .collect(),
+        aliases: Vec::new(),
+    }
+}
+
+fn statuses(failing: &str, answering: &str) -> HashMap<String, HostStatus> {
+    let (mut down, mut up) = (HostStatus::default(), HostStatus::default());
+    down.record(unreachable(), Instant::now());
+    up.record(Ok(()), Instant::now());
+    HashMap::from([(failing.into(), down), (answering.into(), up)])
+}
+
+#[test]
+fn shown_hosts_should_be_none_on_an_expanded_project() {
+    let hosts = statuses("staging", "prod");
+    assert!(
+        project_on(&["staging", "prod"], true)
+            .shown_hosts(&hosts)
+            .is_empty()
+    );
+}
+
+#[test]
+fn shown_hosts_should_be_only_the_failing_ones_on_a_collapsed_project() {
+    let hosts = statuses("staging", "prod");
+    let project = project_on(&["prod", "staging", "dev"], false);
+    assert_eq!(project.shown_hosts(&hosts), ["staging"]);
+}
+
+#[test]
+fn shown_hosts_should_keep_a_failing_host_while_a_click_rechecks_it() {
+    let mut hosts = statuses("staging", "prod");
+    if let Some(status) = hosts.get_mut("staging") {
+        status.start(Instant::now(), true);
+    }
+    let project = project_on(&["staging"], false);
+    assert_eq!(project.shown_hosts(&hosts), ["staging"]);
+}
+
+#[test]
+fn host_of_should_give_a_local_card_no_status() {
+    let hosts = statuses("staging", "prod");
+    assert!(host::of(&hosts, &Host::Local).is_none());
+}
+
+#[test]
+fn host_of_should_give_an_ssh_card_its_host_status() {
+    let hosts = statuses("staging", "prod");
+    let staging = Host::Ssh("staging".into());
+    let shown = host::of(&hosts, &staging).map(|(dest, status)| (dest, status.shown()));
+    assert_eq!(
+        shown,
+        Some(("staging", Shown::Failed(SshFailure::Unreachable)))
+    );
+}
+
+fn ssh_at(dest: &str, path: &str) -> Location {
+    Location {
+        host: Host::Ssh(dest.into()),
+        path: path.into(),
+    }
+}
+
+fn on(dest: &str, path: &str, worktrees: Load) -> LocationState {
+    LocationState {
+        worktrees,
+        ..LocationState::new(ssh_at(dest, path))
+    }
+}
+
+fn one_project(locations: Vec<LocationState>) -> Vec<ProjectState> {
+    vec![ProjectState {
+        name: "app".into(),
+        expanded: true,
+        locations,
+        aliases: Vec::new(),
+    }]
+}
+
+#[test]
+fn at_start_should_list_a_local_location() {
+    let local = Location {
+        host: Host::Local,
+        path: "/repo".into(),
+    };
+    assert!(LocationState::at_start(local, None).opened());
+}
+
+#[test]
+fn at_start_should_list_the_saved_selections_ssh_location() {
+    let location = ssh_at("box", "/repo");
+    let saved = Selection {
+        location: location.clone(),
+        worktree: location.clone(),
+    };
+    assert!(LocationState::at_start(location, Some(&saved)).opened());
+}
+
+#[test]
+fn at_start_should_leave_other_ssh_locations_unopened() {
+    let saved = Selection {
+        location: ssh_at("box", "/other"),
+        worktree: ssh_at("box", "/other"),
+    };
+    let state = LocationState::at_start(ssh_at("box", "/repo"), Some(&saved));
+    assert!(matches!(state.worktrees, Load::Unopened));
+}
+
+#[test]
+fn open_should_list_an_unopened_location_once() {
+    let mut state = on("box", "/repo", Load::Unopened);
+    let first = state.open();
+    let listing = matches!(state.worktrees, Load::Loading);
+    assert_eq!((first, listing, state.open()), (true, true, false));
+}
+
+#[test]
+fn due_hosts_should_skip_a_host_with_no_opened_location() {
+    let projects = one_project(vec![
+        on("staging", "/a", Load::Unopened),
+        on("prod", "/a", Load::Loaded(Vec::new())),
+    ]);
+    assert_eq!(
+        due_hosts(&projects, &HashMap::new(), Instant::now()),
+        ["prod"]
+    );
+}
+
+#[test]
+fn due_hosts_should_probe_a_host_once_one_of_its_locations_is_opened() {
+    let projects = one_project(vec![
+        on("staging", "/a", Load::Unopened),
+        on("staging", "/b", failed()),
+    ]);
+    assert_eq!(
+        due_hosts(&projects, &HashMap::new(), Instant::now()),
+        ["staging"]
+    );
+}
+
+#[test]
+fn due_hosts_should_skip_a_host_still_being_listed() {
+    let projects = one_project(vec![
+        on("staging", "/a", Load::Loaded(Vec::new())),
+        on("staging", "/b", Load::Loading),
+    ]);
+    assert!(due_hosts(&projects, &HashMap::new(), Instant::now()).is_empty());
+}
+
+#[test]
+fn connected_should_need_an_opened_location_on_the_host() {
+    let unopened = one_project(vec![on("staging", "/a", Load::Unopened)]);
+    let sibling = one_project(vec![
+        on("staging", "/a", Load::Unopened),
+        on("staging", "/b", Load::Loading),
+    ]);
+    assert_eq!(
+        (
+            connected(&unopened, "staging"),
+            connected(&sibling, "staging")
+        ),
+        (false, true)
+    );
+}
+
+#[test]
+fn clicked_selection_should_select_the_clicked_location_once_listed() {
+    let location = ssh_at("box", "~/repo");
+    let listed = Ok(vec![worktree("/home/u/repo"), worktree("/home/u/repo-wt")]);
+    assert_eq!(
+        clicked_selection(Some(&location), &location, &listed),
+        Some(Some(ssh_at("box", "/home/u/repo")))
+    );
+}
+
+#[test]
+fn clicked_selection_should_leave_the_selection_to_another_pick() {
+    let location = ssh_at("box", "~/repo");
+    let listed = Ok(vec![worktree("/home/u/repo")]);
+    assert_eq!(clicked_selection(None, &location, &listed), None);
+}
+
+#[test]
+fn clicked_selection_should_select_nothing_on_an_unreachable_host() {
+    let location = ssh_at("box", "~/repo");
+    assert_eq!(
+        clicked_selection(Some(&location), &location, &Err("timeout".into())),
+        Some(None)
+    );
+}
+
+#[test]
+fn describe_should_say_only_not_connected_for_a_host_never_opened() {
+    assert_eq!(
+        host::describe(None, "box", Instant::now()),
+        ("Not connected · box".into(), None, None)
+    );
 }
