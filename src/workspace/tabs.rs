@@ -191,6 +191,23 @@ pub(super) fn landing(len: usize, from: usize, slot: usize) -> Option<usize> {
         .then(|| if slot < from { slot } else { slot - 1 })
 }
 
+/// What a tab drop does.
+#[derive(Debug, PartialEq)]
+pub(super) enum TabDrop {
+    /// Back on its own tab: the click that a small slip of the pointer turned into a drag.
+    Select,
+    /// To this index, by [`landing`].
+    Move(usize),
+}
+
+/// What dropping tab `from` of `len` in `slot` does, on a half of tab `on` (`None` off the tabs).
+pub(super) fn tab_drop(len: usize, from: usize, on: Option<usize>, slot: usize) -> Option<TabDrop> {
+    if len > 1 && from < len && on == Some(from) {
+        return Some(TabDrop::Select);
+    }
+    landing(len, from, slot).map(TabDrop::Move)
+}
+
 /// The worktree whose set holds tab `id`, and its index there.
 pub(super) fn find_tab(sets: &HashMap<Location, TabSet>, id: usize) -> Option<(Location, usize)> {
     sets.iter().find_map(|(key, set)| {
@@ -541,6 +558,28 @@ impl Workspace {
         }
     }
 
+    /// Drops tab `id` of the selected worktree in `slot`, on a half of tab `on`, by [`tab_drop`].
+    pub(super) fn drop_tab(
+        &mut self,
+        id: usize,
+        on: Option<usize>,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(set) = self.set() else {
+            return;
+        };
+        let Some(from) = set.tabs.iter().position(|tab| tab.id() == id) else {
+            return;
+        };
+        match tab_drop(set.tabs.len(), from, on, slot) {
+            Some(TabDrop::Select) => self.select_tab(from, window, cx),
+            Some(TabDrop::Move(_)) => self.move_tab(id, slot, cx),
+            None => {}
+        }
+    }
+
     /// Moves the active tab one place left or right; never past either end.
     pub(super) fn shift_tab(&mut self, right: bool, cx: &mut Context<Self>) {
         let Some(set) = self.set() else {
@@ -801,7 +840,8 @@ impl Workspace {
 mod tests {
     // Not a glob: gpui_kit's `test` macro would shadow the std one.
     use super::{
-        Agent, HashMap, Host, Layout, Location, PaneTab, Place, Tab, TabSet, find_tab, landing,
+        Agent, HashMap, Host, Layout, Location, PaneTab, Place, Tab, TabDrop, TabSet, find_tab,
+        landing, tab_drop,
     };
 
     fn tab(id: usize) -> Tab {
@@ -919,6 +959,40 @@ mod tests {
     #[test]
     fn landing_should_never_move_a_single_tab() {
         assert_eq!((landing(1, 0, 0), landing(1, 0, 1)), (None, None));
+    }
+
+    #[test]
+    fn tab_drop_should_select_on_either_half_of_the_dragged_tab() {
+        let drops = (tab_drop(4, 2, Some(2), 2), tab_drop(4, 2, Some(2), 3));
+        assert_eq!(drops, (Some(TabDrop::Select), Some(TabDrop::Select)));
+    }
+
+    #[test]
+    fn tab_drop_should_not_select_on_the_neighbours_halves_of_the_same_slots() {
+        assert_eq!(
+            (tab_drop(4, 2, Some(1), 2), tab_drop(4, 2, Some(3), 3)),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn tab_drop_should_move_elsewhere_as_landing_does() {
+        let moves = [
+            tab_drop(4, 2, Some(0), 0),
+            tab_drop(4, 0, Some(2), 3),
+            tab_drop(4, 0, None, 4),
+        ];
+        assert_eq!(moves, [0, 2, 3].map(|to| Some(TabDrop::Move(to))));
+    }
+
+    #[test]
+    fn tab_drop_should_do_nothing_for_a_single_tab_or_a_slot_past_the_end() {
+        let drops = (
+            tab_drop(1, 0, Some(0), 0),
+            tab_drop(1, 0, Some(0), 1),
+            tab_drop(4, 2, None, 5),
+        );
+        assert_eq!(drops, (None, None, None));
     }
 
     #[test]
