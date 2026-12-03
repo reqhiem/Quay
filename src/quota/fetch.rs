@@ -79,7 +79,7 @@ pub(crate) fn kill_running() {
 }
 
 /// Runs `command` with `input` on stdin, returning stdout unless it outlives `timeout`.
-pub(super) fn run(command: &mut Command, input: Option<&str>, timeout: Duration) -> Option<String> {
+pub(crate) fn run(command: &mut Command, input: Option<&str>, timeout: Duration) -> Option<String> {
     let stdin = if input.is_some() {
         Stdio::piped()
     } else {

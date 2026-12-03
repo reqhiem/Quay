@@ -439,7 +439,7 @@ impl Workspace {
             name,
             host,
             key,
-            |_, _| None,
+            crate::agent::look_up,
             move |launch, window, cx| {
                 workspace
                     .update(cx, |this, cx| {

@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -10,7 +11,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, WindowExt as _, h_flex, v_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::agent::{Agent, Session};
+use crate::agent::{self, Agent, Session};
 use crate::project::{Host, Location};
 use crate::theme::palette;
 
@@ -42,27 +43,26 @@ impl Launch {
 
 type OnLaunch = Rc<dyn Fn(Launch, &mut Window, &mut App)>;
 
-/// Why `agent` cannot start on `location` (shown next to it), or `None` when it can.
-pub type Missing = dyn Fn(&Location, Agent) -> Option<SharedString>;
+/// Looks up the agents' programs on a location, like [`agent::look_up`]: the output for
+/// [`agent::not_found`], or `None` when it didn't finish.
+type Lookup = Arc<dyn Fn(&Location) -> Option<String> + Send + Sync>;
 
 /// Opens the new-tab dialog for `worktree`, titled "New tab in {name} · {host}" (no host when
-/// local). `missing` is asked per agent on open and when the user presses R; pass
-/// `|_, _| None` to allow all.
-/// Enter or "Open tab" closes the dialog, then calls `on_launch`. `missing` runs on the UI
-/// thread, so it must not block (no ssh probe); when Teams is unavailable the dialog shows a
-/// tmux-specific callout, so only report tmux for that agent.
+/// local). `lookup` runs on a background task on open and when the user presses R; an agent it
+/// doesn't clearly report missing stays enabled.
+/// Enter or "Open tab" closes the dialog, then calls `on_launch`.
 pub fn open(
     window: &mut Window,
     cx: &mut App,
     name: SharedString,
     host: Option<SharedString>,
     worktree: Location,
-    missing: impl Fn(&Location, Agent) -> Option<SharedString> + 'static,
+    lookup: impl Fn(&Location) -> Option<String> + Send + Sync + 'static,
     on_launch: impl Fn(Launch, &mut Window, &mut App) + 'static,
 ) {
     let title: SharedString = format!("New tab in {name}").into();
     let host: Option<SharedString> = host.map(|host| format!(" · {host}").into());
-    let view = cx.new(|cx| NewTab::new(worktree, Rc::new(missing), Rc::new(on_launch), cx));
+    let view = cx.new(|cx| NewTab::new(worktree, Arc::new(lookup), Rc::new(on_launch), window, cx));
     let initial_focus = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if initial_focus.replace(false) {
@@ -179,7 +179,10 @@ struct NewTab {
     agent: usize,
     ask_permission: bool,
     notes: [Option<SharedString>; 5],
-    missing: Rc<Missing>,
+    no_tmux: bool,
+    lookup: Lookup,
+    /// The running lookup; replacing or dropping it drops its answer.
+    check: Task<()>,
     on_launch: OnLaunch,
     focus: FocusHandle,
 }
@@ -187,8 +190,9 @@ struct NewTab {
 impl NewTab {
     fn new(
         worktree: Location,
-        missing: Rc<Missing>,
+        lookup: Lookup,
         on_launch: OnLaunch,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self {
@@ -196,12 +200,21 @@ impl NewTab {
             agent: 0,
             ask_permission: false,
             notes: Default::default(),
-            missing,
+            no_tmux: false,
+            lookup,
+            check: Task::ready(()),
             on_launch,
             focus: cx.focus_handle(),
         };
-        this.recheck(cx);
+        this.recheck(window, cx);
         this
+    }
+
+    fn host_name(&self) -> String {
+        match &self.worktree.host {
+            Host::Local => "this machine".into(),
+            Host::Ssh(dest) => dest.clone(),
+        }
     }
 
     fn shell(&self) -> bool {
@@ -219,12 +232,33 @@ impl NewTab {
         self.notes.each_ref().map(Option::is_none)
     }
 
-    /// Asks `missing` again, and moves off an agent that is now unavailable.
-    fn recheck(&mut self, cx: &mut Context<Self>) {
+    /// Starts the lookup again; the rows keep the last answer until it answers.
+    fn recheck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (lookup, worktree) = (self.lookup.clone(), self.worktree.clone());
+        let out = cx.background_spawn(async move { lookup(&worktree) });
+        self.check = cx.spawn_in(window, async move |this, cx| {
+            let out = out.await;
+            this.update_in(cx, |this, window, cx| {
+                this.answered(out.as_deref(), window, cx)
+            })
+            .ok();
+        });
+    }
+
+    /// Disables what the lookup reports missing, and moves off an agent that is now unavailable.
+    fn answered(&mut self, out: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let missing = out.and_then(agent::not_found).unwrap_or_default();
+        let host = self.host_name();
+        self.no_tmux = missing.contains(&"tmux");
         self.notes = Agent::ALL.map(|agent| {
-            (agent != Agent::Shell)
-                .then(|| (self.missing)(&self.worktree, agent))
-                .flatten()
+            let program = match agent {
+                Agent::Shell => return None,
+                Agent::ClaudeTeams if !missing.contains(&"claude") => "tmux",
+                agent => agent.program(),
+            };
+            missing
+                .contains(&program)
+                .then(|| format!("{program} not found on {host}").into())
         });
         let enabled = self.enabled();
         if !enabled[self.agent] {
@@ -233,6 +267,7 @@ impl NewTab {
                 .position(|on| *on)
                 .unwrap_or(Agent::ALL.len() - 1);
         }
+        self.leave_checkbox(window, cx);
         cx.notify();
     }
 
@@ -262,7 +297,8 @@ impl NewTab {
         match key {
             "up" => self.agent = step(&enabled, self.agent, -1),
             "down" => self.agent = step(&enabled, self.agent, 1),
-            "r" => self.recheck(cx),
+            // A held R would start a login shell per repeat.
+            "r" if !event.is_held => self.recheck(window, cx),
             "n" if !self.shell() => self.ask_permission = !self.ask_permission,
             _ => match pick(&enabled, key) {
                 Some(i) => self.agent = i,
@@ -355,19 +391,15 @@ impl Render for NewTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows: Vec<_> = (0..Agent::ALL.len()).map(|i| self.option(i, cx)).collect();
         let theme = cx.theme();
-        let teams_missing = self.notes[Agent::ClaudeTeams as usize].is_some();
         let shell = self.shell();
-        let on_host = match &self.worktree.host {
-            Host::Local => "this machine".to_string(),
-            Host::Ssh(dest) => dest.clone(),
-        };
+        let on_host = self.host_name();
         v_flex()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event, window, cx| this.key(event, window, cx)))
             .gap_3()
             .py_2()
             .child(v_flex().children(rows))
-            .when(teams_missing, |col| {
+            .when(self.no_tmux, |col| {
                 col.child(
                     h_flex()
                         .debug_selector(|| "tmux-callout".into())
@@ -419,11 +451,12 @@ impl Render for NewTab {
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, EmptyView, Entity, MouseButton, SharedString,
-        TestAppContext, VisualTestContext, point, px,
+        AnyWindowHandle, AppContext as _, EmptyView, Entity, MouseButton, TestAppContext,
+        VisualTestContext, point, px,
     };
 
     use super::{NewTab, open, pick, step};
@@ -434,29 +467,39 @@ mod tests {
 
     const ASK: &str = "Ask before each action";
 
-    /// Mounts the dialog's body as the window, focused. `missing` names the agent reported
-    /// missing; `Shell`, which is never asked, stands for all of them.
-    fn mount(
-        missing: Rc<Cell<Option<Agent>>>,
-        cx: &mut TestAppContext,
-    ) -> (AnyWindowHandle, Entity<NewTab>) {
+    /// What the lookup answers; `None` until set.
+    type Answer = Arc<Mutex<Option<String>>>;
+
+    /// A lookup's output that finds every program but `missing`.
+    fn found_all_but(missing: &[&str]) -> Option<String> {
+        let found = ["tmux", "sh", "claude", "codex", "agy", "end"];
+        let found = found.iter().filter(|program| !missing.contains(program));
+        Some(
+            found
+                .map(|program| format!("quay-lookup:{program}\n"))
+                .collect(),
+        )
+    }
+
+    fn answer(answer: &Answer, out: Option<String>) {
+        *answer.lock().unwrap() = out;
+    }
+
+    /// Mounts the dialog's body as the window, focused, once the first lookup has answered.
+    fn mount(answer: Answer, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<NewTab>) {
         cx.update(gpui_kit::init);
         let (window, view) = cx.update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 let worktree = Location {
                     host: Host::Local,
                     path: "/w".into(),
                 };
-                let missing = Rc::new(move |_: &Location, agent: Agent| {
-                    missing
-                        .get()
-                        .is_some_and(|m| m == agent || m == Agent::Shell)
-                        .then(|| SharedString::from("not found"))
-                });
-                cx.new(|cx| NewTab::new(worktree, missing, Rc::new(|_, _, _| {}), cx))
+                let lookup = Arc::new(move |_: &Location| answer.lock().unwrap().clone());
+                cx.new(|cx| NewTab::new(worktree, lookup, Rc::new(|_, _, _| {}), window, cx))
             })
             .unwrap()
         });
+        cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             let focus = view.read(cx).focus.clone();
             focus.focus(window, cx);
@@ -484,21 +527,21 @@ mod tests {
 
     #[gpui_kit::test]
     fn n_should_do_nothing_on_shell(cx: &mut TestAppContext) {
-        let (window, view) = mount(Rc::default(), cx);
+        let (window, view) = mount(Answer::default(), cx);
         cx.simulate_keystrokes(window, "5 n");
         assert_eq!(state(&view, cx), (Agent::Shell, false));
     }
 
     #[gpui_kit::test]
     fn ask_should_be_kept_across_shell(cx: &mut TestAppContext) {
-        let (window, view) = mount(Rc::default(), cx);
+        let (window, view) = mount(Answer::default(), cx);
         cx.simulate_keystrokes(window, "n 5 3");
         assert_eq!(state(&view, cx), (Agent::Codex, true));
     }
 
     #[gpui_kit::test]
     fn shell_should_not_build_the_checkbox(cx: &mut TestAppContext) {
-        let (window, view) = mount(Rc::default(), cx);
+        let (window, view) = mount(Answer::default(), cx);
         let box_at = cx
             .update_window(window, |_, window, _| {
                 window.find_by_label(ASK).bounds().center()
@@ -530,7 +573,7 @@ mod tests {
     fn the_band_should_keep_its_height_on_shell_and_scale_with_the_interface(
         cx: &mut TestAppContext,
     ) {
-        let (window, _) = mount(Rc::default(), cx);
+        let (window, _) = mount(Answer::default(), cx);
         let mut heights = Vec::new();
         for size in InterfaceSize::ALL {
             cx.update(|cx| {
@@ -561,8 +604,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn focus_on_the_checkbox_should_return_to_the_dialog_on_shell(cx: &mut TestAppContext) {
-        let missing = Rc::new(Cell::new(None));
-        let (window, view) = mount(missing.clone(), cx);
+        let lookup = Answer::default();
+        let (window, view) = mount(lookup.clone(), cx);
         let shell_row = cx
             .update_window(window, |_, window, _| {
                 let checkbox = window.find_by_label(ASK).bounds();
@@ -587,7 +630,7 @@ mod tests {
 
         cx.simulate_keystrokes(window, "1 tab");
         assert!(checkbox_focused(window, &view, cx));
-        missing.set(Some(Agent::Shell));
+        answer(&lookup, found_all_but(&["claude", "codex", "agy"]));
         cx.simulate_keystrokes(window, "r");
         returned.push((state(&view, cx).0, checkbox_focused(window, &view, cx)));
 
@@ -596,32 +639,75 @@ mod tests {
 
     #[gpui_kit::test]
     fn recheck_should_move_onto_shell_and_keep_ask(cx: &mut TestAppContext) {
-        let missing = Rc::new(Cell::new(None));
-        let (window, view) = mount(missing.clone(), cx);
+        let lookup = Answer::default();
+        let (window, view) = mount(lookup.clone(), cx);
         cx.simulate_keystrokes(window, "n");
-        missing.set(Some(Agent::Shell));
-        cx.simulate_keystrokes(window, "r 1 up");
+        answer(&lookup, found_all_but(&["claude", "codex", "agy"]));
+        cx.simulate_keystrokes(window, "r");
+        cx.simulate_keystrokes(window, "1 up");
         assert_eq!(state(&view, cx), (Agent::Shell, true));
+    }
+
+    fn callout(window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        VisualTestContext::from_window(window, cx)
+            .debug_bounds("tmux-callout")
+            .is_some()
     }
 
     #[gpui_kit::test]
     fn missing_tmux_should_show_the_callout_until_recheck(cx: &mut TestAppContext) {
-        let missing = Rc::new(Cell::new(Some(Agent::ClaudeTeams)));
-        let (window, view) = mount(missing.clone(), cx);
-        let callout = |cx: &mut TestAppContext| {
-            VisualTestContext::from_window(window, cx)
-                .debug_bounds("tmux-callout")
-                .is_some()
-        };
-        let shown = callout(cx);
+        let lookup = Arc::new(Mutex::new(found_all_but(&["tmux"])));
+        let (window, view) = mount(lookup.clone(), cx);
+        let shown = callout(window, cx);
+        let note = view.read_with(cx, |view, _| view.notes[1].clone());
         cx.simulate_keystrokes(window, "2");
         let picked = state(&view, cx).0;
-        missing.set(None);
-        cx.simulate_keystrokes(window, "r 2");
+        answer(&lookup, found_all_but(&[]));
+        cx.simulate_keystrokes(window, "r");
+        cx.simulate_keystrokes(window, "2");
         assert_eq!(
-            (shown, picked, callout(cx), state(&view, cx).0),
-            (true, Agent::ClaudeCode, false, Agent::ClaudeTeams)
+            (shown, note.as_deref(), picked),
+            (
+                true,
+                Some("tmux not found on this machine"),
+                Agent::ClaudeCode
+            )
         );
+        assert_eq!(
+            (callout(window, cx), state(&view, cx).0),
+            (false, Agent::ClaudeTeams)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn missing_claude_should_disable_both_claude_rows_without_the_callout(cx: &mut TestAppContext) {
+        let lookup = Arc::new(Mutex::new(found_all_but(&["claude"])));
+        let (window, view) = mount(lookup, cx);
+        let notes = view.read_with(cx, |view, _| view.notes.clone());
+        let claude = Some("claude not found on this machine".into());
+        assert_eq!(notes, [claude.clone(), claude, None, None, None]);
+        assert_eq!(
+            (callout(window, cx), state(&view, cx).0),
+            (false, Agent::Codex)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_unclear_answer_should_enable_every_agent(cx: &mut TestAppContext) {
+        let lookup = Arc::new(Mutex::new(found_all_but(&["codex"])));
+        let (window, view) = mount(lookup.clone(), cx);
+        let mut disabled = Vec::new();
+        let no_end = found_all_but(&["codex", "end"]);
+        for out in [None, Some(String::new()), no_end] {
+            answer(&lookup, found_all_but(&["codex"]));
+            cx.simulate_keystrokes(window, "r");
+            let before = view.read_with(cx, |view, _| view.enabled());
+            answer(&lookup, out);
+            cx.simulate_keystrokes(window, "r");
+            disabled.push((before, view.read_with(cx, |view, _| view.enabled())));
+        }
+        let off = [true, true, false, true, true];
+        assert_eq!(disabled, [(off, [true; 5]); 3]);
     }
 
     #[gpui_kit::test]
@@ -643,7 +729,7 @@ mod tests {
                 "w".into(),
                 None,
                 worktree,
-                |_, _| None,
+                |_| None,
                 move |launch, _, _| launched.set(Some((launch.agent, launch.yolo))),
             );
             window.render_frame(cx);
