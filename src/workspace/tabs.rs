@@ -170,6 +170,25 @@ impl TabSet {
         }
         was
     }
+
+    /// Moves tab `from` to `slot` by [`landing`]; the same tab stays active. Whether it moved.
+    pub(super) fn reorder(&mut self, from: usize, slot: usize) -> bool {
+        let Some(to) = landing(self.tabs.len(), from, slot) else {
+            return false;
+        };
+        let active = self.tabs[self.active].id();
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = self.tabs.iter().position(|t| t.id() == active).unwrap_or(0);
+        true
+    }
+}
+
+/// Where tab `from` of `len` lands when dropped in `slot`, the gap before tab `slot` (`len` is
+/// after the last); `None` when it wouldn't move.
+pub(super) fn landing(len: usize, from: usize, slot: usize) -> Option<usize> {
+    (from < len && slot <= len && slot != from && slot != from + 1)
+        .then(|| if slot < from { slot } else { slot - 1 })
 }
 
 /// The worktree whose set holds tab `id`, and its index there.
@@ -509,6 +528,34 @@ impl Workspace {
         }
     }
 
+    /// Moves tab `id` of the selected worktree to `slot` by [`landing`].
+    pub(super) fn move_tab(&mut self, id: usize, slot: usize, cx: &mut Context<Self>) {
+        let Some(set) = self.set_mut() else {
+            return;
+        };
+        if let Some(from) = set.tabs.iter().position(|tab| tab.id() == id)
+            && set.reorder(from, slot)
+        {
+            self.save_tabs(cx);
+            cx.notify();
+        }
+    }
+
+    /// Moves the active tab one place left or right; never past either end.
+    pub(super) fn shift_tab(&mut self, right: bool, cx: &mut Context<Self>) {
+        let Some(set) = self.set() else {
+            return;
+        };
+        let slot = if right {
+            Some(set.active + 2)
+        } else {
+            set.active.checked_sub(1)
+        };
+        if let Some((id, slot)) = set.active().map(Tab::id).zip(slot) {
+            self.move_tab(id, slot, cx);
+        }
+    }
+
     /// Back or forward to the previous or next active tab of the selected worktree.
     pub(super) fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(set) = self.set_mut() else {
@@ -753,7 +800,9 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     // Not a glob: gpui_kit's `test` macro would shadow the std one.
-    use super::{Agent, HashMap, Host, Layout, Location, PaneTab, Place, Tab, TabSet, find_tab};
+    use super::{
+        Agent, HashMap, Host, Layout, Location, PaneTab, Place, Tab, TabSet, find_tab, landing,
+    };
 
     fn tab(id: usize) -> Tab {
         Tab::Panes(PaneTab {
@@ -836,5 +885,79 @@ mod tests {
         set.preview = Some(2);
         set.remove(1);
         assert_eq!(set.preview, None);
+    }
+
+    fn ids(set: &TabSet) -> Vec<usize> {
+        set.tabs.iter().map(Tab::id).collect()
+    }
+
+    #[test]
+    fn landing_should_move_forward_to_the_slot_before() {
+        assert_eq!(landing(4, 0, 3), Some(2));
+    }
+
+    #[test]
+    fn landing_should_move_backward_to_the_slot() {
+        assert_eq!(landing(4, 3, 1), Some(1));
+    }
+
+    #[test]
+    fn landing_should_ignore_the_slots_around_the_tab() {
+        assert_eq!((landing(4, 2, 2), landing(4, 2, 3)), (None, None));
+    }
+
+    #[test]
+    fn landing_should_reach_the_first_and_last_slots() {
+        assert_eq!((landing(4, 2, 0), landing(4, 1, 4)), (Some(0), Some(3)));
+    }
+
+    #[test]
+    fn landing_should_refuse_a_slot_past_the_end() {
+        assert_eq!(landing(4, 2, 5), None);
+    }
+
+    #[test]
+    fn landing_should_never_move_a_single_tab() {
+        assert_eq!((landing(1, 0, 0), landing(1, 0, 1)), (None, None));
+    }
+
+    #[test]
+    fn reorder_should_move_the_tab_by_the_drop_rule() {
+        let mut set = set(&[1, 2, 3, 4], 0);
+        assert!(set.reorder(0, 4) && ids(&set) == [2, 3, 4, 1]);
+        assert!(set.reorder(3, 1) && ids(&set) == [2, 1, 3, 4]);
+        assert!(!set.reorder(1, 2) && ids(&set) == [2, 1, 3, 4]);
+    }
+
+    #[test]
+    fn reorder_should_keep_the_active_tab_when_it_moves() {
+        let mut set = set(&[1, 2, 3], 1);
+        set.reorder(1, 0);
+        assert_eq!(set.active().map(Tab::id), Some(2));
+    }
+
+    #[test]
+    fn reorder_should_keep_the_active_tab_when_one_moves_past_it_from_before() {
+        let mut set = set(&[1, 2, 3], 1);
+        set.reorder(0, 3);
+        assert_eq!(set.active().map(Tab::id), Some(2));
+    }
+
+    #[test]
+    fn reorder_should_keep_the_active_tab_when_one_moves_past_it_from_after() {
+        let mut set = set(&[1, 2, 3], 1);
+        set.reorder(2, 0);
+        assert_eq!(set.active().map(Tab::id), Some(2));
+    }
+
+    #[test]
+    fn reorder_should_leave_the_preview_and_history_alone() {
+        let mut set = set(&[1, 2, 3], 0);
+        set.activate(2);
+        set.preview = Some(2);
+        set.reorder(1, 0);
+        assert_eq!(set.preview, Some(2));
+        assert_eq!(set.history.back(), Some(1));
+        assert!(!set.history.can_go_back());
     }
 }

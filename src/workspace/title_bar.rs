@@ -179,6 +179,9 @@ impl Workspace {
         let previewing = self
             .set()
             .is_some_and(|set| set.preview.is_some() && set.preview == set.active().map(Tab::id));
+        let (can_left, can_right) = self.set().map_or((false, false), |set| {
+            (set.active > 0, set.active + 1 < set.tabs.len())
+        });
         let no_worktree = self.current.is_none();
         let files_open = self.files_open && !no_worktree;
         let theme = cx.theme();
@@ -239,6 +242,18 @@ impl Workspace {
                                                 IconName::Pin,
                                                 Box::new(KeepTabOpen),
                                                 !previewing,
+                                            )
+                                            .menu_with_icon_and_disabled(
+                                                "Move tab left",
+                                                IconName::MoveLeft,
+                                                Box::new(MoveTabLeft),
+                                                !can_left,
+                                            )
+                                            .menu_with_icon_and_disabled(
+                                                "Move tab right",
+                                                IconName::MoveRight,
+                                                Box::new(MoveTabRight),
+                                                !can_right,
                                             )
                                             .menu_with_icon(
                                                 "Close pane",
