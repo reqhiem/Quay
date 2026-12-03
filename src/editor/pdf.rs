@@ -596,13 +596,14 @@ fn limit((memory, cpu): (u64, u64)) -> rustix::io::Result<()> {
     use rustix::process::{
         DumpableBehavior, Resource, getrlimit, set_dumpable_behavior, setrlimit,
     };
+    // Before going non-dumpable, which makes `/proc/self` root's and this write fail.
+    let _ = fs::write("/proc/self/oom_score_adj", "1000");
     set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
     for (resource, cap) in [(Resource::As, memory), (Resource::Cpu, cpu)] {
         let mut limit = getrlimit(resource);
         limit.current = Some(limit.maximum.map_or(cap, |max| max.min(cap)));
         setrlimit(resource, limit)?;
     }
-    let _ = fs::write("/proc/self/oom_score_adj", "1000");
     Ok(())
 }
 
