@@ -693,27 +693,66 @@ fn pages(doc: &Doc) -> Option<usize> {
 
 #[test]
 fn open_should_show_every_page() {
-    assert_eq!(pages(&pdf::open(pdf(3).into(), "")), Some(3));
+    assert_eq!(pages(&open(pdf(3), "")), Some(3));
 }
 
 #[test]
 fn open_should_ask_for_a_password_and_flag_a_wrong_one() {
-    let locked = |password| match pdf::open(LOCKED.to_vec().into(), password) {
+    let locked = |password| match open(LOCKED.to_vec(), password) {
         Doc::Locked { wrong, .. } => Some(wrong),
         _ => None,
     };
     assert_eq!(locked(""), Some(false));
     assert_eq!(locked("nope"), Some(true));
-    assert_eq!(pages(&pdf::open(LOCKED.to_vec().into(), "secret")), Some(1));
+    assert_eq!(pages(&open(LOCKED.to_vec(), "secret")), Some(1));
 }
 
 #[test]
 fn open_should_fail_on_garbage_and_on_no_pages() {
-    assert!(matches!(
-        pdf::open(b"not a pdf".to_vec().into(), ""),
-        Doc::Failed(_)
-    ));
-    assert!(matches!(pdf::open(pdf(0).into(), ""), Doc::Failed(_)));
+    assert!(matches!(open(b"not a pdf".to_vec(), ""), Doc::Failed(_)));
+    assert!(matches!(open(pdf(0), ""), Doc::Failed(_)));
+}
+
+/// The PDF worker, when a test runs this binary as one; otherwise it passes at once.
+#[test]
+fn pdf_worker() {
+    if std::env::var_os("QUAY_PDF_WORKER").is_some() {
+        pdf::serve();
+    }
+}
+
+#[test]
+fn dropping_a_worker_should_kill_and_reap_it() {
+    let child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let proc = format!("/proc/{}", child.id());
+    drop(pdf::Worker(child));
+    assert!(!Path::new(&proc).exists());
+}
+
+fn open(data: Vec<u8>, password: &str) -> Doc {
+    block_on(pdf::open(data.into(), password.into(), pdf::LIMITS))
+}
+
+/// Runs `future` to its end on this thread.
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::sync::Arc::new(Unpark(std::thread::current())).into();
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut context) {
+            return out;
+        }
+        std::thread::park();
+    }
 }
 
 #[test]
@@ -743,33 +782,34 @@ fn read_should_refuse_a_pdf_over_the_cap_before_reading_it() {
         .unwrap()
         .set_len(pdf::MAX_PDF_BYTES + 1)
         .unwrap();
-    let (len, doc) = pdf::read(&path, "");
+    let (len, read) = pdf::read(&path);
     std::fs::remove_dir_all(dir).unwrap();
     assert_eq!(len, Some(pdf::MAX_PDF_BYTES + 1));
-    assert!(matches!(doc, Doc::TooLarge(_)));
+    assert!(matches!(read, Err(Doc::TooLarge(_))));
 }
 
 #[test]
-fn fetched_should_open_the_copy_and_keep_it_for_the_system_viewer() {
+fn fetched_should_read_the_copy_and_keep_it_for_the_system_viewer() {
     let dir = std::env::temp_dir().join(format!("quay-pdf-fetch-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (file, local) = (dir.join("a b.pdf"), dir.join("copy.pdf"));
     std::fs::write(&file, pdf(2)).unwrap();
 
     let (result, _) = fetch_locally(&file, &local, pdf::MAX_PDF_BYTES);
-    let (len, keep, doc) = pdf::fetched(result, &local, "");
-    assert_eq!((len, pages(&doc)), (Some(pdf(2).len() as u64), Some(2)));
+    let (len, keep, read) = pdf::fetched(result, &local);
+    let read = read.map(|data| data.as_ref().to_vec());
+    assert_eq!((len, read.ok()), (Some(pdf(2).len() as u64), Some(pdf(2))));
     assert!(keep && local.exists());
     drop(pdf::CacheCopy(local.clone()));
     assert!(!local.exists());
 
     let (result, _) = fetch_locally(&file, &local, 10);
-    let (_, keep, doc) = pdf::fetched(result, &local, "");
-    assert!(!keep && matches!(doc, Doc::TooLarge(_)));
+    let (_, keep, read) = pdf::fetched(result, &local);
+    assert!(!keep && matches!(read, Err(Doc::TooLarge(_))));
 
     // A fetch stopped midway deletes what it wrote.
     std::fs::write(&local, b"%PDF-1.").unwrap();
-    let (_, keep, _) = pdf::fetched(Err("stopped".into()), &local, "");
+    let (_, keep, _) = pdf::fetched(Err("stopped".into()), &local);
     let gone = !local.exists();
     std::fs::remove_dir_all(dir).unwrap();
     assert!(!keep && gone);
@@ -859,12 +899,35 @@ fn open_pdf(
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("a.pdf");
     std::fs::write(&path, bytes).unwrap();
+    // The workers answer from threads of their own.
+    cx.executor().allow_parking();
     let (window, view) = open_file(&path, cx);
+    settle(&view, cx);
     // Lays the pages out in the pane, so they have a size to scroll in.
     cx.update_window(window, |_, window, _| window.refresh())
         .unwrap();
     cx.run_until_parked();
     (dir, window, view)
+}
+
+/// Runs the app until the PDF's load and unlock end: their workers answer from processes of
+/// their own, which `run_until_parked` doesn't wait for.
+fn settle(view: &gpui_kit::Entity<FileView>, cx: &mut TestAppContext) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        let busy = view.read_with(cx, |view, _| {
+            !view._load.is_ready() || view.document().is_some_and(|doc| !doc._unlock.is_ready())
+        });
+        if !busy {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a PDF worker never answered"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 fn page(view: &gpui_kit::Entity<FileView>, cx: &mut TestAppContext) -> Option<usize> {
@@ -922,7 +985,7 @@ fn check_disk_should_reload_a_pdf_at_the_same_page(cx: &mut TestAppContext) {
         view.update(cx, |view, cx| view.check_disk(window, cx))
     })
     .unwrap();
-    cx.run_until_parked();
+    settle(&view, cx);
     let shown = view.read_with(cx, |view, _| {
         let doc = view.document().unwrap();
         (doc.layout().map(|layout| layout.len()), doc.page)
@@ -979,7 +1042,7 @@ fn unlock_should_leave_bytes_a_reload_replaced(cx: &mut TestAppContext) {
         })
     })
     .unwrap();
-    cx.run_until_parked();
+    settle(&view, cx);
     let locked = view.read_with(cx, |view, _| {
         matches!(view.document().unwrap().state, Doc::Locked { .. })
     });
@@ -1008,7 +1071,7 @@ fn unlock_should_flag_a_wrong_password_then_open_with_the_right_one(cx: &mut Tes
             view.update(cx, |view, cx| view.unlock(window, cx));
         })
         .unwrap();
-        cx.run_until_parked();
+        settle(&view, cx);
         view.read_with(cx, |view, _| match &view.document().unwrap().state {
             Doc::Locked { wrong, .. } => Some(*wrong),
             _ => None,

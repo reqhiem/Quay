@@ -38,6 +38,12 @@ use workspace::Workspace;
 const APP_ID: &str = "io.github.reqhiem.Quay";
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == editor::PDF_WORKER)
+    {
+        editor::serve_pdf();
+    }
     // The launcher's startup id is spent on Quay; a program Quay opens must not reuse it.
     // SAFETY: no other thread runs yet.
     unsafe { std::env::remove_var("DESKTOP_STARTUP_ID") };
