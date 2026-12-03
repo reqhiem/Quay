@@ -18,6 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::clipboard_image::{self, Pasted};
+use crate::drag;
 use crate::path_drop::path_text;
 use crate::project::Host;
 pub(crate) use emulator::Emulator;
@@ -126,7 +127,7 @@ impl TerminalView {
         let view = cx.weak_entity();
         let focused = focus.clone();
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
-            if !focused.is_focused(window) {
+            if !focused.is_focused(window) || drag::ends_drag(&event.keystroke, cx) {
                 return;
             }
             if view
@@ -365,10 +366,11 @@ impl TerminalView {
     }
 
     fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let dragged = cx.has_active_drag() || drag::cancelled(cx);
         if event.button == MouseButton::Left
             && let Some(url) = self.pending_link.take()
         {
-            if !cx.has_active_drag()
+            if !dragged
                 && self
                     .grid_cell_at(event.position)
                     .and_then(|point| link_at(&self.emulator.term, point))
@@ -378,7 +380,7 @@ impl TerminalView {
             }
             return;
         }
-        if !cx.has_active_drag()
+        if !dragged
             && self.reports_mouse(&event.modifiers)
             && let Some(button) = button_code(event.button)
         {
@@ -399,7 +401,7 @@ impl TerminalView {
     }
 
     fn drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if cx.has_active_drag() {
+        if cx.has_active_drag() || (event.pressed_button.is_some() && drag::cancelled(cx)) {
             return;
         }
         self.update_hover(event.position, &event.modifiers, cx);
