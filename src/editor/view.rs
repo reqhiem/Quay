@@ -202,6 +202,9 @@ impl Focusable for FileView {
 
 impl Render for FileView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.pdf_wanted) {
+            self.load_pdf(window, cx);
+        }
         self.render_pages(window, cx);
         self.sync_page_field(window, cx);
         let muted = cx.theme().muted_foreground;
