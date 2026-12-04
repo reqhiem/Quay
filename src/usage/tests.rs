@@ -158,6 +158,36 @@ fn refresh_should_count_teammates_of_the_leads_and_worktree_folders_only() {
 }
 
 #[test]
+fn refresh_should_check_an_unjudged_log_again_only_once_it_grows() {
+    let projects = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
+    let dir = projects.join("-w");
+    fs::create_dir_all(&dir).unwrap();
+    let lead = session_id();
+    let user = user_row(&format!("session-{}", &lead[..8]));
+    let lead = dir.join(format!("{lead}.jsonl"));
+    fs::write(&lead, claude_row("lead", 99_000, 1) + "\n").unwrap();
+    let mut tracker = claude_tracker(lead);
+    let padded =
+        |n: usize| format!(r#"{{"type":"agent-setting","pad":"{}"}}"#, "x".repeat(n)) + "\n";
+    let setting = padded(user.len() - padded(0).len());
+    let (one, gone) = (dir.join("one.jsonl"), dir.join("gone.jsonl"));
+    fs::write(&one, &setting).unwrap();
+    fs::write(&gone, &setting).unwrap();
+    tracker.refresh();
+    fs::remove_file(gone).unwrap();
+    fs::write(&one, &user).unwrap();
+    let same_size = tracker.refresh().map(|usage| usage.tokens);
+    let pending = tracker.team.pending.len();
+    fs::write(&one, user + &claude_row("one", 10, 1) + "\n").unwrap();
+    let grown = tracker.refresh().map(|usage| usage.tokens);
+    fs::remove_dir_all(projects).unwrap();
+    assert_eq!(
+        (same_size, pending, grown),
+        (None, 1, Some(100_001 + 1_011))
+    );
+}
+
+#[test]
 fn refresh_should_count_subagents_once_and_pick_up_new_ones() {
     let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
     let id = session_id();

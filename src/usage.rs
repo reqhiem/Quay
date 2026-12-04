@@ -90,8 +90,9 @@ pub struct Tracker {
 struct Team {
     /// Each teammate's log with its offset.
     logs: Vec<(PathBuf, u64)>,
-    /// Logs whose first user row isn't written yet; `judged` are the rest.
-    pending: Vec<PathBuf>,
+    /// Logs whose first user row isn't written yet, with their size when last checked; `judged`
+    /// are the rest.
+    pending: Vec<(PathBuf, Option<u64>)>,
     judged: HashSet<PathBuf>,
     /// The lead's folder and its worktrees' with their mtimes when last listed, and the
     /// projects folder's.
@@ -284,23 +285,32 @@ impl Tracker {
                 if path.extension().is_some_and(|e| e == "jsonl")
                     && path != *file
                     && !team.judged.contains(&path)
-                    && !team.pending.contains(&path)
+                    && !team.pending.iter().any(|(pending, _)| *pending == path)
                 {
-                    team.pending.push(path);
+                    team.pending.push((path, None));
                 }
             }
         }
         let name = format!("session-{}", id.get(..8).unwrap_or(id));
         let followed = team.logs.len();
-        team.pending.retain(|path| {
-            let Some(member) = team_of(path, &name) else {
-                return true;
+        team.pending.retain_mut(|(path, size)| {
+            let Ok(len) = fs::metadata(&path).map(|m| m.len()) else {
+                return false;
             };
-            if member {
-                team.logs.push((path.clone(), 0));
+            if size.replace(len) == Some(len) {
+                return true;
             }
-            team.judged.insert(path.clone());
-            false
+            match team_of(path, &name) {
+                Err(_) => false,
+                Ok(None) => true,
+                Ok(Some(member)) => {
+                    if member {
+                        team.logs.push((path.clone(), 0));
+                    }
+                    team.judged.insert(path.clone());
+                    false
+                }
+            }
         });
         if team.logs.len() > followed {
             self.subagent_dirs.clear();
@@ -536,16 +546,16 @@ fn is_rollout_of(path: &Path, cwd: &[PathBuf]) -> Option<bool> {
 
 /// Whether the Claude log at `path` is a teammate of `team`, judged by its first user row;
 /// `None` until that row is written.
-fn team_of(path: &Path, team: &str) -> Option<bool> {
-    for line in BufReader::new(File::open(path).ok()?).lines() {
-        let Ok(row) = serde_json::from_str::<Value>(&line.ok()?) else {
+fn team_of(path: &Path, team: &str) -> std::io::Result<Option<bool>> {
+    for line in BufReader::new(File::open(path)?).lines() {
+        let Ok(row) = serde_json::from_str::<Value>(&line?) else {
             continue;
         };
         if row["type"] == "user" {
-            return Some(row["teamName"] == team);
+            return Ok(Some(row["teamName"] == team));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Whether a folder's mtime will change with its next file: one created in the same timestamp
