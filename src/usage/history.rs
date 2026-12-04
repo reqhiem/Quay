@@ -411,6 +411,27 @@ mod tests {
     }
 
     #[test]
+    fn a_teammates_record_should_name_its_lead() {
+        let team = Source {
+            agent: Agent::ClaudeTeams,
+            team: Some("lead".into()),
+            ..source()
+        };
+        let requests = [
+            request("lead", "2026-12-03T10:00:00Z", 1),
+            request("mate", "2026-12-03T10:00:00Z", 1),
+        ];
+        let teams: Vec<_> = records(&team, &requests, None, &Utc)
+            .into_iter()
+            .map(|record| (record.session, record.source.team))
+            .collect();
+        assert_eq!(
+            teams,
+            [("lead".into(), None), ("mate".into(), Some("lead".into()))]
+        );
+    }
+
+    #[test]
     fn days_should_price_each_request_and_mark_an_unpriced_model() {
         let mut unknown = request("s", "2026-12-15T12:00:00Z", 1_000_000);
         unknown.model = "codex-auto-review".into();
