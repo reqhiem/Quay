@@ -140,7 +140,9 @@ impl Workspace {
         let sleep = cx.subscribe_in(
             &sidebar,
             window,
-            |this, _, event: &SleepFolder, window, cx| this.sleep(event.0.clone(), window, cx),
+            |this, _, event: &SleepFolder, window, cx| {
+                this.sleep(event.worktree.clone(), &event.name, window, cx)
+            },
         );
         let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.file.clone(), event.keep, window, cx)

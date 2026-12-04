@@ -9,8 +9,11 @@ use crate::project::{Host, Location, Selection, Worktree};
 /// A location whose worktrees can't be listed is selectable as its own worktree.
 pub struct WorktreeSelected(pub Option<Location>);
 
-/// Asks the workspace to put a worktree to sleep.
-pub struct SleepFolder(pub Location);
+/// Asks the workspace to put a worktree to sleep; `name` is its card's, for the confirmations.
+pub struct SleepFolder {
+    pub worktree: Location,
+    pub name: String,
+}
 
 /// What runs in one worktree, as the workspace last reported it.
 #[derive(Clone, Default, PartialEq)]

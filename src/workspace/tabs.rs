@@ -745,6 +745,7 @@ impl Workspace {
     pub(super) fn sleep(
         &mut self,
         worktree: Location,
+        name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -752,29 +753,45 @@ impl Workspace {
             return;
         };
         let dirty = dialogs::dirty(set.tabs.iter(), cx);
+        let stop = format!("Sleeping {name} stops");
         if dirty.is_empty() {
-            return self.sleep_teams(worktree, window, cx);
+            return self.sleep_teams(worktree, stop, window, cx);
         }
+        let note = format!(
+            "Sleeping {name} closes them. Your changes will be lost if you don't save them."
+        );
         let workspace = cx.weak_entity();
-        dialogs::save_all_then(dirty, window, cx, move |window, cx| {
+        dialogs::save_all_then(dirty, note, window, cx, move |window, cx| {
             workspace
                 .update(cx, |this, cx| {
-                    this.sleep_teams(worktree.clone(), window, cx)
+                    this.sleep_teams(worktree.clone(), stop.clone(), window, cx)
                 })
                 .ok();
         });
     }
 
-    fn sleep_teams(&mut self, worktree: Location, window: &mut Window, cx: &mut Context<Self>) {
-        let teammates = self.sets.get(&worktree).map_or(0, |set| {
-            set.tabs
-                .iter()
-                .filter_map(Tab::panes)
-                .flat_map(|tab| tab.panes.values())
-                .map(|pane| pane.teammates(cx))
-                .sum()
-        });
-        self.end_team_then(teammates, window, cx, move |this, _, cx| {
+    /// `stop` begins the confirmation's sentence.
+    fn sleep_teams(
+        &mut self,
+        worktree: Location,
+        stop: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let teams = self
+            .sets
+            .get(&worktree)
+            .map_or_else(Vec::new, |set| dialogs::teams(set.tabs.iter(), cx));
+        let teammates: usize = teams.iter().sum();
+        let lead = match teams.len() {
+            1 => "The lead resumes",
+            _ => "The leads resume",
+        };
+        let body = format!(
+            "{stop} {}. {lead} without them when it wakes.",
+            dialogs::teammates_phrase(teammates)
+        );
+        self.end_teams_then(teams.len(), body, window, cx, move |this, _, cx| {
             this.sleep_now(&worktree, cx)
         });
     }

@@ -571,7 +571,10 @@ impl ProjectsSidebar {
         let selected = self.selected.as_ref() == Some(&key);
         let select = folder.selectable.then(|| key.clone());
         let (click_key, menu_key, opened) = (key.clone(), key.clone(), loc.clone());
-        let sleep = (tabs > 0).then(|| key.clone());
+        let sleep = (tabs > 0).then(|| SleepFolder {
+            worktree: key.clone(),
+            name: name.clone(),
+        });
         let sidebar = cx.entity().downgrade();
         let plain = matches!(&state.worktrees, Load::Loaded(list) if list.is_empty());
         let loading = matches!(state.worktrees, Load::Loading | Load::Unopened);
@@ -579,7 +582,10 @@ impl ProjectsSidebar {
             (loc.clone(), folder.remove_location, folder.remove_worktree);
         card(id.clone(), selected, cx)
             .role(Role::Button)
-            .aria_label(name.clone())
+            .aria_label(match asleep {
+                0 => name.clone(),
+                n => format!("{name}, {} asleep", tabs_phrase(n)),
+            })
             .when(editor.is_none(), |card| {
                 card.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.click_count() >= 2 {
@@ -667,14 +673,22 @@ impl ProjectsSidebar {
                         .disabled(loading),
                     );
                 }
-                if let Some(key) = &sleep {
-                    let key = key.clone();
-                    menu = menu.item(menu_item(
+                if let Some(sleep) = &sleep {
+                    let (worktree, name) = (sleep.worktree.clone(), sleep.name.clone());
+                    menu = menu.separator().item(menu_item(
                         "Sleep",
                         IconName::Moon,
                         &sidebar,
-                        move |_, _, cx| cx.emit(SleepFolder(key.clone())),
+                        move |_, _, cx| {
+                            cx.emit(SleepFolder {
+                                worktree: worktree.clone(),
+                                name: name.clone(),
+                            })
+                        },
                     ));
+                }
+                if remove_location || remove_worktree.is_some() {
+                    menu = menu.separator();
                 }
                 if remove_location {
                     let location = location.clone();
@@ -766,7 +780,7 @@ fn host_tooltip(dest: &str, target: Option<&str>, status: Option<&HostStatus>, c
 
 /// Saved tabs of a sleeping folder: a moon, not the terminal, so it reads as asleep.
 fn asleep_count(id: &str, asleep: usize, color: Rgba) -> Stateful<Div> {
-    let tip = SharedString::from(format!("{} asleep · Click to wake", tabs_phrase(asleep)));
+    let tip = SharedString::from(format!("{} asleep · click to wake", tabs_phrase(asleep)));
     h_flex()
         .id(ElementId::from(format!("asleep:{id}")))
         .gap_1()
