@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::Usage;
+use super::{Request, Tokens, Usage};
 
 pub(super) enum Log {
     Claude(Claude),
@@ -22,35 +22,48 @@ impl Log {
 
     pub(super) fn next_session(&mut self) {
         if let Log::Codex(log) = self {
-            log.earlier += std::mem::take(&mut log.tokens);
+            log.start = log.requests.len();
+            log.total = Value::Null;
+        }
+    }
+
+    /// Forgets what the current log added, to read it again; Claude requests are counted once
+    /// anyway.
+    pub(super) fn rewind(&mut self) {
+        if let Log::Codex(log) = self {
+            log.requests.truncate(log.start);
+            log.total = Value::Null;
         }
     }
 
     pub(super) fn usage(&self) -> Usage {
-        match self {
-            Log::Claude(log) => Usage {
-                tokens: log.tokens,
-                context: log
-                    .context
-                    .as_ref()
-                    .map(|(prompt, model)| *prompt as f32 / claude_window(model, *prompt) as f32),
-            },
-            Log::Codex(log) => Usage {
-                tokens: log.earlier + log.tokens,
-                context: log.context,
-            },
+        let (requests, context) = match self {
+            Log::Claude(log) => (
+                &log.requests,
+                log.context.map(|i| {
+                    let request = &log.requests[i];
+                    let prompt = request.tokens.prompt();
+                    prompt as f32 / claude_window(&request.model, prompt) as f32
+                }),
+            ),
+            Log::Codex(log) => (&log.requests, log.context),
+        };
+        Usage {
+            tokens: requests.iter().map(|r| r.tokens.total()).sum(),
+            context,
+            requests: requests.clone(),
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct Claude {
-    /// Tokens per request. A request logs a row per content block, each with its usage; the
-    /// last row wins. Kept across sessions, so a resumed one isn't counted twice.
-    pub(super) requests: HashMap<String, u64>,
-    pub(super) tokens: u64,
-    /// The last main-thread request's prompt size, and its model.
-    pub(super) context: Option<(u64, String)>,
+    /// Where each request is in `requests`. A request logs a row per content block, each with
+    /// its usage; the last row wins. Kept across sessions, so a resumed one isn't counted twice.
+    ids: HashMap<String, usize>,
+    requests: Vec<Request>,
+    /// The last main-thread request.
+    context: Option<usize>,
 }
 
 impl Claude {
@@ -60,21 +73,38 @@ impl Claude {
         }
         let message = &row["message"];
         let usage = &message["usage"];
-        let n = |key: &str| usage[key].as_u64().unwrap_or(0);
-        let prompt =
-            n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-        let total = prompt + n("output_tokens");
+        let n = |value: &Value| value.as_u64().unwrap_or(0);
+        let cache_write = n(&usage["cache_creation_input_tokens"]);
+        let tokens = Tokens {
+            input: n(&usage["input_tokens"]),
+            output: n(&usage["output_tokens"]),
+            cache_read: n(&usage["cache_read_input_tokens"]),
+            cache_write,
+            cache_write_1h: n(&usage["cache_creation"]["ephemeral_1h_input_tokens"])
+                .min(cache_write),
+        };
         let Some(id) = row["requestId"].as_str().or(message["id"].as_str()) else {
             return;
         };
-        if total == 0 {
+        if tokens.total() == 0 {
             return;
         }
-        let counted = self.requests.insert(id.to_owned(), total).unwrap_or(0);
-        self.tokens = self.tokens - counted + total;
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let request = Request {
+            session: text(&row["sessionId"]),
+            model: text(&message["model"]),
+            at: text(&row["timestamp"]),
+            tokens,
+        };
+        let next = self.requests.len();
+        let i = *self.ids.entry(id.to_owned()).or_insert(next);
+        if i == next {
+            self.requests.push(request);
+        } else {
+            self.requests[i] = request;
+        }
         if row["isSidechain"] != true {
-            let model = message["model"].as_str().unwrap_or_default().to_owned();
-            self.context = Some((prompt, model));
+            self.context = Some(i);
         }
     }
 }
@@ -100,27 +130,73 @@ pub(super) fn claude_window(model: &str, prompt: u64) -> u64 {
 
 #[derive(Default)]
 pub(super) struct Codex {
-    /// Tokens of the pane's earlier sessions (`/new`).
-    pub(super) earlier: u64,
-    pub(super) tokens: u64,
-    pub(super) context: Option<f32>,
+    /// From the rollout's `session_meta` and latest `turn_context`.
+    session: String,
+    model: String,
+    /// The last event's running totals; an event repeating them is skipped.
+    total: Value,
+    /// Where the current rollout's requests start.
+    start: usize,
+    requests: Vec<Request>,
+    context: Option<f32>,
 }
 
 impl Codex {
-    /// `token_count` events carry running totals; one without `info` changes nothing.
     pub(super) fn feed(&mut self, row: &Value) {
         let payload = &row["payload"];
-        let info = &payload["info"];
-        if row["type"] != "event_msg" || payload["type"] != "token_count" || info.is_null() {
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        match row["type"].as_str() {
+            Some("session_meta") => self.session = text(&payload["id"]).unwrap_or_default(),
+            Some("turn_context") => {
+                if let Some(model) = text(&payload["model"]) {
+                    self.model = model;
+                }
+            }
+            Some("event_msg") if payload["type"] == "token_count" => {
+                self.count(
+                    &payload["info"],
+                    text(&row["timestamp"]).unwrap_or_default(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// `token_count` events carry the last call's tokens and running totals; one without `info`
+    /// changes nothing.
+    fn count(&mut self, info: &Value, at: String) {
+        if info.is_null() {
             return;
         }
-        if let Some(total) = info["total_token_usage"]["total_tokens"].as_u64() {
-            self.tokens = total;
-        }
-        let last = info["last_token_usage"]["total_tokens"].as_u64();
+        let last = &info["last_token_usage"];
         let window = info["model_context_window"].as_u64().filter(|&w| w > 0);
-        if let (Some(last), Some(window)) = (last, window) {
-            self.context = Some(last as f32 / window as f32);
+        if let (Some(tokens), Some(window)) = (last["total_tokens"].as_u64(), window) {
+            self.context = Some(tokens as f32 / window as f32);
         }
+        let total = &info["total_token_usage"];
+        if !total.is_null() && *total == self.total {
+            return;
+        }
+        self.total = total.clone();
+        self.requests.push(Request {
+            session: self.session.clone(),
+            model: self.model.clone(),
+            at,
+            tokens: codex_tokens(last),
+        });
+    }
+}
+
+/// Cached input is part of `input_tokens` and reasoning of `output_tokens`. Cache-written input
+/// is assumed part of `input_tokens` too, as `total_tokens` is input plus output.
+fn codex_tokens(usage: &Value) -> Tokens {
+    let n = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let (cache_read, cache_write) = (n("cached_input_tokens"), n("cache_write_input_tokens"));
+    Tokens {
+        input: n("input_tokens").saturating_sub(cache_read + cache_write),
+        output: n("output_tokens"),
+        cache_read,
+        cache_write,
+        cache_write_1h: 0,
     }
 }

@@ -258,7 +258,7 @@ impl Workspace {
                             .filter_map(Tab::panes_mut)
                             .find_map(|tab| tab.panes.get_mut(&id));
                         if let Some(pane) = pane
-                            && pane.usage != Some(usage)
+                            && pane.usage.as_ref() != Some(&usage)
                         {
                             pane.usage = Some(usage);
                             changed = true;
@@ -393,7 +393,7 @@ impl Workspace {
         let tokens = |panes: &HashMap<PaneId, Pane>| {
             panes
                 .values()
-                .filter_map(|pane| pane.usage.map(|u| u.tokens))
+                .filter_map(|pane| pane.usage.as_ref().map(|u| u.tokens))
                 .reduce(|a, b| a + b)
         };
         let all = self.all_tabs().filter_map(Tab::panes);
@@ -408,7 +408,7 @@ impl Workspace {
         };
         let tab = tab.panes();
         let here = tab.and_then(|tab| tokens(&tab.panes));
-        let context = tab.and_then(|tab| tab.panes.get(&tab.focused)?.usage?.context);
+        let context = tab.and_then(|tab| tab.panes.get(&tab.focused)?.usage.as_ref()?.context);
         let here = here.map_or_else(|| "—".into(), usage::short);
         let context = context.map_or_else(String::new, |c| format!(" · {:.0}%", c * 100.0));
         format!("{here}{context} · Σ {}", usage::short(total))

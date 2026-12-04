@@ -21,7 +21,61 @@ fn claude_should_count_each_request_once() {
         claude_row("req_2", 20, 7),
         claude_row("req_2", 20, 9),
     ];
-    assert_eq!(feed(&mut log, &rows).tokens, 1015 + 1029);
+    let usage = feed(&mut log, &rows);
+    assert_eq!((usage.tokens, usage.requests.len()), (1015 + 1029, 2));
+}
+
+#[test]
+fn claude_should_keep_each_kind_and_the_1h_cache_write() {
+    let mut log = Log::Claude(Claude::default());
+    let row = r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-12-03T10:00:00.000Z","requestId":"r","message":{"model":"claude-opus-5-5","usage":{"input_tokens":3,"output_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":40,"cache_creation":{"ephemeral_1h_input_tokens":30,"ephemeral_5m_input_tokens":10}}}}"#;
+    assert_eq!(
+        feed(&mut log, &[row.into()]).requests,
+        [Request {
+            session: "s1".into(),
+            model: "claude-opus-5-5".into(),
+            at: "2026-12-03T10:00:00.000Z".into(),
+            tokens: Tokens {
+                input: 3,
+                output: 5,
+                cache_read: 100,
+                cache_write: 40,
+                cache_write_1h: 30,
+            },
+        }]
+    );
+}
+
+#[test]
+fn refresh_should_return_none_while_no_new_row_is_complete() {
+    let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("log.jsonl");
+    let mut tracker = Tracker {
+        find: Find::Claude {
+            id: session_id(),
+            follows_clear: false,
+            listed: None,
+        },
+        started: SystemTime::now(),
+        file: Some(path.clone()),
+        offset: 0,
+        log: Log::Claude(Claude::default()),
+    };
+    let mut refresh = |body: String| {
+        fs::write(&path, body).unwrap();
+        tracker.refresh().map(|usage| usage.tokens)
+    };
+    let a = claude_row("a", 10, 5) + "\n";
+    let b = claude_row("b", 20, 5) + "\n";
+    let read = [
+        refresh(a.clone()),
+        refresh(a.clone()),
+        refresh(a.clone() + r#"{"type":"#),
+        refresh(a + &b),
+    ];
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(read, [Some(1_015), None, None, Some(1_015 + 1_025)]);
 }
 
 #[test]
@@ -60,38 +114,80 @@ fn claude_window_should_know_older_models() {
     assert_eq!(claude_window("claude-sonnet-5-5", 1_000), 1_000_000);
 }
 
+fn codex_count(input: u64, cached: u64, output: u64, total: u64) -> String {
+    format!(
+        r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":{total}}},"last_token_usage":{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output},"total_tokens":{}}},"model_context_window":200000}}}}}}"#,
+        input + output
+    )
+}
+
 #[test]
-fn codex_should_keep_the_last_token_count() {
+fn codex_should_keep_each_kind_with_its_session_and_model() {
     let mut log = Log::Codex(Codex::default());
-    let count = |total: u64, last: u64| {
-        format!(
-            r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":{total}}},"last_token_usage":{{"total_tokens":{last}}},"model_context_window":200000}}}}}}"#
-        )
-    };
     let rows = [
-        count(1_000, 500),
-        count(3_000, 50_000),
+        r#"{"type":"session_meta","payload":{"id":"s1"}}"#.into(),
+        r#"{"type":"turn_context","payload":{"model":"gpt-a"}}"#.into(),
+        r#"{"type":"event_msg","timestamp":"2026-12-03T10:00:00.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1050},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":100,"output_tokens":50,"reasoning_output_tokens":20,"total_tokens":1050}}}}"#.into(),
+    ];
+    assert_eq!(
+        feed(&mut log, &rows).requests,
+        [Request {
+            session: "s1".into(),
+            model: "gpt-a".into(),
+            at: "2026-12-03T10:00:00.000Z".into(),
+            tokens: Tokens {
+                input: 300,
+                output: 50,
+                cache_read: 600,
+                cache_write: 100,
+                cache_write_1h: 0,
+            },
+        }]
+    );
+}
+
+#[test]
+fn codex_should_add_up_last_token_usage_and_skip_repeats() {
+    let mut log = Log::Codex(Codex::default());
+    let rows = [
+        codex_count(400, 0, 100, 500),
+        codex_count(40_000, 30_000, 10_000, 50_500),
+        codex_count(40_000, 30_000, 10_000, 50_500),
         r#"{"type":"event_msg","payload":{"type":"token_count","info":null}}"#.into(),
         r#"{"type":"response_item","payload":{"type":"message"}}"#.into(),
     ];
     let usage = feed(&mut log, &rows);
     assert_eq!(
-        usage,
-        Usage {
-            tokens: 3_000,
-            context: Some(0.25)
-        }
+        (usage.tokens, usage.requests.len(), usage.context),
+        (50_500, 2, Some(0.25))
     );
 }
 
 #[test]
 fn codex_should_add_up_earlier_sessions() {
-    let mut log = Log::Codex(Codex {
-        tokens: 400,
-        ..Codex::default()
-    });
+    let mut log = Log::Codex(Codex::default());
+    feed(&mut log, &[codex_count(300, 0, 100, 400)]);
     log.next_session();
-    assert_eq!(log.usage().tokens, 400);
+    assert_eq!(feed(&mut log, &[codex_count(300, 0, 100, 400)]).tokens, 800);
+}
+
+#[test]
+fn codex_should_count_a_rewritten_log_once() {
+    let mut log = Log::Codex(Codex::default());
+    feed(&mut log, &[codex_count(300, 0, 100, 400)]);
+    log.next_session();
+    let rows = [codex_count(500, 0, 100, 600)];
+    feed(&mut log, &rows);
+    log.rewind();
+    assert_eq!(feed(&mut log, &rows).tokens, 1_000);
+}
+
+#[test]
+fn codex_should_count_events_without_totals() {
+    let mut log = Log::Codex(Codex::default());
+    let row =
+        codex_count(300, 0, 100, 400).replace(r#""total_token_usage":{"total_tokens":400},"#, "");
+    assert_eq!(feed(&mut log, &[row.clone(), row]).tokens, 800);
 }
 
 #[test]

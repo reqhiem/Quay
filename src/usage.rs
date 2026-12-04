@@ -15,12 +15,47 @@ use crate::agent::Agent;
 use crate::new_tab::Launch;
 use crate::project::Host;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
     /// Every token sent and received, cache reads included.
     pub tokens: u64,
     /// The share of the model's context window the last request filled.
     pub context: Option<f32>,
+    /// Each counted request, in the order first logged.
+    pub requests: Vec<Request>,
+}
+
+/// A Claude request or a Codex model call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    /// The session of the log it came from; a Claude subagent's is its parent's.
+    pub session: String,
+    pub model: String,
+    /// The row's RFC 3339 `timestamp`.
+    pub at: String,
+    pub tokens: Tokens,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tokens {
+    /// Input neither read from nor written to the cache.
+    pub input: u64,
+    /// Reasoning included.
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// The part of `cache_write` cached for 1 hour rather than 5 minutes.
+    pub cache_write_1h: u64,
+}
+
+impl Tokens {
+    pub fn prompt(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    pub fn total(&self) -> u64 {
+        self.prompt() + self.output
+    }
 }
 
 /// `45k`, `4.5k`, `1.2M`.
@@ -145,20 +180,25 @@ impl Tracker {
         }
     }
 
-    /// Reads what the agent logged since the last call; `None` until its log turns up.
+    /// Reads what the agent logged since the last call; `None` until its log turns up and while
+    /// nothing changed.
     pub fn refresh(&mut self) -> Option<Usage> {
+        let mut changed = false;
         if let Some(file) = self.locate() {
             self.file = Some(file);
             self.offset = 0;
             self.log.next_session();
+            changed = true;
         }
         let file = self.file.as_ref()?;
         let read = (|| {
             let mut f = File::open(file)?;
             let len = f.metadata()?.len();
-            // Rewritten in place: read it again; Claude requests are counted once anyway.
+            // Rewritten in place: read it again.
             if len < self.offset {
                 self.offset = 0;
+                self.log.rewind();
+                changed = true;
             }
             let mut buf = Vec::new();
             f.seek(SeekFrom::Start(self.offset))?;
@@ -171,8 +211,9 @@ impl Tracker {
                 .lines()
                 .for_each(|line| self.log.feed(line));
             self.offset += done.len() as u64;
+            changed |= !done.is_empty();
         }
-        Some(self.log.usage())
+        changed.then(|| self.log.usage())
     }
 
     /// A log to switch to, if the session moved on to a new one.
