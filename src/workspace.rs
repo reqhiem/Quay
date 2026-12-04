@@ -29,7 +29,7 @@ use crate::new_tab::{self, Launch};
 use crate::ports::{HostAnswered, PortsSummary};
 use crate::project::{self, Host, Location};
 use crate::quota::QuotaSummary;
-use crate::sidebar::{ProjectsSidebar, SleepFolder, WorktreeSelected, WorktreeStatus};
+use crate::sidebar::{Disconnect, ProjectsSidebar, SleepFolder, WorktreeSelected, WorktreeStatus};
 use crate::teams::{self, Status, TeamsView};
 use crate::terminal::{TerminalEvent, TerminalView};
 use crate::usage::{self, Tracker, Usage};
@@ -141,7 +141,17 @@ impl Workspace {
             &sidebar,
             window,
             |this, _, event: &SleepFolder, window, cx| {
-                this.sleep(event.worktree.clone(), &event.name, window, cx)
+                let doing = format!("Sleeping {}", event.name);
+                this.sleep(vec![event.worktree.clone()], doing, None, window, cx)
+            },
+        );
+        let disconnect = cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event: &Disconnect, window, cx| {
+                let doing = format!("Disconnecting {}", event.name);
+                let location = Some(event.location.clone());
+                this.sleep(event.worktrees.clone(), doing, location, window, cx)
             },
         );
         let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
@@ -192,7 +202,9 @@ impl Workspace {
             quota_window: None,
             dragging: None,
             _usage: Self::watch_usage(cx),
-            _subscriptions: vec![refresh, select, sleep, open, diff, file_op, quit, answered],
+            _subscriptions: vec![
+                refresh, select, sleep, disconnect, open, diff, file_op, quit, answered,
+            ],
         };
         this.sweep(&Host::Local);
         // Worktrees asleep since the last run show so even when nothing is selected.

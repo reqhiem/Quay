@@ -592,3 +592,11 @@ fn a_listing_should_not_select_after_the_runs_first_selection() {
     // The selected folder went to sleep: a retry or a host coming back must not wake another.
     assert!(!listing_selects(true, None, None, false));
 }
+
+#[test]
+fn a_listing_should_be_dropped_when_its_location_disconnected_meanwhile() {
+    let mut state = on("box", "/repo", Load::Loading);
+    state.disconnect();
+    let taken = state.listed(&Ok(vec![worktree("/repo")]), false);
+    assert!(!taken && matches!(state.worktrees, Load::Unopened));
+}
