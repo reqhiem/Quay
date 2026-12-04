@@ -248,6 +248,18 @@ impl ProjectsSidebar {
             .find(|w| w.path == key.path)
     }
 
+    /// The name of the project that lists worktree `key`.
+    pub fn project_name(&self, key: &Location) -> Option<&str> {
+        let lists = |l: &LocationState| {
+            l.location.host == key.host
+                && (l.location.path == key.path || l.known.iter().any(|w| w.path == key.path))
+        };
+        self.projects
+            .iter()
+            .find(|p| p.locations.iter().any(lists))
+            .map(|p| p.name.as_str())
+    }
+
     /// Holds focus on the sidebar when a closing form had it, or shortcuts go dead once the
     /// form's input is gone. A form that finishes in the background must not take focus
     /// from wherever the user went meanwhile.

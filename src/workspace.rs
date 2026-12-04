@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -32,7 +32,7 @@ use crate::quota::QuotaSummary;
 use crate::sidebar::{Disconnect, ProjectsSidebar, SleepFolder, WorktreeSelected, WorktreeStatus};
 use crate::teams::{self, Status, TeamsView};
 use crate::terminal::{TerminalEvent, TerminalView};
-use crate::usage::{self, Tracker, Usage};
+use crate::usage::{self, Request, Tracker, Usage, history};
 
 actions!(
     workspace,
@@ -118,6 +118,8 @@ pub struct Workspace {
     quota_window: Option<AnyWindowHandle>,
     /// The last tab drag's ghost; see [`Workspace::dragged`].
     dragging: Option<WeakEntity<title_bar::TabGhost>>,
+    /// Each pane's requests as last read, until written to the usage history.
+    unsaved: HashMap<PaneId, (history::Source, Vec<Request>)>,
     _usage: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -180,6 +182,7 @@ impl Workspace {
         });
         let quit = cx.on_app_quit(|this, cx| {
             this.save_tabs(cx);
+            this.save_usage();
             async {}
         });
         let mut this = Self {
@@ -201,6 +204,7 @@ impl Workspace {
             quota: cx.new(QuotaSummary::new),
             quota_window: None,
             dragging: None,
+            unsaved: HashMap::new(),
             _usage: Self::watch_usage(cx),
             _subscriptions: vec![
                 refresh, select, sleep, disconnect, open, diff, file_op, quit, answered,

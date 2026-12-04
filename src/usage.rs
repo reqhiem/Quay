@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::Agent;
@@ -36,7 +37,8 @@ pub struct Request {
     pub tokens: Tokens,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tokens {
     /// Input neither read from nor written to the cache.
     pub input: u64,
@@ -605,6 +607,7 @@ fn complete(buf: &[u8]) -> &[u8] {
 }
 mod log;
 use log::{Claude, Codex, Log};
+pub mod history;
 pub mod price;
 
 #[cfg(test)]

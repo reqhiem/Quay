@@ -223,12 +223,18 @@ impl Workspace {
         }
     }
 
-    /// Rereads the logs of live agent panes every 2 s, off the main thread.
+    /// Rereads the logs of live agent panes every 2 s, off the main thread, and writes what
+    /// changed to the usage history at most every 30 s.
     pub(super) fn watch_usage(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
+            let mut written = Instant::now();
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let Ok(trackers) = this.update(cx, |this, _| {
+                    if written.elapsed() >= Duration::from_secs(30) {
+                        this.save_usage();
+                        written = Instant::now();
+                    }
                     this.all_tabs()
                         .filter_map(Tab::panes)
                         .flat_map(|tab| &tab.panes)
@@ -251,7 +257,8 @@ impl Workspace {
                     })
                     .await;
                 let applied = this.update(cx, |this, cx| {
-                    let mut changed = false;
+                    let sidebar = this.sidebar.clone();
+                    let mut changed = Vec::new();
                     for (id, usage) in read {
                         let pane = this
                             .all_tabs_mut()
@@ -260,11 +267,13 @@ impl Workspace {
                         if let Some(pane) = pane
                             && pane.usage.as_ref() != Some(&usage)
                         {
+                            let source = usage_source(&pane.launch, sidebar.read(cx));
+                            changed.push((id, (source, usage.requests.clone())));
                             pane.usage = Some(usage);
-                            changed = true;
                         }
                     }
-                    if changed {
+                    if !changed.is_empty() {
+                        this.unsaved.extend(changed);
                         this.save_tabs(cx);
                         cx.notify();
                     }
@@ -274,6 +283,19 @@ impl Workspace {
                 }
             }
         })
+    }
+
+    /// Writes the usage read since the last write.
+    pub(super) fn save_usage(&mut self) {
+        if self.unsaved.is_empty() {
+            return;
+        }
+        let panes: Vec<_> = self.unsaved.drain().map(|(_, pane)| pane).collect();
+        if let Some(dir) = history::dir()
+            && let Err(err) = history::save(&dir, &panes)
+        {
+            eprintln!("quay: can't save usage: {err}");
+        }
     }
 
     /// An agent the user ended becomes a shell in the same place; anything else keeps the
@@ -313,6 +335,7 @@ impl Workspace {
             // Splits are always shells, so the agent that named the tab is gone.
             tab.agent = Agent::Shell;
         }
+        self.save_usage();
         // The new terminal takes focus itself; give it back unless the agent had it.
         if !had_focus {
             match focused {
@@ -335,6 +358,7 @@ impl Workspace {
         else {
             return;
         };
+        self.save_usage();
         let saved = old.tmux.is_some().then(|| old.saved());
         let pane = self.new_pane(id, old.launch, saved, window, cx);
         if let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) {
@@ -449,6 +473,20 @@ impl Workspace {
             .collect();
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_status(status, cx));
+    }
+}
+
+/// Where `launch` runs, for the usage history.
+fn usage_source(launch: &Launch, sidebar: &ProjectsSidebar) -> history::Source {
+    let location = &launch.location;
+    history::Source {
+        agent: launch.agent,
+        host: location.host.clone(),
+        project: sidebar
+            .project_name(location)
+            .map_or_else(|| location.folder_name(), str::to_owned),
+        worktree: launch.path.clone(),
+        team: None,
     }
 }
 

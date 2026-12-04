@@ -665,6 +665,7 @@ impl Workspace {
         {
             tab.panes.values().for_each(|pane| pane.end());
         }
+        self.save_usage();
         self.sync_sidebar(cx);
         self.save_tabs(cx);
         if self.current.as_ref() == Some(&key) {
@@ -732,6 +733,7 @@ impl Workspace {
         if let Some(pane) = tab.panes.remove(&closing) {
             pane.end();
         }
+        self.save_usage();
         self.sync_sidebar(cx);
         self.save_tabs(cx);
         if self.current.as_ref() == Some(&key) {
@@ -819,6 +821,7 @@ impl Workspace {
             .filter_map(Tab::panes)
             .flat_map(|tab| tab.panes.values())
             .for_each(Pane::end);
+        self.save_usage();
         if self.current.as_ref() == Some(worktree) {
             self.sidebar.update(cx, |sidebar, cx| sidebar.deselect(cx));
         }

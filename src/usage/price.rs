@@ -1,10 +1,6 @@
 //! What tokens would cost at API list prices, not what a subscription bills. USD per million
 //! tokens, taken on 2026-12-03 from <https://platform.claude.com/docs/en/about-claude/pricing>
 //! and the standard tier of <https://developers.openai.com/api/docs/pricing>.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "stored and shown by #186, #188, #189")
-)]
 
 use std::iter::Sum;
 
