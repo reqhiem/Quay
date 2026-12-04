@@ -109,6 +109,12 @@ fn remote_read_should_print_a_quoted_path_through_a_shell() {
         .output()
         .unwrap();
     assert_eq!(out.stdout, b"hi");
+    let out = std::process::Command::new("sh")
+        .args(["-c", &remote_read(Path::new("~/a b.txt"))])
+        .env("HOME", &dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"hi");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -37,7 +37,7 @@ pub(super) fn remote_read(path: &Path) -> String {
     format!(
         "head -c {} -- {}",
         MAX_BYTES + 1,
-        worktree::quote(&path.to_string_lossy())
+        worktree::remote_path(&path.to_string_lossy())
     )
 }
 
