@@ -17,8 +17,7 @@ pub enum Pasted {
     Image(Image),
 }
 
-/// What to paste from a clipboard item: text wins, since a copied table or page carries both
-/// its text and a picture of it.
+/// Text wins, since a copied table or page carries both its text and a picture of it.
 pub fn pick(item: &ClipboardItem) -> Option<Pasted> {
     item.text().map(Pasted::Text).or_else(|| {
         item.entries().iter().find_map(|entry| match entry {
@@ -28,8 +27,6 @@ pub fn pick(item: &ClipboardItem) -> Option<Pasted> {
     })
 }
 
-/// Writes `image` into a temp dir on `host` and returns the file's path there.
-/// Files over a day old are removed along the way.
 pub fn save(image: &Image, host: &Host) -> io::Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

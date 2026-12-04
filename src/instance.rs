@@ -14,7 +14,6 @@ pub enum Command {
     Quota {
         /// `Some` when the sender knows whether Quay has focus, as the X11 hotkey does.
         focused: Option<bool>,
-        /// From the sender's launcher, or from the shortcut portal.
         token: Option<String>,
     },
     /// Never on the wire: a failure from inside this process to show the user.
@@ -37,8 +36,6 @@ impl Command {
     }
 }
 
-/// The request line for what this process was started with, `quay quota` or plain `quay`, and
-/// the activation token its launcher gave it.
 pub fn request_line() -> String {
     let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
     line(std::env::args().nth(1).as_deref(), token.as_deref())
@@ -88,7 +85,6 @@ pub fn claim(path: &Path, line: &str) -> io::Result<Option<UnixListener>> {
     }
 }
 
-/// Reads requests on a thread of its own and sends them to the UI thread.
 pub fn serve(listener: UnixListener, sender: async_channel::Sender<Command>) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {

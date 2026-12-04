@@ -49,7 +49,6 @@ impl Agent {
         }
     }
 
-    /// The agent's icon, served by `crate::assets::Assets`.
     pub fn icon_path(self) -> &'static str {
         match self {
             Agent::ClaudeCode => "icons/agents/claude.svg",
@@ -71,7 +70,6 @@ impl Agent {
         }
     }
 
-    /// The executable shown next to the label.
     pub fn program(self) -> &'static str {
         match self {
             Agent::ClaudeCode | Agent::ClaudeTeams => "claude",
@@ -175,11 +173,8 @@ impl Agent {
         }
     }
 
-    /// The argv of a tmux control client (`-C`, on plain pipes) attached to session `session`
-    /// on Quay's own tmux server (`-L quay`), or to a new one running the agent in `path` when
-    /// there is none or its lead has exited; over `ssh -T` for a remote location. No config file
-    /// (`-f /dev/null`): a user's hooks or options would fight the layout and pane handling Quay
-    /// imposes.
+    /// No config file (`-f /dev/null`): a user's hooks or options would fight the layout and
+    /// pane handling Quay imposes.
     pub fn tmux_control(
         self,
         location: &Location,
@@ -226,7 +221,6 @@ impl Agent {
         }
     }
 
-    /// The agent's line, replacing the login shell once PATH is set up.
     fn inner(self, session: Option<Session>, yolo: bool) -> Option<String> {
         let mut line = format!("exec {}", self.line()?);
         if let Some(flag) = self.yolo_flag().filter(|_| yolo) {
@@ -240,7 +234,6 @@ impl Agent {
         Some(line)
     }
 
-    /// The agent, or a shell, through the remote login shell.
     fn run(self, session: Option<Session>, yolo: bool) -> String {
         match self.inner(session, yolo) {
             Some(inner) => format!(r#"exec "$SHELL" -lic {}"#, quote(&inner)),
@@ -251,7 +244,6 @@ impl Agent {
 
 const FOUND: &str = "quay-lookup:";
 
-/// The programs the agents run, each once.
 fn programs() -> Vec<&'static str> {
     let mut programs: Vec<_> = Agent::ALL
         .into_iter()
@@ -263,8 +255,8 @@ fn programs() -> Vec<&'static str> {
 }
 
 /// Looks up, without running anything, tmux the way Teams starts it and each agent's program
-/// the way it launches, in `location`'s folder. Prints a marker per program found, and one at
-/// the end; see [`not_found`]. Only `;` and `&&` reach the login shell, which may be fish or csh.
+/// the way it launches, in `location`'s folder. Only `;` and `&&` reach the login shell, which
+/// may be fish or csh.
 pub fn lookup_command(location: &Location) -> Command {
     let found = |program: &str| format!("command -v {program} && echo {FOUND}{program}");
     let login: Vec<_> = iter::once("sh").chain(programs()).map(found).collect();
@@ -316,7 +308,6 @@ pub fn not_found(out: &str) -> Option<Vec<&'static str>> {
     )
 }
 
-/// Single-quotes `s` for a POSIX shell.
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }

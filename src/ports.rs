@@ -1,5 +1,3 @@
-//! Listening TCP ports and owning processes for the active host, shown in the status bar.
-
 use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -42,7 +40,6 @@ struct Snapshot {
     fetched_at: u64,
 }
 
-/// A fetch over ssh worked: the host answered.
 pub struct HostAnswered(pub String);
 
 impl EventEmitter<HostAnswered> for PortsSummary {}

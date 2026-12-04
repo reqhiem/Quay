@@ -177,7 +177,6 @@ impl Preferences {
         }
     }
 
-    /// Arrow keys move the focused list's selection, which for a choice applies it.
     fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = *cx.global::<Appearance>();
         if self.nav.is_focused(window) {
@@ -369,7 +368,6 @@ fn row(title: &str, help: &str, control: impl IntoElement, cx: &App) -> impl Int
         .child(control)
 }
 
-/// Options that apply on click; arrow keys move focus and selection together.
 pub(crate) fn segmented<T: Copy + PartialEq + 'static>(
     id: &'static str,
     focus: Option<&FocusHandle>,
