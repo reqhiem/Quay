@@ -47,26 +47,35 @@ fn claude_should_keep_each_kind_and_the_1h_cache_write() {
 }
 
 #[test]
-fn models_should_sum_the_kinds_of_each_model() {
-    let mut log = Log::Claude(Claude::default());
-    let rows = [
-        claude_row("a", 10, 5),
-        claude_row("b", 20, 7),
-        claude_row("c", 1, 1).replace("claude-opus-5-5", "claude-haiku-5-5"),
-    ];
-    let kinds = |input, output, cache_read| Tokens {
-        input,
-        output,
-        cache_read,
-        ..Tokens::default()
+fn refresh_should_return_none_while_no_new_row_is_complete() {
+    let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("log.jsonl");
+    let mut tracker = Tracker {
+        find: Find::Claude {
+            id: session_id(),
+            follows_clear: false,
+            listed: None,
+        },
+        started: SystemTime::now(),
+        file: Some(path.clone()),
+        offset: 0,
+        log: Log::Claude(Claude::default()),
     };
-    assert_eq!(
-        feed(&mut log, &rows).models(),
-        BTreeMap::from([
-            ("claude-haiku-5-5", kinds(1, 1, 1_000)),
-            ("claude-opus-5-5", kinds(30, 12, 2_000)),
-        ])
-    );
+    let mut refresh = |body: String| {
+        fs::write(&path, body).unwrap();
+        tracker.refresh().map(|usage| usage.tokens)
+    };
+    let a = claude_row("a", 10, 5) + "\n";
+    let b = claude_row("b", 20, 5) + "\n";
+    let read = [
+        refresh(a.clone()),
+        refresh(a.clone()),
+        refresh(a.clone() + r#"{"type":"#),
+        refresh(a + &b),
+    ];
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(read, [Some(1_015), None, None, Some(1_015 + 1_025)]);
 }
 
 #[test]
@@ -171,6 +180,14 @@ fn codex_should_count_a_rewritten_log_once() {
     feed(&mut log, &rows);
     log.rewind();
     assert_eq!(feed(&mut log, &rows).tokens, 1_000);
+}
+
+#[test]
+fn codex_should_count_events_without_totals() {
+    let mut log = Log::Codex(Codex::default());
+    let row =
+        codex_count(300, 0, 100, 400).replace(r#""total_token_usage":{"total_tokens":400},"#, "");
+    assert_eq!(feed(&mut log, &[row.clone(), row]).tokens, 800);
 }
 
 #[test]

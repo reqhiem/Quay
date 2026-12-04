@@ -1,11 +1,10 @@
 //! Token and context use per pane, read from the agents' local session logs. The formats are
 //! unofficial; rows that don't parse are skipped and a missing log reads as unknown.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -24,17 +23,6 @@ pub struct Usage {
     pub context: Option<f32>,
     /// Each counted request, in the order first logged.
     pub requests: Vec<Request>,
-}
-
-impl Usage {
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub fn models(&self) -> BTreeMap<&str, Tokens> {
-        let mut models = BTreeMap::<&str, Tokens>::new();
-        for request in &self.requests {
-            *models.entry(&request.model).or_default() += request.tokens;
-        }
-        models
-    }
 }
 
 /// A Claude request or a Codex model call.
@@ -67,16 +55,6 @@ impl Tokens {
 
     pub fn total(&self) -> u64 {
         self.prompt() + self.output
-    }
-}
-
-impl AddAssign for Tokens {
-    fn add_assign(&mut self, other: Self) {
-        self.input += other.input;
-        self.output += other.output;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
-        self.cache_write_1h += other.cache_write_1h;
     }
 }
 
@@ -202,12 +180,15 @@ impl Tracker {
         }
     }
 
-    /// Reads what the agent logged since the last call; `None` until its log turns up.
+    /// Reads what the agent logged since the last call; `None` until its log turns up and while
+    /// nothing changed.
     pub fn refresh(&mut self) -> Option<Usage> {
+        let mut changed = false;
         if let Some(file) = self.locate() {
             self.file = Some(file);
             self.offset = 0;
             self.log.next_session();
+            changed = true;
         }
         let file = self.file.as_ref()?;
         let read = (|| {
@@ -217,6 +198,7 @@ impl Tracker {
             if len < self.offset {
                 self.offset = 0;
                 self.log.rewind();
+                changed = true;
             }
             let mut buf = Vec::new();
             f.seek(SeekFrom::Start(self.offset))?;
@@ -229,8 +211,9 @@ impl Tracker {
                 .lines()
                 .for_each(|line| self.log.feed(line));
             self.offset += done.len() as u64;
+            changed |= !done.is_empty();
         }
-        Some(self.log.usage())
+        changed.then(|| self.log.usage())
     }
 
     /// A log to switch to, if the session moved on to a new one.

@@ -74,12 +74,14 @@ impl Claude {
         let message = &row["message"];
         let usage = &message["usage"];
         let n = |value: &Value| value.as_u64().unwrap_or(0);
+        let cache_write = n(&usage["cache_creation_input_tokens"]);
         let tokens = Tokens {
             input: n(&usage["input_tokens"]),
             output: n(&usage["output_tokens"]),
             cache_read: n(&usage["cache_read_input_tokens"]),
-            cache_write: n(&usage["cache_creation_input_tokens"]),
-            cache_write_1h: n(&usage["cache_creation"]["ephemeral_1h_input_tokens"]),
+            cache_write,
+            cache_write_1h: n(&usage["cache_creation"]["ephemeral_1h_input_tokens"])
+                .min(cache_write),
         };
         let Some(id) = row["requestId"].as_str().or(message["id"].as_str()) else {
             return;
@@ -172,7 +174,7 @@ impl Codex {
             self.context = Some(tokens as f32 / window as f32);
         }
         let total = &info["total_token_usage"];
-        if *total == self.total {
+        if !total.is_null() && *total == self.total {
             return;
         }
         self.total = total.clone();
