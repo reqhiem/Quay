@@ -231,6 +231,13 @@ impl Tracker {
         changed.then(|| self.log.usage())
     }
 
+    /// Reads what the agent logged since the last call, and gives all its usage even when that
+    /// changed nothing.
+    pub fn usage(&mut self) -> Usage {
+        self.refresh();
+        self.log.usage()
+    }
+
     /// Follows the logs whose first user row names the lead's team, in its folder and in its
     /// worktrees' (`<folder>--claude-worktrees-<name>`).
     /// shortcut: two leads in one folder whose ids share their first 8 hex digits share

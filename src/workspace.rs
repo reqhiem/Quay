@@ -183,8 +183,13 @@ impl Workspace {
         });
         let quit = cx.on_app_quit(|this, cx| {
             this.save_tabs(cx);
+            let live = this
+                .all_tabs()
+                .filter_map(Tab::panes)
+                .flat_map(|tab| &tab.panes);
+            let leaving = this.leaving(live, cx);
             let (done, written) = mpsc::channel();
-            this.save_usage(Some(done));
+            this.save_usage(leaving, Some(done));
             written.recv().ok();
             async {}
         });

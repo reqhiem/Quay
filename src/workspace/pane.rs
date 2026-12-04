@@ -41,6 +41,23 @@ pub(super) struct Pane {
 }
 
 impl Pane {
+    /// Where the pane runs, for the usage history; `team` is the session its tracker follows.
+    fn usage_source(&self, sidebar: &ProjectsSidebar) -> history::Source {
+        let location = &self.launch.location;
+        history::Source {
+            agent: self.launch.agent,
+            host: location.host.clone(),
+            project: sidebar
+                .project_name(location)
+                .map_or_else(|| location.folder_name(), str::to_owned),
+            worktree: self.launch.path.clone(),
+            team: self
+                .tracker
+                .as_ref()
+                .and_then(|tracker| tracker.lock().ok()?.session().map(String::from)),
+        }
+    }
+
     pub(super) fn saved(&self) -> SavedPane {
         let session = self
             .launch
@@ -234,7 +251,7 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let Ok(trackers) = this.update(cx, |this, _| {
                     if written.elapsed() >= Duration::from_secs(30) {
-                        this.save_usage(None);
+                        this.save_usage(Vec::new(), None);
                         written = Instant::now();
                     }
                     this.all_tabs()
@@ -269,10 +286,7 @@ impl Workspace {
                         if let Some(pane) = pane
                             && pane.usage.as_ref() != Some(&usage)
                         {
-                            let lead = pane.tracker.as_ref().and_then(|tracker| {
-                                tracker.lock().ok()?.session().map(String::from)
-                            });
-                            let source = usage_source(&pane.launch, lead, sidebar.read(cx));
+                            let source = pane.usage_source(sidebar.read(cx));
                             changed.push((id, (source, usage.requests.clone())));
                             pane.usage = Some(usage);
                         }
@@ -290,10 +304,25 @@ impl Workspace {
         })
     }
 
-    /// Sends the usage read since the last write to the writer; `done` hears once it's written.
-    pub(super) fn save_usage(&mut self, done: Option<mpsc::Sender<()>>) {
+    /// Sends the usage read since the last write to the writer, which reads the `leaving` panes'
+    /// logs once more first: what they logged since the last 2 s read. `done` hears once it's
+    /// written.
+    pub(super) fn save_usage(&mut self, leaving: Vec<Leaving>, done: Option<mpsc::Sender<()>>) {
         let unsaved = std::mem::take(&mut self.unsaved);
-        self.usage_writer.send((unsaved, done)).ok();
+        self.usage_writer.send((unsaved, leaving, done)).ok();
+    }
+
+    /// Those of `panes` with a log, for [`Self::save_usage`].
+    pub(super) fn leaving<'a>(
+        &self,
+        panes: impl IntoIterator<Item = (&'a PaneId, &'a Pane)>,
+        cx: &App,
+    ) -> Vec<Leaving> {
+        let sidebar = self.sidebar.read(cx);
+        panes
+            .into_iter()
+            .filter_map(|(id, pane)| Some((*id, pane.usage_source(sidebar), pane.tracker.clone()?)))
+            .collect()
     }
 
     /// An agent the user ended becomes a shell in the same place; anything else keeps the
@@ -322,18 +351,21 @@ impl Workspace {
         let had_focus = pane.view.focus_handle(cx).contains_focused(window, cx);
         let focused = window.focused(cx);
         let shell = self.new_pane(id, launch, None, window, cx);
+        let mut old = None;
         if let Some(tab) = self
             .all_tabs_mut()
             .filter_map(Tab::panes_mut)
             .find(|t| t.panes.contains_key(&id))
         {
-            if let Some(old) = tab.panes.insert(id, shell) {
-                old.end();
-            }
+            old = tab.panes.insert(id, shell);
             // Splits are always shells, so the agent that named the tab is gone.
             tab.agent = Agent::Shell;
         }
-        self.save_usage(None);
+        if let Some(old) = &old {
+            old.end();
+        }
+        let leaving = self.leaving(old.iter().map(|old| (&id, old)), cx);
+        self.save_usage(leaving, None);
         // The new terminal takes focus itself; give it back unless the agent had it.
         if !had_focus {
             match focused {
@@ -356,8 +388,9 @@ impl Workspace {
         else {
             return;
         };
-        self.save_usage(None);
         let saved = old.tmux.is_some().then(|| old.saved());
+        let leaving = self.leaving([(&id, &old)], cx);
+        self.save_usage(leaving, None);
         let pane = self.new_pane(id, old.launch, saved, window, cx);
         if let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) {
             tab.panes.insert(id, pane);
@@ -477,8 +510,11 @@ impl Workspace {
 /// Each pane's requests to write; a newer read of a pane replaces the older.
 pub(super) type Unsaved = HashMap<PaneId, (history::Source, Vec<Request>)>;
 
-/// Requests to write, and who waits for them.
-pub(super) type UsageWrite = (Unsaved, Option<mpsc::Sender<()>>);
+/// A pane that leaves: where its usage goes, and its log to read once more.
+pub(super) type Leaving = (PaneId, history::Source, Arc<Mutex<Tracker>>);
+
+/// Requests to write, the panes leaving, and who waits for them.
+pub(super) type UsageWrite = (Unsaved, Vec<Leaving>, Option<mpsc::Sender<()>>);
 
 /// Writes the usage history in the order sent, on a thread of its own: writes never hold up
 /// the main thread, never land out of order, and quit can wait for them.
@@ -489,8 +525,13 @@ pub(super) fn usage_writer() -> mpsc::Sender<UsageWrite> {
             return;
         };
         let mut batch = Unsaved::new();
-        for (unsaved, done) in writes {
+        for (unsaved, leaving, done) in writes {
             batch.extend(unsaved);
+            for (id, source, tracker) in leaving {
+                if let Ok(mut tracker) = tracker.lock() {
+                    batch.insert(id, (source, tracker.usage().requests));
+                }
+            }
             write_usage(&dir, &mut batch);
             if let Some(done) = done {
                 done.send(()).ok();
@@ -508,24 +549,6 @@ fn write_usage(dir: &Path, batch: &mut Unsaved) {
     match history::save(dir, batch.values()) {
         Ok(()) => batch.clear(),
         Err(err) => eprintln!("quay: can't save usage: {err}"),
-    }
-}
-
-/// Where `launch` runs, for the usage history; `lead` is the session its tracker follows.
-fn usage_source(
-    launch: &Launch,
-    lead: Option<String>,
-    sidebar: &ProjectsSidebar,
-) -> history::Source {
-    let location = &launch.location;
-    history::Source {
-        agent: launch.agent,
-        host: location.host.clone(),
-        project: sidebar
-            .project_name(location)
-            .map_or_else(|| location.folder_name(), str::to_owned),
-        worktree: launch.path.clone(),
-        team: lead,
     }
 }
 

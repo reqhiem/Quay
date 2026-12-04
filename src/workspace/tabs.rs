@@ -660,12 +660,14 @@ impl Workspace {
         let Some((key, ix)) = find_tab(&self.sets, id) else {
             return;
         };
+        let mut leaving = Vec::new();
         if let Some(set) = self.sets.get_mut(&key)
             && let Tab::Panes(tab) = set.remove(ix)
         {
             tab.panes.values().for_each(|pane| pane.end());
+            leaving = self.leaving(&tab.panes, cx);
         }
-        self.save_usage(None);
+        self.save_usage(leaving, None);
         self.sync_sidebar(cx);
         self.save_tabs(cx);
         if self.current.as_ref() == Some(&key) {
@@ -730,10 +732,12 @@ impl Workspace {
             tab.focused = order[if ix == 0 { 1 } else { ix - 1 }];
         }
         tab.layout = layout;
+        let mut leaving = Vec::new();
         if let Some(pane) = tab.panes.remove(&closing) {
             pane.end();
+            leaving = self.leaving([(&closing, &pane)], cx);
         }
-        self.save_usage(None);
+        self.save_usage(leaving, None);
         self.sync_sidebar(cx);
         self.save_tabs(cx);
         if self.current.as_ref() == Some(&key) {
@@ -821,7 +825,9 @@ impl Workspace {
             .filter_map(Tab::panes)
             .flat_map(|tab| tab.panes.values())
             .for_each(Pane::end);
-        self.save_usage(None);
+        let panes = set.tabs.iter().filter_map(Tab::panes);
+        let leaving = self.leaving(panes.flat_map(|tab| &tab.panes), cx);
+        self.save_usage(leaving, None);
         if self.current.as_ref() == Some(worktree) {
             self.sidebar.update(cx, |sidebar, cx| sidebar.deselect(cx));
         }
