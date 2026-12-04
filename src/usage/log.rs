@@ -40,11 +40,9 @@ impl Log {
         let (requests, context) = match self {
             Log::Claude(log) => (
                 &log.requests,
-                log.context.map(|i| {
-                    let request = &log.requests[i];
-                    let prompt = request.tokens.prompt();
-                    prompt as f32 / claude_window(&request.model, prompt) as f32
-                }),
+                log.context
+                    .as_ref()
+                    .map(|(prompt, model)| *prompt as f32 / claude_window(model, *prompt) as f32),
             ),
             Log::Codex(log) => (&log.requests, log.context),
         };
@@ -62,27 +60,20 @@ pub(super) struct Claude {
     /// its usage; the last row wins. Kept across sessions, so a resumed one isn't counted twice.
     ids: HashMap<String, usize>,
     requests: Vec<Request>,
-    /// The last main-thread request.
-    context: Option<usize>,
+    /// The last main-thread call's prompt size, and its model.
+    context: Option<(u64, String)>,
 }
 
 impl Claude {
+    /// `usage.iterations` lists each model call of a request; the top-level fields sum the main
+    /// model's calls and leave out the advisor's.
     pub(super) fn feed(&mut self, row: &Value) {
         if row["type"] != "assistant" {
             return;
         }
         let message = &row["message"];
         let usage = &message["usage"];
-        let n = |value: &Value| value.as_u64().unwrap_or(0);
-        let cache_write = n(&usage["cache_creation_input_tokens"]);
-        let tokens = Tokens {
-            input: n(&usage["input_tokens"]),
-            output: n(&usage["output_tokens"]),
-            cache_read: n(&usage["cache_read_input_tokens"]),
-            cache_write,
-            cache_write_1h: n(&usage["cache_creation"]["ephemeral_1h_input_tokens"])
-                .min(cache_write),
-        };
+        let tokens = claude_tokens(usage);
         let Some(id) = row["requestId"].as_str().or(message["id"].as_str()) else {
             return;
         };
@@ -90,22 +81,50 @@ impl Claude {
             return;
         }
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        let request = Request {
+        let model = text(&message["model"]);
+        let iterations = usage["iterations"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        if row["isSidechain"] != true {
+            let last = iterations.iter().rfind(|call| call["type"] == "message");
+            let prompt = last.map_or(tokens, claude_tokens).prompt();
+            self.context = Some((prompt, model.clone()));
+        }
+        let request = |model, tokens| Request {
             session: text(&row["sessionId"]),
-            model: text(&message["model"]),
+            model,
             at: text(&row["timestamp"]),
             tokens,
         };
+        self.count(id.to_owned(), request(model, tokens));
+        for (i, call) in iterations.iter().enumerate() {
+            if call["type"] == "advisor_message" {
+                let advisor = request(text(&call["model"]), claude_tokens(call));
+                self.count(format!("{id}#{i}"), advisor);
+            }
+        }
+    }
+
+    fn count(&mut self, id: String, request: Request) {
         let next = self.requests.len();
-        let i = *self.ids.entry(id.to_owned()).or_insert(next);
+        let i = *self.ids.entry(id).or_insert(next);
         if i == next {
             self.requests.push(request);
         } else {
             self.requests[i] = request;
         }
-        if row["isSidechain"] != true {
-            self.context = Some(i);
-        }
+    }
+}
+
+fn claude_tokens(usage: &Value) -> Tokens {
+    let n = |value: &Value| value.as_u64().unwrap_or(0);
+    let cache_write = n(&usage["cache_creation_input_tokens"]);
+    Tokens {
+        input: n(&usage["input_tokens"]),
+        output: n(&usage["output_tokens"]),
+        cache_read: n(&usage["cache_read_input_tokens"]),
+        cache_write,
+        cache_write_1h: n(&usage["cache_creation"]["ephemeral_1h_input_tokens"]).min(cache_write),
     }
 }
 

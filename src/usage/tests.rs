@@ -104,6 +104,63 @@ fn claude_should_skip_sidechains_for_context_and_other_rows() {
     assert_eq!(usage.tokens, 100_001 + 501_001);
 }
 
+/// A request whose main model calls the advisor `advisors` times, each call followed by another
+/// main call reading 500 more tokens from the cache.
+fn advisor_row(advisors: u64) -> String {
+    let main = |cache_read: u64| serde_json::json!({"type": "message", "input_tokens": 2, "cache_read_input_tokens": cache_read, "output_tokens": 10});
+    let advisor = serde_json::json!({"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 120_000, "cache_read_input_tokens": 0, "output_tokens": 900});
+    let mut iterations = vec![main(100_000)];
+    for i in 1..=advisors {
+        iterations.extend([advisor.clone(), main(100_000 + 500 * i)]);
+    }
+    let cache_read: u64 = iterations
+        .iter()
+        .filter_map(|call| call["cache_read_input_tokens"].as_u64())
+        .sum();
+    serde_json::json!({"type": "assistant", "requestId": "r", "message": {"model": "claude-opus-5-5", "usage": {
+        "input_tokens": 2 * (advisors + 1),
+        "cache_read_input_tokens": cache_read,
+        "output_tokens": 10 * (advisors + 1),
+        "iterations": iterations,
+    }}})
+    .to_string()
+}
+
+#[test]
+fn claude_should_count_an_advisor_call_under_its_model() {
+    let mut log = Log::Claude(Claude::default());
+    let usage = feed(&mut log, &[advisor_row(1)]);
+    let requests: Vec<_> = usage
+        .requests
+        .iter()
+        .map(|r| (r.model.as_str(), r.tokens.total()))
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            ("claude-opus-5-5", 4 + 200_500 + 20),
+            ("claude-fable-5-2", 120_900)
+        ]
+    );
+}
+
+#[test]
+fn claude_should_count_each_advisor_call_once() {
+    let mut log = Log::Claude(Claude::default());
+    let usage = feed(&mut log, &[advisor_row(2), advisor_row(2)]);
+    assert_eq!(
+        (usage.requests.len(), usage.tokens),
+        (3, 6 + 301_500 + 30 + 2 * 120_900)
+    );
+}
+
+#[test]
+fn claude_context_should_be_the_last_main_call() {
+    let mut log = Log::Claude(Claude::default());
+    let usage = feed(&mut log, &[advisor_row(1)]);
+    assert_eq!(usage.context, Some(100_502.0 / 1_000_000.0));
+}
+
 #[test]
 fn claude_window_should_know_older_models() {
     assert_eq!(claude_window("claude-haiku-4-5-20251001", 1_000), 200_000);
