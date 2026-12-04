@@ -42,11 +42,11 @@ mod view;
 
 use avatar::Avatar;
 use host::{HostStatus, MAX_PROBES, TICK};
+pub use state::{Disconnect, SleepFolder, WorktreeSelected, WorktreeStatus};
 use state::{
     Load, LocationState, ProjectState, clicked_selection, connected, due_hosts, host_key,
     listing_selects, location_status, start_selection, tabs_phrase,
 };
-pub use state::{SleepFolder, WorktreeSelected, WorktreeStatus};
 
 use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
 use rename::{Rename, Renaming};
@@ -77,6 +77,7 @@ pub struct ProjectsSidebar {
 
 impl EventEmitter<WorktreeSelected> for ProjectsSidebar {}
 impl EventEmitter<SleepFolder> for ProjectsSidebar {}
+impl EventEmitter<Disconnect> for ProjectsSidebar {}
 
 impl ProjectsSidebar {
     pub fn new(projects: Vec<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -301,6 +302,55 @@ impl ProjectsSidebar {
         self.select(None, cx);
     }
 
+    /// Returns `location` to not connected once its folders sleep. Its host keeps its status
+    /// and probes while another opened location is on it.
+    pub fn disconnected(&mut self, location: &Location, cx: &mut Context<Self>) {
+        let mut owned = false;
+        for state in self
+            .projects
+            .iter_mut()
+            .flat_map(|p| &mut p.locations)
+            .filter(|state| state.location == *location)
+        {
+            state.disconnect();
+            owned |= self.selected.as_ref().is_some_and(|sel| state.owns(sel));
+        }
+        if self.opening.as_ref() == Some(location) {
+            self.opening = None;
+        }
+        let projects = &self.projects;
+        self.hosts.retain(|dest, _| connected(projects, dest));
+        if owned {
+            self.select(None, cx);
+        }
+        cx.notify();
+    }
+
+    /// Asks to put `location`'s worktrees to sleep, which then disconnects it.
+    fn disconnect(&self, location: &Location, name: String, cx: &mut Context<Self>) {
+        cx.emit(Disconnect {
+            location: location.clone(),
+            worktrees: self.worktrees_of(location),
+            name,
+        });
+    }
+
+    /// The location and its listed worktrees.
+    fn worktrees_of(&self, location: &Location) -> Vec<Location> {
+        let known = self
+            .projects
+            .iter()
+            .flat_map(|p| &p.locations)
+            .filter(|state| state.location == *location)
+            .flat_map(|state| &state.known);
+        std::iter::once(location.clone())
+            .chain(known.map(|w| Location {
+                host: location.host.clone(),
+                path: w.path.clone(),
+            }))
+            .collect()
+    }
+
     /// Where `location` is now: a removal shifts the positions of those after it.
     fn find_location(&self, location: &Location) -> Option<(usize, usize)> {
         self.projects.iter().enumerate().find_map(|(p, project)| {
@@ -351,28 +401,19 @@ impl ProjectsSidebar {
             this.update(cx, |this, cx| {
                 // Match by value: a removal meanwhile may have moved the location to another slot,
                 // or taken it away.
+                let mut listed = false;
                 for state in this
                     .projects
                     .iter_mut()
                     .flat_map(|p| &mut p.locations)
                     .filter(|state| state.location == location)
                 {
-                    state.worktrees = match &result {
-                        Ok(list) => {
-                            state.known = list.clone();
-                            Load::Loaded(list.clone())
-                        }
-                        Err(e) => Load::Failed {
-                            error: e.clone(),
-                            ssh,
-                        },
-                    };
+                    listed |= state.listed(&result, ssh);
                 }
                 // A faster listing must not take the start selection while the saved one loads.
                 let waiting = this.restore.as_ref().is_some_and(|r| {
                     r.location != location && this.find_location(&r.location).is_some()
                 });
-                let listed = this.find_location(&location).is_some();
                 if let Some(picked) = clicked_selection(this.opening.as_ref(), &location, &result) {
                     this.opening = None;
                     if picked.is_some() && listed {

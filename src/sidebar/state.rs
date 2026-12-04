@@ -15,6 +15,14 @@ pub struct SleepFolder {
     pub name: String,
 }
 
+/// Asks the workspace to put an SSH location's worktrees to sleep, then to disconnect it; `name`
+/// names the location in the confirmations.
+pub struct Disconnect {
+    pub location: Location,
+    pub worktrees: Vec<Location>,
+    pub name: String,
+}
+
 /// What runs in one worktree, as the workspace last reported it.
 #[derive(Clone, Default, PartialEq)]
 pub struct WorktreeStatus {
@@ -205,6 +213,30 @@ impl LocationState {
             self.worktrees = Load::Loading;
         }
         unopened
+    }
+
+    /// Back to not connected: not listed or probed until a click opens it again. `known` stays,
+    /// so the card can count the asleep tabs of its worktrees.
+    pub(super) fn disconnect(&mut self) {
+        self.worktrees = Load::Unopened;
+    }
+
+    /// Takes a listing unless the location was disconnected while it ran; `false` drops it.
+    pub(super) fn listed(&mut self, result: &Result<Vec<Worktree>, String>, ssh: bool) -> bool {
+        if !self.opened() {
+            return false;
+        }
+        self.worktrees = match result {
+            Ok(list) => {
+                self.known.clone_from(list);
+                Load::Loaded(list.clone())
+            }
+            Err(e) => Load::Failed {
+                error: e.clone(),
+                ssh,
+            },
+        };
+        true
     }
 
     /// Whether `key` is this location or one of its listed worktrees.

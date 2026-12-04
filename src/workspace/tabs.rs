@@ -740,59 +740,68 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Puts `worktree` to sleep once its unsaved files are saved or discarded and its teams may
-    /// end: its tabs end, and come back the next time it is selected.
+    /// Puts `worktrees` to sleep once their unsaved files are saved or discarded and their teams
+    /// may end: their tabs end, and come back the next time each is selected. `doing` opens the
+    /// confirmations ("Sleeping app"). `disconnect` then returns that SSH location to not
+    /// connected; Cancel leaves everything as it was.
     pub(super) fn sleep(
         &mut self,
-        worktree: Location,
-        name: &str,
+        worktrees: Vec<Location>,
+        doing: String,
+        disconnect: Option<Location>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(set) = self.sets.get(&worktree) else {
-            return;
-        };
-        let dirty = dialogs::dirty(set.tabs.iter(), cx);
-        let stop = format!("Sleeping {name} stops");
+        let tabs = worktrees
+            .iter()
+            .filter_map(|w| self.sets.get(w))
+            .flat_map(|set| &set.tabs);
+        let dirty = dialogs::dirty(tabs, cx);
         if dirty.is_empty() {
-            return self.sleep_teams(worktree, stop, window, cx);
+            return self.sleep_teams(worktrees, doing, disconnect, window, cx);
         }
-        let note = format!(
-            "Sleeping {name} closes them. Your changes will be lost if you don't save them."
-        );
+        let note =
+            format!("{doing} closes them. Your changes will be lost if you don't save them.");
         let workspace = cx.weak_entity();
         dialogs::save_all_then(dirty, note, window, cx, move |window, cx| {
             workspace
                 .update(cx, |this, cx| {
-                    this.sleep_teams(worktree.clone(), stop.clone(), window, cx)
+                    let (worktrees, doing) = (worktrees.clone(), doing.clone());
+                    this.sleep_teams(worktrees, doing, disconnect.clone(), window, cx)
                 })
                 .ok();
         });
     }
 
-    /// `stop` begins the confirmation's sentence.
     fn sleep_teams(
         &mut self,
-        worktree: Location,
-        stop: String,
+        worktrees: Vec<Location>,
+        doing: String,
+        disconnect: Option<Location>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let teams = self
-            .sets
-            .get(&worktree)
-            .map_or_else(Vec::new, |set| dialogs::teams(set.tabs.iter(), cx));
-        let teammates: usize = teams.iter().sum();
-        let lead = match teams.len() {
-            1 => "The lead resumes",
-            _ => "The leads resume",
+        let tabs = worktrees
+            .iter()
+            .filter_map(|w| self.sets.get(w))
+            .flat_map(|set| &set.tabs);
+        let teams = dialogs::teams(tabs, cx);
+        let resume = match (teams.len(), disconnect.is_some()) {
+            (1, false) => "The lead resumes without them when it wakes.",
+            (_, false) => "The leads resume without them when it wakes.",
+            (1, true) => "The lead resumes without them when its folder wakes.",
+            (_, true) => "The leads resume without them when their folders wake.",
         };
-        let body = format!(
-            "{stop} {}. {lead} without them when it wakes.",
-            dialogs::teammates_phrase(teammates)
-        );
+        let teammates = dialogs::teammates_phrase(teams.iter().sum());
+        let body = format!("{doing} stops {teammates}. {resume}");
         self.end_teams_then(teams.len(), body, window, cx, move |this, _, cx| {
-            this.sleep_now(&worktree, cx)
+            for worktree in &worktrees {
+                this.sleep_now(worktree, cx);
+            }
+            if let Some(location) = &disconnect {
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.disconnected(location, cx));
+            }
         });
     }
 

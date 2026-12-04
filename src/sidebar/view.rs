@@ -533,7 +533,14 @@ impl ProjectsSidebar {
         } else {
             IconName::Folder
         };
-        let (tabs, asleep) = self.status.get(&key).map_or((0, 0), |s| (s.tabs, s.asleep));
+        let (tabs, own) = self.status.get(&key).map_or((0, 0), |s| (s.tabs, s.asleep));
+        // A not-connected card stands for the location's worktrees, so it counts all theirs.
+        let asleep = match unopened {
+            true => location_status(&self.status, loc, &state.known)
+                .map(|s| s.asleep)
+                .sum(),
+            false => own,
+        };
         let tip = SharedString::from(key.host.tooltip(state.target.as_deref()));
 
         let meta = match folder.meta {
@@ -556,8 +563,9 @@ impl ProjectsSidebar {
                     meta.child(Icon::new(IconName::Terminal).size_3p5().text_color(subtle))
                         .child(div().text_color(subtle).child(tabs.to_string()))
                 })
-                .when(!unopened && asleep > 0, |meta| {
-                    meta.child(asleep_count(&id, asleep, subtle))
+                .when(asleep > 0, |meta| {
+                    let wake = if unopened { "connect" } else { "wake" };
+                    meta.child(asleep_count(&id, asleep, wake, subtle))
                 }),
         };
 
@@ -571,6 +579,10 @@ impl ProjectsSidebar {
         let selected = self.selected.as_ref() == Some(&key);
         let select = folder.selectable.then(|| key.clone());
         let (click_key, menu_key, opened) = (key.clone(), key.clone(), loc.clone());
+        let disconnect = (matches!(loc.host, Host::Ssh(_)) && !unopened).then(|| {
+            let name = display_name(&project.aliases, loc);
+            (loc.clone(), format!("{name} ({})", loc.host.label()))
+        });
         let sleep = (tabs > 0).then(|| SleepFolder {
             worktree: key.clone(),
             name: name.clone(),
@@ -673,9 +685,12 @@ impl ProjectsSidebar {
                         .disabled(loading),
                     );
                 }
+                if sleep.is_some() || disconnect.is_some() {
+                    menu = menu.separator();
+                }
                 if let Some(sleep) = &sleep {
                     let (worktree, name) = (sleep.worktree.clone(), sleep.name.clone());
-                    menu = menu.separator().item(menu_item(
+                    menu = menu.item(menu_item(
                         "Sleep",
                         IconName::Moon,
                         &sidebar,
@@ -685,6 +700,15 @@ impl ProjectsSidebar {
                                 name: name.clone(),
                             })
                         },
+                    ));
+                }
+                if let Some((location, name)) = &disconnect {
+                    let (location, name) = (location.clone(), name.clone());
+                    menu = menu.item(menu_item(
+                        "Disconnect",
+                        IconName::Unplug,
+                        &sidebar,
+                        move |this, _, cx| this.disconnect(&location, name.clone(), cx),
                     ));
                 }
                 if remove_location || remove_worktree.is_some() {
@@ -779,8 +803,8 @@ fn host_tooltip(dest: &str, target: Option<&str>, status: Option<&HostStatus>, c
 }
 
 /// Saved tabs of a sleeping folder: a moon, not the terminal, so it reads as asleep.
-fn asleep_count(id: &str, asleep: usize, color: Rgba) -> Stateful<Div> {
-    let tip = SharedString::from(format!("{} asleep · click to wake", tabs_phrase(asleep)));
+fn asleep_count(id: &str, asleep: usize, wake: &str, color: Rgba) -> Stateful<Div> {
+    let tip = SharedString::from(format!("{} asleep · click to {wake}", tabs_phrase(asleep)));
     h_flex()
         .id(ElementId::from(format!("asleep:{id}")))
         .gap_1()
