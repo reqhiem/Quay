@@ -5,21 +5,14 @@ use std::time::{Duration, Instant};
 use crate::project::Host;
 use crate::worktree::{self, SshError, SshFailure};
 
-/// How long a host's last answer stands before it is probed again.
 pub(super) const INTERVAL: Duration = Duration::from_secs(45);
-/// How often the sidebar looks for hosts due a probe while the window is active.
 pub(super) const TICK: Duration = Duration::from_secs(5);
-/// Probes running at once; the rest wait for a later tick.
 pub(super) const MAX_PROBES: usize = 4;
 
-/// What the sidebar knows of one ssh host's reachability.
 #[derive(Clone, Default)]
 pub(super) struct HostStatus {
-    /// When ssh last ran on the host or failed to, and how.
     last: Option<(Instant, Result<(), SshError>)>,
-    /// When the running probe started.
     probing: Option<Instant>,
-    /// Whether the user asked for the running probe, which shows it as checking.
     asked: bool,
 }
 
@@ -41,7 +34,6 @@ impl HostStatus {
         matches!(self.last, Some((_, Err(_))))
     }
 
-    /// Whether the last answer is too old and no probe runs.
     pub(super) fn due(&self, now: Instant) -> bool {
         self.probing.is_none()
             && self
@@ -141,7 +133,6 @@ pub(super) fn describe(
     }
 }
 
-/// What a card's host icon shows: its ssh host's status, nothing for a local host.
 pub(super) fn of<'a>(
     hosts: &HashMap<String, HostStatus>,
     host: &'a Host,

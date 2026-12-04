@@ -23,7 +23,6 @@ pub struct Disconnect {
     pub name: String,
 }
 
-/// What runs in one worktree, as the workspace last reported it.
 #[derive(Clone, Default, PartialEq)]
 pub struct WorktreeStatus {
     /// One entry per running program.
@@ -35,7 +34,6 @@ pub struct WorktreeStatus {
     pub asleep: usize,
 }
 
-/// The status of `location`'s listed worktrees and of the location itself.
 pub(super) fn location_status<'a>(
     status: &'a HashMap<Location, WorktreeStatus>,
     location: &'a Location,
@@ -51,9 +49,7 @@ pub(super) fn location_status<'a>(
         .map(|(_, status)| status)
 }
 
-/// What to select when `location` has been listed and nothing is selected yet: the worktree
-/// the location names, else its first listed one, else the location itself when nothing is
-/// listed. A host that couldn't be reached isn't a place to start.
+/// A host that couldn't be reached isn't a place to start.
 pub(super) fn first_selection(
     location: &Location,
     listed: &Result<Vec<Worktree>, String>,
@@ -126,8 +122,7 @@ pub(super) fn connected(projects: &[ProjectState], dest: &str) -> bool {
         .any(|s| s.opened() && matches!(&s.location.host, Host::Ssh(d) if d == dest))
 }
 
-/// The ssh hosts to probe now: those with an opened location whose last answer is too old. A
-/// host still being listed is skipped: the listing answers for it.
+/// A host still being listed is skipped: the listing answers for it.
 pub(super) fn due_hosts(
     projects: &[ProjectState],
     hosts: &HashMap<String, HostStatus>,
@@ -152,7 +147,6 @@ pub(super) fn due_hosts(
     due
 }
 
-/// "1 tab", "3 tabs".
 pub(super) fn tabs_phrase(n: usize) -> String {
     if n == 1 {
         "1 tab".into()
@@ -178,7 +172,7 @@ pub(super) struct LocationState {
     pub(super) worktrees: Load,
     /// The last listing that succeeded: a failed reload must not hide worktrees with tabs.
     pub(super) known: Vec<Worktree>,
-    /// `user@hostname` the ssh destination resolves to, once known.
+    /// `user@hostname` the ssh destination resolves to.
     pub(super) target: Option<String>,
 }
 
@@ -192,8 +186,6 @@ impl LocationState {
         }
     }
 
-    /// A saved location at startup: local ones and the saved selection's are listed now, other
-    /// SSH ones wait to be opened.
     pub(super) fn at_start(location: Location, saved: Option<&Selection>) -> Self {
         let open = location.host == Host::Local || saved.is_some_and(|s| s.location == location);
         Self {
@@ -206,7 +198,7 @@ impl LocationState {
         !matches!(self.worktrees, Load::Unopened)
     }
 
-    /// Marks an unopened location as being listed; `false` when it was already opened.
+    /// `false` when it was already opened.
     pub(super) fn open(&mut self) -> bool {
         let unopened = !self.opened();
         if unopened {
@@ -239,13 +231,11 @@ impl LocationState {
         true
     }
 
-    /// Whether `key` is this location or one of its listed worktrees.
     pub(super) fn owns(&self, key: &Location) -> bool {
         key.host == self.location.host
             && (key.path == self.location.path || self.known.iter().any(|w| w.path == key.path))
     }
 
-    /// The worktree rows to show; a failed reload keeps the last listing's.
     pub(super) fn rows(&self) -> &[Worktree] {
         match &self.worktrees {
             Load::Unopened | Load::Loading => &[],
@@ -254,8 +244,6 @@ impl LocationState {
         }
     }
 
-    /// Whether the location row is itself a worktree to select: when no worktree row is the
-    /// location and there are no rows, or while it is selected or has tabs.
     pub(super) fn selectable(&self, selected: bool, tabs: usize) -> bool {
         let rows = self.rows();
         match &self.worktrees {
@@ -276,7 +264,6 @@ pub(super) struct ProjectState {
 }
 
 impl ProjectState {
-    /// The project's distinct ssh destinations, in location order.
     pub(super) fn ssh_hosts(&self) -> Vec<&str> {
         let mut hosts = Vec::new();
         for state in &self.locations {
@@ -300,7 +287,6 @@ impl ProjectState {
         shown
     }
 
-    /// What ssh resolves `dest` to, from the first location on it that knows.
     pub(super) fn target(&self, dest: &str) -> Option<String> {
         self.locations
             .iter()

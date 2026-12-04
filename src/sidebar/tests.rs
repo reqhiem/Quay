@@ -137,11 +137,6 @@ fn location_status_should_count_a_location_that_is_its_own_main_worktree_once() 
 }
 
 #[test]
-fn letter_should_uppercase_the_first_character() {
-    assert_eq!(letter("quay"), 'Q');
-}
-
-#[test]
 fn letter_should_skip_leading_punctuation() {
     assert_eq!(letter("._-my-app"), 'M');
 }
