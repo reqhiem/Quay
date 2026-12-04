@@ -2,6 +2,8 @@ use std::path::Path;
 
 use super::*;
 use crate::agent::Session;
+use crate::usage::Tokens;
+use crate::usage::stats::Total;
 
 pub(super) enum PaneView {
     Terminal(Entity<TerminalView>),
@@ -422,41 +424,47 @@ impl Workspace {
                     .child(n.to_string())
                     .tooltip(move |window, cx| Tooltip::new(agent.label()).build(window, cx))
             }))
-            .child(
+            .child({
+                let summary = self.usage_summary();
                 div()
                     .id("token-usage")
                     .text_color(cx.theme().muted_foreground)
-                    .child(self.usage_label())
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Tokens in this tab · context used · tokens in all tabs")
+                    .child(usage_label(&summary))
+                    .tooltip(move |window, cx| {
+                        let summary = summary.clone();
+                        Tooltip::element(move |_, cx| usage_tooltip(&summary, cx))
+                            .py_1()
                             .build(window, cx)
-                    }),
-            )
+                    })
+            })
     }
 
-    pub(super) fn usage_label(&self) -> String {
-        let tokens = |panes: &HashMap<PaneId, Pane>| {
+    fn usage_summary(&self) -> UsageSummary {
+        let total = |panes: &HashMap<PaneId, Pane>| {
             panes
                 .values()
-                .filter_map(|pane| pane.usage.as_ref().map(|u| u.tokens))
+                .filter_map(|pane| Some(pane.usage.as_ref()?.total))
                 .reduce(|a, b| a + b)
         };
-        let all = self.all_tabs().filter_map(Tab::panes);
-        let Some(total) = all
-            .filter_map(|tab| tokens(&tab.panes))
-            .reduce(|a, b| a + b)
-        else {
-            return "— tok".into();
-        };
-        let Some(tab) = self.active_tab() else {
-            return format!("Σ {}", usage::short(total));
-        };
-        let tab = tab.panes();
-        let here = tab.and_then(|tab| tokens(&tab.panes));
-        let context = tab.and_then(|tab| tab.panes.get(&tab.focused)?.usage.as_ref()?.context);
-        let here = here.map_or_else(|| "—".into(), usage::short);
-        let context = context.map_or_else(String::new, |c| format!(" · {:.0}%", c * 100.0));
-        format!("{here}{context} · Σ {}", usage::short(total))
+        let tabs = || self.all_tabs().filter_map(Tab::panes);
+        let mut unpriced: Vec<String> = tabs()
+            .flat_map(|tab| tab.panes.values())
+            .filter_map(|pane| pane.usage.as_ref())
+            .flat_map(|usage| usage.unpriced.iter().cloned())
+            .collect();
+        unpriced.sort();
+        unpriced.dedup();
+        let shown = self.active_tab().map(Tab::panes);
+        let tab = shown.flatten();
+        UsageSummary {
+            shown: shown.is_some(),
+            tab: tab.and_then(|tab| total(&tab.panes)),
+            context: tab.and_then(|tab| tab.panes.get(&tab.focused)?.usage.as_ref()?.context),
+            all: tabs()
+                .filter_map(|tab| total(&tab.panes))
+                .reduce(|a, b| a + b),
+            unpriced,
+        }
     }
 
     /// Tells the sidebar what runs in each worktree, how many tabs it has, and whether a
@@ -498,6 +506,108 @@ impl Workspace {
 }
 
 /// Each pane's requests to write; a newer read of a pane replaces the older.
+/// The status bar's token use: the shown tab's and all tabs'.
+#[derive(Clone, Default)]
+struct UsageSummary {
+    /// Whether a tab is shown; its usage stays `None` until a log is found.
+    shown: bool,
+    tab: Option<Total>,
+    /// The share of context the shown tab's focused pane fills.
+    context: Option<f32>,
+    all: Option<Total>,
+    /// The models in any tab without a price, sorted.
+    unpriced: Vec<String>,
+}
+
+/// `45k · 23% · Σ 210k`; "—" for what no log tells, and only the sum with no tab shown.
+fn usage_label(summary: &UsageSummary) -> String {
+    let value = |total: &Total| usage::short(total.tokens.total());
+    let Some(all) = &summary.all else {
+        return "— tok".into();
+    };
+    let all = value(all);
+    if !summary.shown {
+        return format!("Σ {all}");
+    }
+    let here = summary.tab.as_ref().map_or_else(|| "—".into(), value);
+    let context = summary
+        .context
+        .map_or_else(String::new, |c| format!(" · {:.0}%", c * 100.0));
+    format!("{here}{context} · Σ {all}")
+}
+
+/// Each kind of token and the cost, for the shown tab and all tabs.
+fn usage_tooltip(summary: &UsageSummary, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let mono = theme.mono_font_family.clone();
+    let cell = move |text: String| {
+        div()
+            .w(rems(4.))
+            .text_right()
+            .font_family(mono.clone())
+            .child(text)
+    };
+    let label = move |text: &'static str| div().flex_1().text_color(muted).child(text);
+    let columns: Vec<_> = summary
+        .shown
+        .then_some(summary.tab)
+        .into_iter()
+        .chain([summary.all])
+        .collect();
+    let line = |text: &'static str, value: &dyn Fn(&Total) -> String| {
+        h_flex().child(label(text)).children(
+            columns
+                .iter()
+                .map(|total| cell(total.as_ref().map_or_else(|| "—".into(), value))),
+        )
+    };
+    let kind = |text, kind: fn(&Tokens) -> u64| line(text, &|t| usage::short(kind(&t.tokens)));
+    let heading = if summary.shown {
+        h_flex().justify_end().text_color(muted).children(
+            ["This tab", "All tabs"].map(|title| div().w(rems(4.)).text_right().child(title)),
+        )
+    } else {
+        h_flex().child("All tabs")
+    };
+    let footer = match summary.unpriced.as_slice() {
+        [] => "Costs at API prices.".to_owned(),
+        models => {
+            let verb = if models.len() == 1 { "has" } else { "have" };
+            let models = models.join(", ");
+            if summary.all.is_some_and(|all| all.cost.priced) {
+                format!("~ leaves out {models}, which {verb} no price.")
+            } else {
+                format!("{models} {verb} no price.")
+            }
+        }
+    };
+    v_flex()
+        .w(rems(if summary.shown { 13. } else { 9. }))
+        .gap_1()
+        .text_xs()
+        .line_height(rems(1.))
+        .child(heading)
+        .child(kind("Input", |t| t.input))
+        .child(kind("Output", |t| t.output))
+        .child(kind("Cache read", |t| t.cache_read))
+        .child(kind("Cache write", |t| t.cache_write))
+        .child(div().my_1().h_px().bg(theme.border))
+        .child(line("Cost", &|t| t.cost.to_string()))
+        .when(summary.shown, |table| {
+            let context = summary
+                .context
+                .map_or_else(|| "—".into(), |c| format!("{:.0}%", c * 100.0));
+            table.child(
+                h_flex()
+                    .child(label("Context used"))
+                    .child(cell(context))
+                    .child(div().w(rems(4.))),
+            )
+        })
+        .child(div().text_color(muted).child(footer))
+}
+
 pub(super) type Unsaved = HashMap<PaneId, (history::Source, Vec<Request>)>;
 
 /// A pane that leaves: where its usage goes, and its log to read once more.
