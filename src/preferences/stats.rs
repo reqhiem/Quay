@@ -680,8 +680,9 @@ fn session_row(session: &Session, today: NaiveDate, cx: &App) -> impl IntoElemen
 fn tooltip(point: &Point, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let tokens = point.total.tokens;
-    let line = |label: &'static str, value: String| {
+    let cell = |label: &'static str, value: u64| {
         h_flex()
+            .flex_1()
             .gap_3()
             .child(
                 div()
@@ -689,20 +690,25 @@ fn tooltip(point: &Point, cx: &App) -> impl IntoElement + use<> {
                     .text_color(theme.muted_foreground)
                     .child(label),
             )
-            .child(mono(value, cx))
+            .child(mono(tokens::short(value), cx))
     };
+    let pair = |left, right| h_flex().gap_4().child(left).child(right);
     v_flex()
-        .min_w(rems(9.))
         .line_height(rems(1.))
-        .gap_0p5()
+        .gap_1()
         .text_xs()
-        .child(div().font_medium().child(point.title.clone()))
-        .child(line("Input", tokens::short(tokens.input)))
-        .child(line("Output", tokens::short(tokens.output)))
-        .child(line("Cache read", tokens::short(tokens.cache_read)))
-        .child(line("Cache write", tokens::short(tokens.cache_write)))
-        .child(div().py(px(3.)).child(div().h_px().bg(theme.border)))
-        .child(line("Cost", point.total.cost.to_string()))
+        .child(
+            h_flex()
+                .justify_between()
+                .gap_4()
+                .child(div().font_medium().child(point.title.clone()))
+                .child(mono(point.total.cost.to_string(), cx)),
+        )
+        .child(pair(cell("In", tokens.input), cell("Out", tokens.output)))
+        .child(pair(
+            cell("Read", tokens.cache_read),
+            cell("Write", tokens.cache_write),
+        ))
 }
 
 fn loading(cx: &App) -> impl IntoElement {
