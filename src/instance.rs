@@ -57,7 +57,7 @@ pub fn socket_path() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(dir) if !dir.is_empty() => Path::new(&dir).join("quay.sock"),
         _ => {
-            let uid = std::fs::metadata("/proc/self").map_or(0, |meta| meta.uid());
+            let uid = rustix::process::getuid().as_raw();
             std::env::temp_dir().join(format!("quay-{uid}.sock"))
         }
     }
@@ -70,6 +70,13 @@ pub fn claim(path: &Path, line: &str) -> io::Result<Option<UnixListener>> {
         Ok(listener) => return Ok(Some(listener)),
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
         Err(e) => return Err(e),
+    }
+    // In a shared /tmp another user may have bound it first, to be sent our activation token.
+    if std::fs::symlink_metadata(path)?.uid() != rustix::process::getuid().as_raw() {
+        return Err(io::Error::other(format!(
+            "{} belongs to another user",
+            path.display()
+        )));
     }
     match UnixStream::connect(path) {
         Ok(mut stream) => {

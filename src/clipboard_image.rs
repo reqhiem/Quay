@@ -39,22 +39,35 @@ pub fn save(image: &Image, host: &Host) -> io::Result<PathBuf> {
 }
 
 fn save_local(bytes: &[u8], name: &str) -> io::Result<PathBuf> {
-    let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("quay"),
+    let uid = rustix::process::getuid().as_raw();
+    let (dir, shared) = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => (PathBuf::from(dir).join("quay"), false),
         // /tmp is shared: keep each user to a dir of their own.
-        _ => {
-            let uid = fs::metadata("/proc/self").map_or(0, |meta| meta.uid());
-            std::env::temp_dir().join(format!("quay-{uid}"))
-        }
+        _ => (std::env::temp_dir().join(format!("quay-{uid}")), true),
     };
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
+    if shared {
+        ours_alone(&dir, uid)?;
+    }
     remove_old(&dir);
     let path = dir.join(name);
     write_private(&path, bytes)?;
     Ok(path)
+}
+
+/// A dir another user made first, or can write to, would let them swap the image.
+fn ours_alone(dir: &Path, uid: u32) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{} isn't private to this user",
+        dir.display()
+    )))
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -114,7 +127,7 @@ fn save_remote(bytes: &[u8], name: &str, dest: &str) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
-    use super::{Pasted, pick, remote_script, write_private};
+    use super::{Pasted, ours_alone, pick, remote_script, write_private};
     use gpui_kit::{ClipboardEntry, ClipboardItem, ClipboardString, Image, ImageFormat};
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -159,5 +172,22 @@ mod tests {
     fn remote_script_sets_umask_before_writing() {
         let script = remote_script("paste-1.png");
         assert!(script.find("umask 077").unwrap() < script.find("cat >").unwrap());
+    }
+
+    #[test]
+    fn ours_alone_should_refuse_a_dir_others_could_write_or_own() {
+        let dir = std::env::temp_dir().join(format!("quay-alone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(ours_alone(&dir, uid).is_ok());
+        assert!(ours_alone(&dir, uid + 1).is_err());
+        let link = dir.with_extension("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(ours_alone(&link, uid).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ours_alone(&dir, uid).is_err());
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }
