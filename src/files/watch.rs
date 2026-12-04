@@ -14,7 +14,6 @@ use crate::worktree;
 /// What filesystem events left for the watch task to do; shared with notify's thread.
 #[derive(Default)]
 pub(super) struct Inbox {
-    /// Events arrived since the watch task last looked.
     pub(super) pending: bool,
     /// Directories created or moved in: inotify watches are per directory, so each needs one.
     pub(super) new_dirs: Vec<PathBuf>,
@@ -76,7 +75,6 @@ pub(super) fn relevant(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
         || path.file_name().is_some_and(|n| n == "FETCH_HEAD"))
 }
 
-/// Notify's handler: records what the watch task has to do, and wakes it.
 pub(super) fn on_event(
     event: notify::Result<notify::Event>,
     root: &Path,
@@ -137,7 +135,6 @@ pub(super) fn on_event(
     inbox.wake();
 }
 
-/// Whether `dir` is worth a watch: not an ignored dir or nested repo, not git's object store.
 fn watchable(dir: &Path, skip: &[PathBuf], plain: bool) -> bool {
     let in_git = dir
         .parent()
@@ -229,7 +226,6 @@ pub(super) fn limit_note(ours: Option<usize>) -> String {
     }
 }
 
-/// Why [`rewatch`] left some of the worktree unwatched.
 #[derive(Debug, PartialEq)]
 pub(super) enum Unwatched {
     /// A watch limit, as [`limit_note`] tells.
@@ -238,7 +234,6 @@ pub(super) enum Unwatched {
     Root(String),
 }
 
-/// The watcher and the worktree directories it watches, one inotify watch each.
 pub(super) struct Watches {
     watcher: RecommendedWatcher,
     pub(super) dirs: HashSet<PathBuf>,
@@ -258,8 +253,8 @@ impl Watches {
         limit_note(self.cap.filter(|_| self.spent()))
     }
 
-    /// Watches `dir` unless it already is. Only a watch actually made counts against the cap,
-    /// so a spent cap is always ours and any other limit error is the system's.
+    /// Only a watch actually made counts against the cap, so a spent cap is always ours and any
+    /// other limit error is the system's.
     fn watch(&mut self, dir: &Path) -> notify::Result<()> {
         if self.dirs.contains(dir) {
             return Ok(());

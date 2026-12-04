@@ -15,7 +15,6 @@ use crate::agent::{self, Agent, Session};
 use crate::project::{Host, Location};
 use crate::theme::palette;
 
-/// What the dialog asks the workspace to open.
 pub struct Launch {
     pub location: Location,
     /// A path on `location`'s host.
@@ -50,7 +49,6 @@ type Lookup = Arc<dyn Fn(&Location) -> Option<String> + Send + Sync>;
 /// Opens the new-tab dialog for `worktree`, titled "New tab in {name} · {host}" (no host when
 /// local). `lookup` runs on a background task on open and when the user presses R; an agent it
 /// doesn't clearly report missing stays enabled.
-/// Enter or "Open tab" closes the dialog, then calls `on_launch`.
 pub fn open(
     window: &mut Window,
     cx: &mut App,
@@ -153,7 +151,6 @@ pub(crate) fn enter_hint(cx: &App) -> Div {
         .child(Icon::new(IconName::CornerDownLeft).size_3())
 }
 
-/// The next enabled agent from `from` in direction `step`, or `from` when there is none.
 fn step(enabled: &[bool; 5], from: usize, step: isize) -> usize {
     let mut i = from;
     loop {
@@ -167,14 +164,12 @@ fn step(enabled: &[bool; 5], from: usize, step: isize) -> usize {
     }
 }
 
-/// The enabled agent a digit key picks.
 fn pick(enabled: &[bool; 5], key: &str) -> Option<usize> {
     let i = key.parse::<usize>().ok()?.checked_sub(1)?;
     enabled.get(i).copied().unwrap_or(false).then_some(i)
 }
 
 struct NewTab {
-    /// The worktree the tab opens in; its host decides what's missing.
     worktree: Location,
     agent: usize,
     ask_permission: bool,
@@ -245,7 +240,6 @@ impl NewTab {
         });
     }
 
-    /// Disables what the lookup reports missing, and moves off an agent that is now unavailable.
     fn answered(&mut self, out: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let missing = out.and_then(agent::not_found).unwrap_or_default();
         let host = self.host_name();
@@ -271,10 +265,9 @@ impl NewTab {
         cx.notify();
     }
 
-    /// Calls `on_launch` unless the chosen agent is unavailable; true when it did.
-    fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.notes[self.agent].is_some() {
-            return false;
+            return;
         }
         let launch = Launch {
             location: self.worktree.clone(),
@@ -285,7 +278,6 @@ impl NewTab {
         // Close first: closing hands focus back to the old pane, and `on_launch` focuses the new one.
         window.close_dialog(cx);
         (self.on_launch)(launch, window, cx);
-        true
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -467,10 +459,8 @@ mod tests {
 
     const ASK: &str = "Ask before each action";
 
-    /// What the lookup answers; `None` until set.
     type Answer = Arc<Mutex<Option<String>>>;
 
-    /// A lookup's output that finds every program but `missing`.
     fn found_all_but(missing: &[&str]) -> Option<String> {
         let found = ["tmux", "sh", "claude", "codex", "agy", "end"];
         let found = found.iter().filter(|program| !missing.contains(program));
@@ -485,7 +475,6 @@ mod tests {
         *answer.lock().unwrap() = out;
     }
 
-    /// Mounts the dialog's body as the window, focused, once the first lookup has answered.
     fn mount(answer: Answer, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<NewTab>) {
         cx.update(gpui_kit::init);
         let (window, view) = cx.update(|cx| {

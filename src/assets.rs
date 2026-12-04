@@ -2,10 +2,8 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
-/// Quay's own assets, falling back to gpui-kit's icons.
 pub struct Assets;
 
-/// `(path, bytes)` for every bundled asset.
 const FILES: &[(&str, &[u8])] = &[
     (
         "icons/app/quay.svg",

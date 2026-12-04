@@ -18,7 +18,6 @@ fn display_path(location: &Location) -> String {
     }
 }
 
-/// Hover, selected and keyboard-focus states; Enter and Space fire `on_click`.
 /// Focus is a ring, never a fill: a dialog hands focus back to the row it was opened from,
 /// and a filled row would read as selected.
 fn actionable(row: Stateful<Div>, selected: bool, cx: &App) -> Stateful<Div> {
@@ -31,7 +30,6 @@ fn actionable(row: Stateful<Div>, selected: bool, cx: &App) -> Stateful<Div> {
         .focus_visible(move |s| s.border_color(ring))
 }
 
-/// A folder card: surface, border and radius from the design; selected swaps in the focus border.
 fn card(id: String, selected: bool, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
     let ring = theme.ring;
@@ -50,7 +48,6 @@ fn card(id: String, selected: bool, cx: &App) -> Stateful<Div> {
     actionable(card, selected, cx).when(selected, move |card| card.border_color(ring))
 }
 
-/// What a folder card says on its second line.
 enum Meta {
     Branch(String),
     Path(String),
@@ -66,7 +63,6 @@ struct Folder {
     remove_worktree: Option<Worktree>,
 }
 
-/// What is running in a worktree: each agent type once, in picker order, with its count.
 fn agent_counts(agents: &[Agent]) -> Vec<(Agent, usize)> {
     Agent::ALL
         .into_iter()
@@ -77,7 +73,6 @@ fn agent_counts(agents: &[Agent]) -> Vec<(Agent, usize)> {
         .collect()
 }
 
-/// A collapsed project's summary, e.g. "2 agents · 1 waiting"; `None` when idle.
 fn project_meta<'a>(statuses: impl Iterator<Item = &'a WorktreeStatus>) -> Option<(String, bool)> {
     let (mut waiting, mut running) = (0, 0);
     for status in statuses {
@@ -94,7 +89,6 @@ fn project_meta<'a>(statuses: impl Iterator<Item = &'a WorktreeStatus>) -> Optio
     (!parts.is_empty()).then(|| (parts.join(" · "), waiting > 0))
 }
 
-/// The agent's 16px tile with its 12px glyph, and how many are running.
 fn agent_badge(id: String, agent: Agent, count: usize, cx: &App) -> Stateful<Div> {
     h_flex()
         .id(ElementId::from(id))
@@ -118,7 +112,6 @@ fn agent_badge(id: String, agent: Agent, count: usize, cx: &App) -> Stateful<Div
 }
 
 impl ProjectsSidebar {
-    /// The agent badges of worktree `key`, then "needs input" while a hidden program waits.
     fn status_badges(&self, key: &Location, cx: &App) -> Vec<AnyElement> {
         let Some(status) = self.status.get(key) else {
             return Vec::new();
@@ -275,7 +268,6 @@ impl ProjectsSidebar {
             .into_any_element()
     }
 
-    /// A failing ssh host on a collapsed project card: a 16px button with the bare glyph.
     fn host_button(
         &self,
         key: &str,
@@ -301,10 +293,9 @@ impl ProjectsSidebar {
             .into_any_element()
     }
 
-    /// An ssh card's host icon: the Server icon with its host's status as a chip on the
-    /// bottom-right corner. The whole 20px lane is the button; it overhangs a 16px slot right
-    /// and down, so the Server icon keeps the Laptop's column. A click checks the host now, or
-    /// opens `location` while no opened location has connected to the host (`status` is `None`).
+    /// The whole 20px lane is the button; it overhangs a 16px slot right and down, so the Server
+    /// icon keeps the Laptop's column. A click checks the host now, or opens `location` while no
+    /// opened location has connected to the host (`status` is `None`).
     fn host_icon(
         &self,
         id: &str,
@@ -397,8 +388,6 @@ impl ProjectsSidebar {
             }))
     }
 
-    /// The cards of location `l` in project `p`: the location itself while it is a place to
-    /// select or to explain, then one per listed worktree.
     fn location_cards(&self, p: usize, l: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let state = &self.projects[p].locations[l];
         let loc = &state.location;
@@ -457,8 +446,8 @@ impl ProjectsSidebar {
         cards
     }
 
-    /// "Can't reach <host> · Retry", with the error as its tooltip. A failure of ssh itself takes
-    /// the host status's warning colour; a folder that can't be listed is an error.
+    /// A failure of ssh itself takes the host status's warning colour; a folder that can't be
+    /// listed is an error.
     fn retry_line(
         &self,
         id: String,
@@ -771,8 +760,6 @@ fn status_glyph(shown: Shown, size: Pixels, cx: &App) -> AnyElement {
     }
 }
 
-/// State and host, then what ssh resolves the host to when that says more, then the last check,
-/// then ssh's own words in mono.
 fn host_tooltip(dest: &str, target: Option<&str>, status: Option<&HostStatus>, cx: &App) -> Div {
     let theme = cx.theme();
     let (title, detail, words) = host::describe(status, dest, Instant::now());

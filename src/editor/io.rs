@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +14,7 @@ use crate::worktree;
 /// Larger files show a notice: a 2 MB file stalls the UI for about 2 s while the editor lays it out.
 pub(super) const MAX_BYTES: u64 = 1024 * 1024;
 
-/// The file's text, or why it can't be shown. Never lossy: a decoded file may be saved back.
+/// Never lossy: a decoded file may be saved back.
 pub(super) fn read(file: &Location) -> Result<String, String> {
     let path = &file.path;
     let Host::Ssh(dest) = &file.host else {
@@ -33,12 +33,11 @@ pub(super) fn read(file: &Location) -> Result<String, String> {
     decode(out.stdout)
 }
 
-/// The shell command that prints a remote file, cut one byte past the size limit.
 pub(super) fn remote_read(path: &Path) -> String {
     format!(
         "head -c {} -- {}",
         MAX_BYTES + 1,
-        worktree::quote(&path.to_string_lossy())
+        worktree::remote_path(&path.to_string_lossy())
     )
 }
 
@@ -50,8 +49,8 @@ pub(super) enum Fetched {
     TooLarge(u64),
 }
 
-/// Copies the remote `path` to `local` over ssh, unless it's over `cap` bytes. `progress` gets the
-/// bytes copied and the size, from the moment the size is known; returning false stops the copy.
+/// `progress` gets the bytes copied and the size, from the moment the size is known; returning
+/// false stops the copy.
 pub(super) fn fetch(
     dest: &str,
     path: &Path,
@@ -67,8 +66,7 @@ pub(super) fn fetch(
     )
 }
 
-/// The shell command that prints a remote file's size on a line, then the file unless it's over
-/// `cap`. Run through `sh`, whatever the login shell.
+/// Run through `sh`, whatever the login shell.
 pub(super) fn remote_fetch(path: &Path, cap: u64) -> String {
     let path = worktree::remote_path(&path.to_string_lossy());
     // `$((n))` drops the padding BSD `wc` adds.
@@ -143,8 +141,6 @@ fn receive(
     Err(io::Error::from(io::ErrorKind::Interrupted))
 }
 
-/// A new file name in `$XDG_CACHE_HOME/quay`, defaulting to `~/.cache/quay`, for one fetch of
-/// `remote`.
 pub(super) fn cache_file(remote: &Path) -> io::Result<PathBuf> {
     let absolute = |dir: &OsString| Path::new(dir).is_absolute();
     let cache = std::env::var_os("XDG_CACHE_HOME")
@@ -196,8 +192,7 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| BINARY.into())
 }
 
-/// Writes through a temp file in the same directory and renames it over `path`, keeping the
-/// file's permissions. A symlink is followed, so the link survives and its target changes.
+/// A symlink is followed, so the link survives and its target changes.
 pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let permissions = fs::metadata(&path).ok().map(|m| m.permissions());
@@ -205,8 +200,15 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .file_name()
         .ok_or_else(|| io::Error::other("no file name"))?;
     let tmp = path.with_file_name(format!(".{}.quay-save", name.to_string_lossy()));
+    // Born with the target's mode, never wider, and never through a planted symlink.
+    let mode = permissions.as_ref().map_or(0o666, |p| p.mode() & 0o777);
     let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
+        let _ = fs::remove_file(&tmp);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
         file.write_all(bytes)?;
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
@@ -220,7 +222,6 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-/// What a file looked like on disk: enough to notice that someone else wrote it.
 // ponytail: mtime and size; an edit that keeps the size within the filesystem's timestamp
 // granularity goes unseen. A content hash would catch it, at a reread of every file per tick.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -246,7 +247,6 @@ pub(super) fn conflicts(known: Option<Identity>, now: Option<Identity>) -> bool 
 
 #[derive(Debug)]
 pub enum SaveError {
-    /// The file changed on disk since it was loaded or last saved.
     Changed,
     Io(io::Error),
 }
@@ -266,7 +266,6 @@ impl fmt::Display for SaveError {
     }
 }
 
-/// Writes `bytes` over `path` unless it changed since `known`, and returns how the file looks now.
 pub(super) fn save_file(
     path: &Path,
     bytes: &[u8],

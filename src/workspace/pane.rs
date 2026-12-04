@@ -3,7 +3,6 @@ use std::path::Path;
 use super::*;
 use crate::agent::Session;
 
-/// A pane's content: one terminal, or a whole Claude Code team in tmux.
 pub(super) enum PaneView {
     Terminal(Entity<TerminalView>),
     Team(Entity<TeamsView>),
@@ -27,13 +26,13 @@ impl PaneView {
 
 pub(super) struct Pane {
     pub(super) view: PaneView,
-    /// What the pane runs and where; `launch.path` is its worktree.
+    /// `launch.path` is its worktree.
     pub(super) launch: Launch,
     /// `Some` once the program exited, with its exit code when it has one.
     pub(super) exited: Option<Option<i32>>,
-    /// Follows the agent's log; `None` where none can be read.
+    /// `None` where no log can be read.
     pub(super) tracker: Option<Arc<Mutex<Tracker>>>,
-    /// Token use as last read; for a team, the lead's.
+    /// For a team, the lead's.
     pub(super) usage: Option<Usage>,
     /// The team's tmux session, saved from the start so a restored tab attaches to it.
     pub(super) tmux: Option<String>,
@@ -87,7 +86,6 @@ impl Pane {
         }
     }
 
-    /// Teammates still running in the pane's team, if it holds one.
     pub(super) fn teammates(&self, cx: &App) -> usize {
         match &self.view {
             PaneView::Team(_) => self.running(cx).saturating_sub(1),
@@ -116,7 +114,6 @@ impl Pane {
             }
     }
 
-    /// How many programs the pane runs: a team counts each of its panes.
     pub(super) fn running(&self, cx: &App) -> usize {
         match (&self.view, self.exited) {
             (_, Some(_)) => 0,
@@ -127,7 +124,6 @@ impl Pane {
 }
 
 impl Workspace {
-    /// Starts `launch` in a new terminal for pane `id`, or picks up what `saved` ran.
     pub(super) fn new_pane(
         &mut self,
         id: PaneId,
@@ -325,8 +321,6 @@ impl Workspace {
             .collect()
     }
 
-    /// An agent the user ended becomes a shell in the same place; anything else keeps the
-    /// pane with the exit callout.
     pub(super) fn pane_exited(
         &mut self,
         id: PaneId,
@@ -400,7 +394,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Every pane with a program still running, with how many it runs.
     pub(super) fn live_panes<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Pane, usize)> {
         self.all_tabs()
             .filter_map(Tab::panes)
@@ -409,8 +402,6 @@ impl Workspace {
             .filter(|(_, n)| *n > 0)
     }
 
-    /// Each running agent with how many panes run it, then token use: the active tab's, the
-    /// share of context its focused pane fills, and all tabs' together.
     pub(super) fn status_usage(&self, cx: &Context<Self>) -> Div {
         let counts = Agent::ALL.into_iter().filter_map(|agent| {
             let n: usize = self
@@ -443,7 +434,6 @@ impl Workspace {
             )
     }
 
-    /// `45k · 23% · Σ 210k`; "—" for what no log tells, and only the sum with no tab shown.
     pub(super) fn usage_label(&self) -> String {
         let tokens = |panes: &HashMap<PaneId, Pane>| {
             panes
@@ -554,12 +544,11 @@ fn write_usage(dir: &Path, batch: &mut Unsaved) {
 
 /// Every agent exits 0 when the user ends it (Ctrl+C, Ctrl+D, `/exit`), and non-zero when it
 /// can't start (127 not installed, 1 for an unknown `--resume`), which keeps its error. `None`
-/// is a signal, or a team whose tmux died. A shell that exits never respawns.
+/// is a signal, or a team whose tmux died.
 fn ends_as_shell(agent: Agent, code: Option<i32>) -> bool {
     agent != Agent::Shell && code == Some(0)
 }
 
-/// A shell where `launch` ran, on the same host.
 fn shell_launch(launch: &Launch) -> Launch {
     Launch {
         location: launch.location.clone(),

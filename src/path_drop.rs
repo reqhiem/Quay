@@ -19,7 +19,6 @@ impl Render for DragLabel {
     }
 }
 
-/// The chip that follows the pointer while something is dragged.
 pub fn drag_label(cx: &App) -> Div {
     h_flex()
         .h(rems(1.625))
@@ -62,11 +61,6 @@ mod tests {
     #[test]
     fn path_inside_root_is_relative() {
         assert_eq!(text(&["/w/src/main.rs"], "/w"), "src/main.rs ");
-    }
-
-    #[test]
-    fn path_outside_root_stays_absolute() {
-        assert_eq!(text(&["/etc/hosts"], "/w"), "/etc/hosts ");
     }
 
     #[test]

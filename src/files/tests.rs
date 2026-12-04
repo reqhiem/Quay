@@ -72,6 +72,7 @@ fn parses_status_branch_and_changes() {
 fn icon_for_folders_follow_expansion() {
     assert_eq!(super::icon_for("src", true, false), IconName::Folder);
     assert_eq!(super::icon_for("src", true, true), IconName::FolderOpen);
+    assert_eq!(super::icon_for(".github", true, false), IconName::Folder);
 }
 
 #[test]
@@ -90,17 +91,8 @@ fn icon_for_picks_by_extension_or_name() {
     assert_eq!(icon("yarn.lock"), IconName::FileLock);
     assert_eq!(icon("package-lock.json"), IconName::FileLock);
     assert_eq!(icon("x.tar.gz"), IconName::FileArchive);
-}
-
-#[test]
-fn icon_for_dot_folder_is_a_folder() {
-    assert_eq!(super::icon_for(".github", true, false), IconName::Folder);
-}
-
-#[test]
-fn icon_for_unknown_falls_back_to_file() {
-    assert_eq!(super::icon_for("Makefile", false, false), IconName::File);
-    assert_eq!(super::icon_for("x.weird", false, false), IconName::File);
+    assert_eq!(icon("Makefile"), IconName::File);
+    assert_eq!(icon("x.weird"), IconName::File);
 }
 
 #[test]
@@ -262,7 +254,6 @@ fn snapshot_lists_a_folder_that_isnt_a_checkout() {
         assert_eq!(remote, snapshot(&loc, hidden).unwrap().files);
     }
 
-    // `git init` later turns it into a checkout on the next read.
     let mut init = git_cmd();
     init.arg("-C").arg(&dir).args(["init", "-q"]);
     assert!(init.status().unwrap().success());
@@ -590,7 +581,6 @@ fn a_plain_folder_keeps_its_watches_once_its_budget_is_spent() {
     let skip = std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default();
     let (watcher, partial) = start_watching(&dir, inbox.clone(), skip.clone()).unwrap();
     assert_eq!(partial, None);
-    // a checkout has no cap at all
     assert!(watcher.lock().unwrap().cap.is_some());
 
     fs::create_dir_all(dir.join("b/c")).unwrap();
@@ -608,7 +598,6 @@ fn a_plain_folder_keeps_its_watches_once_its_budget_is_spent() {
     assert_eq!(Some(watches.dirs.len()), watches.cap);
     drop(watches);
 
-    // what was watched before the cap still reports changes
     inbox.lock().unwrap().pending = false;
     fs::write(dir.join("a/f.txt"), "x").unwrap();
     let mut seen = false;
@@ -625,7 +614,6 @@ fn a_plain_folder_keeps_its_watches_once_its_budget_is_spent() {
 
 type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
 
-/// A fresh folder `name` under the temp dir holding `dirs`, and its watcher.
 fn watched_folder(
     name: &str,
     dirs: &[&str],

@@ -13,9 +13,7 @@ pub struct Rect {
 #[derive(Debug, PartialEq)]
 pub enum Layout {
     Pane(Rect, PaneId),
-    /// Children side by side (`{}` in tmux's syntax).
     Row(Rect, Vec<Layout>),
-    /// Children stacked (`[]`).
     Column(Rect, Vec<Layout>),
 }
 
@@ -27,7 +25,6 @@ impl Layout {
         rest.is_empty().then_some(layout)
     }
 
-    /// The whole window's rectangle.
     pub fn rect(&self) -> Rect {
         match self {
             Layout::Pane(rect, _) | Layout::Row(rect, _) | Layout::Column(rect, _) => *rect,
@@ -43,8 +40,8 @@ impl Layout {
         }
     }
 
-    /// The string `select-layout` takes, checksum included. tmux assigns panes to the leaves in
-    /// window order and ignores the ids, so leaves must already be in that order.
+    /// tmux assigns panes to the leaves in window order and ignores the ids, so leaves must
+    /// already be in that order.
     pub fn to_tmux(&self) -> String {
         let mut body = String::new();
         write_node(self, &mut body);
@@ -136,7 +133,6 @@ pub(super) fn checksum(body: &str) -> u16 {
         .fold(0u16, |c, b| c.rotate_right(1).wrapping_add(b.into()))
 }
 
-/// The lead pane `lead_cols` x `rows` in a column on the left, teammates in a grid on the right:
 /// `grid` holds each grid row's height and its panes' widths, top to bottom. tmux rejects sizes
 /// that don't add up, so the heights plus 1-cell borders must make `rows`, and every grid row's
 /// widths plus borders the same width. `panes` is in window order, lead first; `None` when their
@@ -178,7 +174,6 @@ pub fn lead_and_grid(
     (mates.len() == 0).then(|| Layout::Row(window, vec![lead_pane, grid]))
 }
 
-/// A container of one child is that child.
 pub(super) fn collapse(
     container: fn(Rect, Vec<Layout>) -> Layout,
     rect: Rect,

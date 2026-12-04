@@ -1,5 +1,3 @@
-//! Account quotas (5-hour and weekly use) for the agents' accounts, summarised in the status bar.
-
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -179,7 +177,6 @@ impl QuotaCache {
 pub struct QuotaSummary {
     cache: QuotaCache,
     pending: HashMap<Host, Task<()>>,
-    /// Whether the status bar's card is showing.
     open: bool,
     _refresh: Task<()>,
 }
@@ -201,7 +198,6 @@ impl QuotaSummary {
         cx.notify();
     }
 
-    /// The card as the floating window shows it.
     fn card(&self, cx: &App) -> Div {
         let readings = self
             .cache
@@ -509,7 +505,6 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// "max" to "Max"; anything that isn't a plain word is dropped rather than shown.
 fn plan_name(raw: &str) -> Option<String> {
     let mut chars = raw.chars();
     let first = chars.next()?;

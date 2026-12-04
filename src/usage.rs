@@ -1,5 +1,5 @@
-//! Token and context use per pane, read from the agents' local session logs. The formats are
-//! unofficial; rows that don't parse are skipped and a missing log reads as unknown.
+//! The formats are unofficial; rows that don't parse are skipped and a missing log reads as
+//! unknown.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -74,7 +74,6 @@ impl std::ops::Add for Tokens {
     }
 }
 
-/// `45k`, `4.5k`, `1.2M`, `1.3B`.
 pub fn short(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
@@ -85,13 +84,11 @@ pub fn short(n: u64) -> String {
     }
 }
 
-/// Follows the log of one local Claude Code or Codex pane. Blocking I/O: refresh it off the
-/// main thread.
+/// Blocking I/O: refresh it off the main thread.
 pub struct Tracker {
     find: Find,
     started: SystemTime,
     file: Option<PathBuf>,
-    /// Where the next unread line starts.
     offset: u64,
     team: Team,
     /// Claude Code's subagent logs of the session and its teammates, each with its offset, and
@@ -216,7 +213,6 @@ impl Tracker {
         }
     }
 
-    /// The id to start Claude Code with.
     pub fn session_id(&self) -> Option<&str> {
         match &self.find {
             Find::Claude { id, .. } => Some(id),
@@ -498,7 +494,6 @@ fn claude_home() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(|| home().join(".claude"), PathBuf::from)
 }
 
-/// `sessions/YYYY/MM/DD` folders that gained a file since `since`.
 fn codex_days(since: SystemTime) -> Vec<PathBuf> {
     let root = std::env::var_os("CODEX_HOME").map_or_else(|| home().join(".codex"), PathBuf::from);
     let subdirs = |dir: &Path| -> Vec<PathBuf> {
@@ -521,8 +516,6 @@ fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The most recently created file in `dir` that `keep` accepts, with its creation time (the
-/// mtime where the filesystem keeps none).
 fn newest(
     dir: &Path,
     mut keep: impl FnMut(&Path, SystemTime) -> bool,

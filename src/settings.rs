@@ -1,5 +1,3 @@
-//! Appearance preferences in `settings.json`, which they share with the quota hotkey.
-
 use std::io;
 use std::path::Path;
 

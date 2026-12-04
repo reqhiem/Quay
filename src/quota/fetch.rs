@@ -16,7 +16,6 @@ use super::{Limit, Reading, Readings, plan_name};
 use crate::project::Host;
 use crate::worktree;
 
-/// Rollouts scanned for a `token_count` event before giving up on Codex.
 pub(super) const CODEX_SCAN: usize = 20;
 /// First `agy` to run print-mode `/usage` as a command; older ones prompt the model, costing quota.
 pub(super) const AGY_MIN: (u64, u64, u64) = (1, 1, 11);
@@ -57,8 +56,7 @@ pub(super) fn config_dir(var: &str, default: &str) -> Option<PathBuf> {
         .or_else(|| Some(home()?.join(default)))
 }
 
-/// Process groups of commands still running, killed when Quay quits. A group leaves before its
-/// leader is reaped, so a recycled pid is never signalled.
+/// A group leaves before its leader is reaped, so a recycled pid is never signalled.
 static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 fn running() -> MutexGuard<'static, Vec<u32>> {
@@ -71,14 +69,12 @@ fn kill_group(pid: u32) {
     }
 }
 
-/// Kills every command still running, with whatever it started.
 pub(crate) fn kill_running() {
     for pid in running().drain(..) {
         kill_group(pid);
     }
 }
 
-/// Runs `command` with `input` on stdin, returning stdout unless it outlives `timeout`.
 pub(crate) fn run(command: &mut Command, input: Option<&str>, timeout: Duration) -> Option<String> {
     let stdin = if input.is_some() {
         Stdio::piped()
@@ -309,7 +305,7 @@ for _, p in files[:20]:
          if command -v python3 >/dev/null 2>&1; then python3 -c {} \"$sessions\"; \
          else \
            ls -1t \"$sessions\"/*/*/*/rollout-*.jsonl 2>/dev/null | head -n {CODEX_SCAN} | while IFS= read -r f; do \
-             line=$(grep -F '\"token_count\"' \"$f\" 2>/dev/null | grep -F '\"used_percent\"' | tail -n 1); \
+             line=$(grep -F '\"token_count\"' \"$f\" 2>/dev/null | grep -F '\"used_percent\"' | awk '!/\"limit_id\": *\"/ || /\"limit_id\": *\"codex\"/' | tail -n 1); \
              if [ -n \"$line\" ]; then printf '%s\\n' \"$line\"; exit 0; fi; \
            done; \
          fi",
@@ -444,8 +440,8 @@ pub(super) fn antigravity(host: &Host, billed: bool) -> (Option<Reading>, bool) 
     }
 }
 
-/// `PATH` with a private dir first whose `xdg-open` fails. agy runs `xdg-open` for a browser
-/// login whenever it can't refresh its token, ignoring `BROWSER`, and has no option against it.
+/// agy runs `xdg-open` for a browser login whenever it can't refresh its token, ignoring
+/// `BROWSER`, and has no option against it.
 pub(super) fn no_browser_path(runtime: &Path) -> Option<OsString> {
     let dir = runtime.join("quay/no-browser");
     fs::DirBuilder::new()
@@ -566,7 +562,6 @@ pub(super) fn antigravity_limits(reply: &Value) -> Option<Vec<Limit>> {
         let Some(name) = group.get("name").and_then(Value::as_str) else {
             continue;
         };
-        // "Gemini Models" reads "Gemini", "Claude and GPT models" "Claude/GPT".
         let pool = name
             .trim()
             .strip_suffix(" Models")

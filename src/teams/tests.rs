@@ -52,7 +52,6 @@ fn status_should_say_exited_only_for_a_clean_exit() {
     );
 }
 
-/// The bell is kept but hidden while the user is in the pane.
 #[test]
 fn status_should_hide_a_bell_only_while_the_pane_is_focused() {
     assert_eq!(Status::of(None, true, true), Status::Running);
@@ -105,7 +104,7 @@ fn tmux(server: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
 }
 
 /// Whether tmux, asked now, lists a dead pane with no exit status: it hasn't reaped the
-/// process, so Quay can't have the code either (#98).
+/// process, so Quay can't have the code either.
 fn has_unreaped_pane(server: &str) -> bool {
     let list = tmux(
         server,
@@ -118,7 +117,6 @@ fn has_unreaped_pane(server: &str) -> bool {
     })
 }
 
-/// Whether tmux's own screen for `pane` is whole yet lacks `boom`.
 fn tmux_lost_boom(server: &str, pane: PaneId) -> bool {
     let held = tmux(
         server,
@@ -129,7 +127,6 @@ fn tmux_lost_boom(server: &str, pane: PaneId) -> bool {
     })
 }
 
-/// A throwaway tmux server on a socket of its own, killed with its socket on drop.
 struct Server {
     name: String,
     socket: Option<String>,
@@ -164,8 +161,7 @@ impl Server {
         tmux(&self.name, args)
     }
 
-    /// A control client on a new session running `script`, which may drive the session with
-    /// `tmux` itself ($TMUX is this server).
+    /// `script` may drive the session with `tmux` itself ($TMUX is this server).
     fn client(&self, script: &str) -> Command {
         let mut command = Command::new("tmux");
         command.args(["-L", &self.name, "-f", "/dev/null", "-C", "new-session"]);
@@ -187,7 +183,6 @@ impl Drop for Server {
     }
 }
 
-/// A program that splits itself, as Claude does, ends up in our layout.
 #[test]
 fn team_panes_take_our_layout_after_the_program_splits() {
     let _app = crate::terminal::tests::one_app_at_a_time();
@@ -247,7 +242,6 @@ fn team_panes_take_our_layout_after_the_program_splits() {
     );
 }
 
-/// A teammate that rings the bell needs input; one that exits has its exit code.
 #[test]
 fn team_follows_a_bell_and_an_exit() {
     let _app = crate::terminal::tests::one_app_at_a_time();
@@ -320,7 +314,6 @@ fn team_follows_a_bell_and_an_exit() {
     assert!(told.get(), "the team notified once a teammate needed input");
 }
 
-/// A teammate running `script` dies in a team; asserts its screen shows `boom` once.
 fn assert_dead_teammate_keeps_its_output(script: &str) {
     let _app = crate::terminal::tests::one_app_at_a_time();
     let Some(server) = Server::new("dead") else {
@@ -449,7 +442,6 @@ fn team_notifies_its_observers_when_a_late_bell_rings() {
     assert!(told.get());
 }
 
-/// The dead lead stays in its pane, and the team reports the exit as a normal pane does.
 #[test]
 fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
     let _app = crate::terminal::tests::one_app_at_a_time();
@@ -630,7 +622,6 @@ fn sweep_should_end_only_the_sessions_no_tab_will_attach_to() {
     kept.sort();
     assert_eq!(sessions(), kept);
 
-    // Closing a tab ends its team by name, whether a client still shows it or not.
     for name in [ours("saved"), ours("shown")] {
         end(&Host::Local, &server.name, &name).join().unwrap();
     }
@@ -648,7 +639,6 @@ fn a_client_should_start_a_team_whose_lead_exited_again_and_attach_to_a_live_one
     for (name, program) in [("dead", "exit 3"), ("live", "exec sleep 30")] {
         let _ = server.run(&["new-session", "-d", "-s", name, program]);
     }
-    // Attached, the lead's id, dead.
     let lead = |name: &str| {
         let target = format!("={name}");
         let format = "#{session_attached} #{pane_id} #{pane_dead}";

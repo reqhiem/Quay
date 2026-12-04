@@ -61,14 +61,12 @@ pub struct ProjectsSidebar {
     /// Set by the run's first selection: from then on a listing never selects, so it can't wake
     /// a folder put to sleep.
     chosen: bool,
-    /// The open "new worktree" form with the location it belongs to.
     creating: Option<(Location, Entity<NewWorktreeForm>)>,
     /// The open "add SSH location" form with the project it belongs to; `None` makes a new one.
     adding_ssh: Option<(Option<usize>, Entity<AddSshForm>)>,
     status: HashMap<Location, WorktreeStatus>,
     /// Reachability by ssh destination, shared by every location on it.
     hosts: HashMap<String, HostStatus>,
-    /// The open inline name editor.
     renaming: Option<Renaming>,
     /// Takes focus when a form closes, so app shortcuts keep working.
     focus: FocusHandle,
@@ -108,7 +106,6 @@ impl ProjectsSidebar {
             hosts: HashMap::new(),
             _probes: probes,
         };
-        // Saved projects start collapsed but the one holding the saved selection, else the first.
         let expanded = this
             .restore
             .as_ref()
@@ -166,7 +163,6 @@ impl ProjectsSidebar {
         !self.projects.is_empty()
     }
 
-    /// Asks for a folder and adds it as a project with one local location.
     pub fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -457,8 +453,6 @@ impl ProjectsSidebar {
         self.answered(dest, Ok(()), false, cx);
     }
 
-    /// Probes the ssh hosts whose last answer is too old, a few at a time. A host still being
-    /// listed is skipped: the listing answers for it.
     fn probe_due(&mut self, cx: &mut Context<Self>) {
         let running = self.hosts.values().filter(|h| h.probing()).count();
         let due = due_hosts(&self.projects, &self.hosts, Instant::now());
@@ -467,7 +461,7 @@ impl ProjectsSidebar {
         }
     }
 
-    /// Runs `ssh <dest> true` unless a probe of `dest` already runs; `asked` shows it as checking.
+    /// `asked` shows it as checking.
     fn probe(&mut self, dest: String, asked: bool, cx: &mut Context<Self>) {
         let status = self.hosts.entry(dest.clone()).or_default();
         let started = status.start(Instant::now(), asked);
@@ -485,8 +479,8 @@ impl ProjectsSidebar {
         .detach();
     }
 
-    /// What an ssh run on `dest` found, from a probe or not. A host that answers after a failure
-    /// lists again the locations ssh couldn't reach, so its dot and their cards agree.
+    /// A host that answers after a failure lists again the locations ssh couldn't reach, so its
+    /// dot and their cards agree.
     fn answered(
         &mut self,
         dest: &str,
@@ -518,7 +512,6 @@ impl ProjectsSidebar {
         cx.notify();
     }
 
-    /// Lists an unopened location, which connects its host, and selects it once listed.
     fn open(&mut self, location: &Location, cx: &mut Context<Self>) {
         let mut opened = false;
         for state in self
@@ -536,7 +529,6 @@ impl ProjectsSidebar {
         }
     }
 
-    /// Lists `location` again, showing it as loading meanwhile.
     fn retry(&mut self, location: &Location, cx: &mut Context<Self>) {
         for state in self
             .projects

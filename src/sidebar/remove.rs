@@ -3,7 +3,6 @@ use crate::project::set_alias;
 
 pub(super) struct Removed;
 
-/// Body of the remove confirmation: what is deleted, what is lost, and the branch option.
 pub(super) struct RemoveDialog {
     pub(super) focus: FocusHandle,
     /// Open tabs in the worktree; any blocks the removal.
@@ -122,7 +121,6 @@ impl Render for RemoveDialog {
 
 pub(super) struct Confirmed;
 
-/// Body of the location remove confirmation.
 pub(super) struct LocationDialog {
     pub(super) focus: FocusHandle,
     pub(super) body: SharedString,
@@ -168,7 +166,6 @@ impl Render for LocationDialog {
 }
 
 impl ProjectsSidebar {
-    /// Asks before taking a location out of its project; the project's last one takes the project too.
     pub(super) fn remove_location(
         &mut self,
         p: usize,
@@ -293,7 +290,6 @@ impl ProjectsSidebar {
         cx.notify();
     }
 
-    /// Counts the worktree's uncommitted changes in the background, then asks for confirmation.
     pub(super) fn remove_worktree(
         &mut self,
         location: Location,

@@ -1,6 +1,5 @@
-//! Claude Code Teams: one tmux session in control mode, each of its panes a `TerminalView` under
-//! a pane header. Quay lays the panes out in pixels, the lead in a full-height column on the left
-//! and teammates in a grid on the right, then has tmux give each pane the cells that fit in it.
+//! Quay lays the panes out in pixels, the lead in a full-height column on the left and teammates
+//! in a grid on the right, then has tmux give each pane the cells that fit in it.
 
 use std::hash::{BuildHasher as _, RandomState};
 use std::process::Command;
@@ -28,8 +27,6 @@ const SETTLE: Duration = Duration::from_millis(150);
 /// session id, already logged.
 const RESPAWN_WITHIN: Duration = Duration::from_secs(10);
 
-/// The control client for `launch` on Quay's tmux server: attached to the team in `session`, or
-/// to a new one there when it is gone.
 pub fn command(launch: &Launch, session: &str, claude: Option<Session>) -> Command {
     let argv =
         launch
@@ -40,13 +37,12 @@ pub fn command(launch: &Launch, session: &str, claude: Option<Session>) -> Comma
     command
 }
 
-/// A tmux session name for a new team, unique to its pane.
 pub fn session_name() -> String {
     format!("{}{:016x}", prefix(), RandomState::new().hash_one(0u8))
 }
 
-/// How this Quay's session names start, keyed to its saved tabs: a Quay with other tabs on the
-/// same tmux server never sweeps them, nor the sessions earlier Quays named otherwise.
+/// Keyed to the saved tabs: a Quay with other tabs on the same tmux server never sweeps them, nor
+/// the sessions earlier Quays named otherwise.
 fn prefix() -> String {
     let tabs = project::config_file("tabs.json").unwrap_or_default();
     let bytes = tabs.as_os_str().as_encoded_bytes();
@@ -57,9 +53,8 @@ fn prefix() -> String {
     format!("quay-{key:08x}-")
 }
 
-/// Ends the teams this Quay left running on `host`'s tmux server `server` that no tab will attach
-/// to: shown by no client, and not in `keep`, the saved tabs' sessions, or with a dead lead,
-/// which the tab resumes instead. Blocks on `host`.
+/// Ends the teams no tab will attach to: shown by no client, and not in `keep`, the saved tabs'
+/// sessions, or with a dead lead, which the tab resumes instead. Blocks on `host`.
 pub fn sweep(host: &Host, server: &str, keep: &[String]) {
     let list = format!(
         "tmux -L {server} list-panes -a -F '#{{session_attached}} #{{pane_dead}} #{{session_name}}'"
@@ -81,8 +76,8 @@ pub fn sweep(host: &Host, server: &str, keep: &[String]) {
     }
 }
 
-/// The sessions to end, from `list-panes -a` lines: clients, dead, then the session name, each
-/// session's lead first.
+/// `panes` is `list-panes -a` lines: clients, dead, then the session name, each session's lead
+/// first.
 fn stale<'a>(panes: &'a str, prefix: &str, keep: &[String]) -> Vec<&'a str> {
     let mut seen = Vec::new();
     panes
@@ -100,9 +95,8 @@ fn stale<'a>(panes: &'a str, prefix: &str, keep: &[String]) -> Vec<&'a str> {
         .collect()
 }
 
-/// Ends the team in `session` on `host`'s tmux server `server`, off the main thread. By name, as
-/// its control client may be gone (a dropped ssh); a host Quay can't reach keeps it until the
-/// next sweep.
+/// By name, as its control client may be gone (a dropped ssh); a host Quay can't reach keeps it
+/// until the next sweep.
 pub fn end(host: &Host, server: &str, session: &str) -> std::thread::JoinHandle<()> {
     let kill = format!(
         "tmux -L {server} kill-session -t {}",
@@ -112,8 +106,8 @@ pub fn end(host: &Host, server: &str, session: &str) -> std::thread::JoinHandle<
     std::thread::spawn(move || drop(on(&host, &kill).output()))
 }
 
-/// A shell line ending the team in `session` on tmux server `server` if its lead has exited, so
-/// the client attaching next starts it again with the lead resumed instead of showing it dead.
+/// A shell line ending the team if its lead has exited, so the client attaching next starts it
+/// again with the lead resumed instead of showing it dead.
 pub fn end_if_lead_exited(server: &str, session: &str) -> String {
     let session = quote(&format!("={session}"));
     format!(
@@ -121,7 +115,6 @@ pub fn end_if_lead_exited(server: &str, session: &str) -> String {
     )
 }
 
-/// `script` run by the shell on `host`.
 fn on(host: &Host, script: &str) -> Command {
     match host {
         Host::Local => {
@@ -146,11 +139,9 @@ pub struct TeamsView {
     error: Option<String>,
     /// In layout order.
     panes: Vec<TeamPane>,
-    /// Window order, the lead first, with each pane's name and exit.
+    /// Window order, the lead first.
     info: Vec<PaneInfo>,
-    /// The layout tmux last confirmed.
     layout: Option<Layout>,
-    /// The pane keys go to.
     focused: Option<PaneId>,
     focus: FocusHandle,
     metrics: Option<Metrics>,
@@ -175,11 +166,9 @@ impl TeamsView {
         self
     }
 
-    /// `command` starts the control client, e.g. [`command`].
     pub fn new(command: Command, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        // Focus given to the team goes on to the pane that had it.
         let forward = cx.on_focus(&focus, window, |this, window, cx| {
             this.focus_pane(window, cx)
         });
@@ -245,7 +234,6 @@ impl TeamsView {
         }
     }
 
-    /// Panes running in the team, the lead included.
     pub fn live_panes(&self) -> usize {
         let dead = self.info.iter().filter(|i| i.exit.is_some()).count();
         if self.ended {
@@ -266,7 +254,6 @@ impl TeamsView {
         })
     }
 
-    /// What `pane`'s header says: the bell is kept but not shown while the user is in the pane.
     fn status(&self, pane: &TeamPane, window: &Window, cx: &App) -> Status {
         let info = self.info.iter().find(|i| i.id == pane.id);
         let (exit, asks) = info.map_or((None, false), |i| (i.exit, i.asks));
@@ -281,7 +268,7 @@ impl TeamsView {
             .any(|pane| self.status(pane, window, cx) == Status::NeedsInput)
     }
 
-    /// Applies what the client reported; `true` once the session is gone.
+    /// `true` once the session is gone.
     fn apply(&mut self, changes: Vec<Change>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         for change in changes {
             match change {
@@ -324,8 +311,6 @@ impl TeamsView {
         false
     }
 
-    /// Creates views for new panes, drops those of closed ones and sizes the rest, all from the
-    /// layout tmux confirmed.
     fn set_layout(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -402,8 +387,6 @@ impl TeamsView {
         (listed == confirmed).then_some(order)
     }
 
-    /// Declares the window size our layout needs, then puts the panes in it, unless they
-    /// already are.
     fn impose(&mut self) {
         let Some(order) = self.order() else {
             return;
@@ -442,8 +425,7 @@ impl TeamsView {
         self.sent = Some((wanted, tries));
     }
 
-    /// The workspace's pane header: "team-lead" or the teammate's name. Marked focused only
-    /// while the team holds focus, as the workspace marks only one pane.
+    /// Marked focused only while the team holds focus, as the workspace marks only one pane.
     fn header(
         &self,
         pane: &TeamPane,
@@ -463,7 +445,6 @@ impl TeamsView {
         let focused = team_focused && self.focused == Some(pane.id);
         let status = self.status(pane, window, cx);
         let (dot, id) = (status.dot(cx), pane.id);
-        // A long name truncates in a narrow pane.
         let name = div().min_w_0().truncate().child(name);
         header_bar(Agent::ClaudeCode, name, dot, focused, cx)
             .when_some(status.word(), |row, word| {
@@ -475,7 +456,6 @@ impl TeamsView {
                         .child(format!("· {word}")),
                 )
             })
-            // A dead pane stays until closed, as it would in tmux.
             .when(exit.is_some(), |row| {
                 row.child(
                     Button::new(("close-pane", id))
@@ -494,14 +474,11 @@ impl TeamsView {
     }
 }
 
-/// What a pane header says about its program, besides its name.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Status {
     Running,
-    /// Rang the bell, or a hook said it asks, and the user hasn't typed since.
     NeedsInput,
     Exited,
-    /// Exited with a non-zero code, or killed by a signal.
     Failed,
 }
 
@@ -517,7 +494,6 @@ impl Status {
         }
     }
 
-    /// The dot's color, as the workspace's pane headers paint it.
     fn dot(&self, cx: &App) -> Hsla {
         let theme = cx.theme();
         match self {

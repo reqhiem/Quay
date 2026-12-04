@@ -11,8 +11,8 @@ use gpui_kit::*;
 /// A label, whether it is destructive, and what it does once the dialog has closed.
 pub(crate) type Choice = (&'static str, bool, Rc<dyn Fn(&mut Window, &mut App)>);
 
-/// Asks before something that can't be undone. Enter never runs a choice: the dialog's focus
-/// starts on its text, so Enter cancels, and only a click runs one.
+/// Enter never runs a choice: the dialog's focus starts on its text, so Enter cancels, and only
+/// a click runs one.
 pub(crate) fn confirm(
     window: &mut Window,
     cx: &mut App,

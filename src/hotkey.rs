@@ -26,7 +26,6 @@ struct Binding {
 impl FromStr for Binding {
     type Err = String;
 
-    /// `ctrl-alt-q`: modifiers (`ctrl`, `alt`, `shift`, `super`) then one letter or digit.
     fn from_str(text: &str) -> Result<Self, String> {
         let lower = text.to_ascii_lowercase();
         let mut words: Vec<&str> = lower.split(['-', '+']).map(str::trim).collect();
@@ -93,8 +92,6 @@ fn configured() -> (Result<Binding, String>, bool) {
     }
 }
 
-/// Registers the hotkey. A failure is logged, and also reaches the user as a `Command::Notice`
-/// when [`notifies`] says so.
 pub fn start(executor: &BackgroundExecutor, sender: Sender<Command>) {
     let (binding, explicit) = configured();
     let report = {

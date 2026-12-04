@@ -40,9 +40,7 @@ actions!(
 );
 
 const CONTEXT: &str = "FileView";
-/// Added to the file view's body while an image or a PDF's pages show.
 const IMAGE_CONTEXT: &str = "ImageViewer";
-/// Added with the image's context while a PDF's pages show.
 const PDF_CONTEXT: &str = "PdfViewer";
 
 pub fn init(cx: &mut App) {
@@ -107,7 +105,6 @@ fn language_label(path: &Path) -> String {
     }
 }
 
-/// A rendered stand-in for the source: Markdown as a document, CSV as a table, SVG as an image.
 enum Preview {
     Markdown(SharedString),
     Csv(Entity<TableState<Csv>>),
@@ -127,8 +124,8 @@ enum Body {
     Notice(SharedString),
 }
 
-/// A text's length and hash: what the buffer is compared to, to tell whether it is still the
-/// loaded or saved text (an undo back to it clears the dirty dot).
+/// What the buffer is compared to, to tell whether it is still the loaded or saved text (an undo
+/// back to it clears the dirty dot).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Fingerprint {
     len: usize,
@@ -150,23 +147,18 @@ pub enum FileEvent {
     Saved,
 }
 
-/// A file tab's content: a code editor, a rendered preview, an image, or why it can't be shown.
 pub struct FileView {
-    /// Files on a remote host open read-only.
     file: Location,
-    /// The worktree the file is in; the header shows the path relative to it.
     root: PathBuf,
     kind: Kind,
     body: Body,
     dirty: bool,
-    /// The text as loaded or last saved.
     saved: Fingerprint,
     /// The file on disk as loaded or last saved; `None` while not loaded.
     disk: Option<Identity>,
     /// The disk now, when it differs from `disk` and the buffer has unsaved edits or the file
     /// is gone: shown as a banner. `Some(None)` is a deleted file.
     stale: Option<Option<Identity>>,
-    /// Where a drag to pan last was.
     drag: Option<Point<Pixels>>,
     files: Entity<FilesPanel>,
     focus: FocusHandle,
@@ -248,7 +240,7 @@ impl FileView {
         self.dirty
     }
 
-    /// Reads the file in the background. Unsaved edits are kept, and flagged, unless `discard`.
+    /// Unsaved edits are kept, and flagged, unless `discard`.
     fn load(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Opened by the next render, so a tab nobody shows takes no worker.
         self.pdf_wanted = self.kind == Kind::Pdf;
@@ -322,7 +314,6 @@ impl FileView {
         });
     }
 
-    /// The image viewer on screen: an image's, or an SVG's preview.
     fn viewer(&self) -> Option<&Viewer> {
         match &self.body {
             Body::Image(viewer)
@@ -345,7 +336,6 @@ impl FileView {
         }
     }
 
-    /// The decoded image on screen, if any.
     fn picture(&self) -> Option<Arc<RenderImage>> {
         match &self.viewer()?.state {
             State::Shown(picture) => Some(picture.image.clone()),
@@ -353,7 +343,6 @@ impl FileView {
         }
     }
 
-    /// The textures on screen: an image's, or a PDF's rendered pages.
     fn textures(&self) -> Vec<Arc<RenderImage>> {
         match self.document() {
             Some(doc) => doc.images(),
@@ -361,7 +350,6 @@ impl FileView {
         }
     }
 
-    /// Shows `body`, freeing the textures of what it replaces.
     fn replace_body(&mut self, body: Body, window: &mut Window, cx: &mut App) {
         for image in self.textures() {
             cx.drop_image(image, Some(window));
@@ -402,7 +390,6 @@ impl FileView {
             return cx.notify();
         }
         let crlf = text.contains("\r\n");
-        // A reload keeps showing the source, or the rendered view, the user was on.
         let preview = match &self.body {
             Body::Text { preview: None, .. } => None,
             _ => self.preview(&text, window, cx),
@@ -481,8 +468,6 @@ impl FileView {
         editor
     }
 
-    /// Compares the file with the disk on every tick: a clean buffer or an image reloads
-    /// silently, one with unsaved edits, or whose file is gone, gets the banner.
     fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_readonly()
             || !matches!(self.body, Body::Text { .. } | Body::Image(_) | Body::Pdf(_))
@@ -525,7 +510,6 @@ impl FileView {
         }
     }
 
-    /// Rasterizes the SVG `text` in the background, into the preview this returns.
     fn render_svg(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Viewer {
         let (bytes, svg) = (text.to_owned().into_bytes(), cx.svg_renderer());
         let len = Some(bytes.len() as u64);
@@ -581,7 +565,6 @@ impl FileView {
         cx.notify();
     }
 
-    /// The file's name, for dialogs and messages.
     pub fn name(&self) -> String {
         self.file
             .path
@@ -589,15 +572,13 @@ impl FileView {
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
     }
 
-    /// The path relative to the worktree.
     pub fn relative_path(&self) -> String {
         let path = self.file.path.strip_prefix(&self.root);
         path.unwrap_or(&self.file.path).display().to_string()
     }
 
-    /// Saves the editor's text if it changed since it was loaded or last saved. Refuses with
-    /// [`SaveError::Changed`] to overwrite a file that changed on disk, unless `overwrite`.
-    /// Read-only files are never written.
+    /// Refuses with [`SaveError::Changed`] to overwrite a file that changed on disk, unless
+    /// `overwrite`.
     pub fn write(&mut self, overwrite: bool, cx: &mut Context<Self>) -> Result<(), SaveError> {
         let Body::Text { editor, .. } = &self.body else {
             return Ok(());

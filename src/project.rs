@@ -14,7 +14,6 @@ pub enum Host {
 }
 
 impl Host {
-    /// The name shown for the host: this machine's hostname, or the ssh destination.
     pub fn label(&self) -> String {
         match self {
             Host::Local => HOSTNAME.clone(),
@@ -64,7 +63,6 @@ pub struct Location {
 }
 
 impl Location {
-    /// The folder's own name, which a card shows until it gets an alias.
     pub fn folder_name(&self) -> String {
         match self.path.file_name().filter(|n| *n != "~") {
             Some(name) => name.to_string_lossy().into_owned(),
@@ -84,7 +82,6 @@ pub struct Project {
     pub aliases: Vec<(Location, String)>,
 }
 
-/// What a folder's card shows: its alias, else its folder name.
 pub fn display_name(aliases: &[(Location, String)], folder: &Location) -> String {
     aliases
         .iter()
@@ -110,7 +107,6 @@ pub fn project_name(entered: &str, first: &Location) -> String {
 }
 
 impl Project {
-    /// A project with one local location at `path`, named after its directory.
     pub fn local(path: PathBuf) -> Self {
         let location = Location {
             host: Host::Local,
@@ -124,7 +120,6 @@ impl Project {
     }
 }
 
-/// Concrete `Host` aliases from `~/.ssh/config` and the files it includes; empty when there is none.
 pub fn ssh_aliases() -> Vec<String> {
     std::env::var_os("HOME").map_or_else(Vec::new, |home| {
         let ssh = Path::new(&home).join(".ssh");
@@ -132,7 +127,6 @@ pub fn ssh_aliases() -> Vec<String> {
     })
 }
 
-/// Aliases in `file`, then in its `Include`s, `depth` levels deep.
 fn aliases_in(file: &Path, ssh_dir: &Path, depth: u8) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(file) else {
         return Vec::new();
@@ -153,7 +147,6 @@ fn aliases_in(file: &Path, ssh_dir: &Path, depth: u8) -> Vec<String> {
     aliases
 }
 
-/// The words after `keyword` on each line that starts with it, ignoring case.
 fn keyword_values<'a>(config: &'a str, keyword: &str) -> Vec<&'a str> {
     config
         .lines()
@@ -191,7 +184,6 @@ fn expand_include(pattern: &str, ssh_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// `*` and `?` matching, as ssh does for Include file names.
 fn wildcard(pattern: &str, name: &str) -> bool {
     match (pattern.chars().next(), name.chars().next()) {
         (None, None) => true,
@@ -208,7 +200,6 @@ fn wildcard(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// The `Host` names in an ssh config, in file order. Wildcard and negated patterns are skipped.
 fn parse_ssh_aliases(config: &str) -> Vec<String> {
     let mut aliases: Vec<String> = Vec::new();
     for line in config.lines() {
@@ -255,7 +246,6 @@ pub struct Worktree {
     pub head: String,
 }
 
-/// `$XDG_CONFIG_HOME/quay/{name}`, defaulting to `~/.config`.
 pub fn config_file(name: &str) -> Option<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
@@ -264,7 +254,6 @@ pub fn config_file(name: &str) -> Option<PathBuf> {
     Some(config.join("quay").join(name))
 }
 
-/// The saved projects; empty when none were saved yet.
 pub fn load() -> Vec<Project> {
     config_file("projects.json").map_or_else(Vec::new, |file| load_from(&file))
 }
@@ -344,7 +333,7 @@ mod tests {
 
         std::fs::write(&file, "not json").unwrap();
         assert!(load_from::<Vec<Project>>(&file).is_empty());
-        assert!(file.with_extension("json.bak").exists());
+        assert!(!file.exists() && file.with_extension("json.bak").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,9 +1,8 @@
 use super::*;
 
 impl Workspace {
-    /// The quota hotkey: closes the floating card if it is open, else toggles the status bar's
-    /// while Quay is focused, else opens a window of its own. `focused` overrides gpui's view of
-    /// focus, which an X11 key grab disturbs. `token` lets the window take focus on Wayland.
+    /// `focused` overrides gpui's view of focus, which an X11 key grab disturbs. `token` lets
+    /// the window take focus on Wayland.
     pub(crate) fn toggle_quota(
         &mut self,
         focused: Option<bool>,
@@ -30,8 +29,8 @@ impl Workspace {
         }
     }
 
-    /// What is selected, the quota in the window's true centre, then usage. Both sides grow
-    /// from a zero basis, so they stay equal however much each holds.
+    /// The quota in the window's true centre. Both sides grow from a zero basis, so they stay
+    /// equal however much each holds.
     pub(super) fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let has_projects = self.sidebar.read(cx).has_projects();
         let left = match (has_projects, &self.current) {

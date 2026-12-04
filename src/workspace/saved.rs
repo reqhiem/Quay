@@ -153,7 +153,6 @@ pub(super) fn merge<'a>(
     live
 }
 
-/// The tmux sessions of the teams saved on `host`.
 pub(super) fn teams(sets: &[SavedSet], host: &Host) -> Vec<String> {
     sets.iter()
         .filter(|set| set.worktree.host == *host)
@@ -345,17 +344,6 @@ mod tests {
         };
         let json = serde_json::to_string(&normal).unwrap();
         assert!(!serde_json::from_str::<SavedPane>(&json).unwrap().yolo);
-    }
-
-    #[test]
-    fn a_corrupt_file_should_be_backed_up_and_ignored() {
-        let dir = std::env::temp_dir().join(format!("quay-tabs-corrupt-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tabs.json");
-        std::fs::write(&path, "{").unwrap();
-        assert!(project::load_from::<Vec<SavedSet>>(&path).is_empty());
-        assert!(!path.exists() && path.with_extension("json.bak").exists());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

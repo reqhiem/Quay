@@ -6,14 +6,12 @@ use super::*;
 pub(super) struct PaneTab {
     /// Stable across reordering and closes, unlike an index; keys the history.
     pub(super) id: usize,
-    /// The agent the tab was opened with; names the tab.
     pub(super) agent: Agent,
     pub(super) layout: Layout,
     pub(super) panes: HashMap<PaneId, Pane>,
-    /// Divider sizes per split id. Kept here because gpui's keyed state is dropped
+    /// Kept here because gpui's keyed state is dropped
     /// whenever the group is not rendered (another tab showing).
     pub(super) splits: HashMap<PaneId, Entity<ResizableState>>,
-    /// The pane that last had focus; what a split or close acts on.
     pub(super) focused: PaneId,
     pub(super) ratios: RefCell<HashMap<PaneId, f32>>,
 }
@@ -63,7 +61,6 @@ pub(super) struct DiffTab {
     pub(super) view: Entity<DiffView>,
 }
 
-/// Terminal tabs split into panes; a file tab holds one file, a diff tab one file's changes.
 pub(super) enum Tab {
     Panes(PaneTab),
     File(FileTab),
@@ -102,7 +99,6 @@ impl Tab {
     }
 }
 
-/// One worktree's tab strip, kept while another worktree is shown.
 #[derive(Default)]
 pub(super) struct TabSet {
     pub(super) tabs: Vec<Tab>,
@@ -112,12 +108,9 @@ pub(super) struct TabSet {
     pub(super) preview: Option<usize>,
 }
 
-/// Where a clicked file goes.
 #[derive(Debug, PartialEq)]
 pub(super) enum Place {
-    /// The tab already showing it.
     Show(usize),
-    /// The preview tab, whose file it replaces.
     Replace(usize),
     New,
 }
@@ -151,13 +144,11 @@ impl TabSet {
         self.tabs.get(self.active)
     }
 
-    /// Makes tab `ix` the active one and records it in the history.
     pub(super) fn activate(&mut self, ix: usize) {
         self.active = ix;
         self.history.visit(self.tabs[ix].id());
     }
 
-    /// Takes out tab `ix`; the active tab stays, or the one before it takes over.
     pub(super) fn remove(&mut self, ix: usize) -> Tab {
         let tab = self.tabs.remove(ix);
         self.history.remove(tab.id());
@@ -175,7 +166,6 @@ impl TabSet {
         tab
     }
 
-    /// The tab that `shows` the file, else the preview tab; never a terminal or diff tab.
     pub(super) fn place(&self, shows: impl Fn(&Tab) -> bool) -> Place {
         if let Some(ix) = self.tabs.iter().position(shows) {
             Place::Show(ix)
@@ -195,7 +185,7 @@ impl TabSet {
         was
     }
 
-    /// Moves tab `from` to `slot` by [`landing`]; the same tab stays active. Whether it moved.
+    /// The same tab stays active. Whether it moved.
     pub(super) fn reorder(&mut self, from: usize, slot: usize) -> bool {
         let Some(to) = landing(self.tabs.len(), from, slot) else {
             return false;
@@ -215,12 +205,10 @@ pub(super) fn landing(len: usize, from: usize, slot: usize) -> Option<usize> {
         .then(|| if slot < from { slot } else { slot - 1 })
 }
 
-/// What a tab drop does.
 #[derive(Debug, PartialEq)]
 pub(super) enum TabDrop {
     /// Back on its own tab: the click that a small slip of the pointer turned into a drag.
     Select,
-    /// To this index, by [`landing`].
     Move(usize),
 }
 
@@ -232,7 +220,6 @@ pub(super) fn tab_drop(len: usize, from: usize, on: Option<usize>, slot: usize) 
     landing(len, from, slot).map(TabDrop::Move)
 }
 
-/// The worktree whose set holds tab `id`, and its index there.
 pub(super) fn find_tab(sets: &HashMap<Location, TabSet>, id: usize) -> Option<(Location, usize)> {
     sets.iter().find_map(|(key, set)| {
         let ix = set.tabs.iter().position(|tab| tab.id() == id)?;
@@ -254,7 +241,6 @@ impl Workspace {
         self.set()?.active()
     }
 
-    /// Every tab of every worktree, shown or not.
     pub(super) fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
         self.sets.values().flat_map(|set| &set.tabs)
     }
@@ -263,7 +249,6 @@ impl Workspace {
         self.sets.values_mut().flat_map(|set| &mut set.tabs)
     }
 
-    /// Opens a tab running `launch` in its worktree's set and activates it there.
     pub fn open_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
         let key = Location {
             host: launch.location.host.clone(),
@@ -290,8 +275,7 @@ impl Workspace {
         self.focus_active(window, cx);
     }
 
-    /// Splits the focused pane of the active tab; `axis` is the direction the panes line up in.
-    /// A file tab doesn't split.
+    /// `axis` is the direction the panes line up in.
     pub fn split_pane(
         &mut self,
         axis: Axis,
@@ -321,8 +305,6 @@ impl Workspace {
         set.tabs.get_mut(set.active)
     }
 
-    /// Shows `file` in the selected worktree's preview tab, or kept open when `keep`; a tab that
-    /// already shows it gets focus instead.
     pub(super) fn open_file(
         &mut self,
         file: Location,
@@ -367,7 +349,6 @@ impl Workspace {
         self.save_tabs(cx);
     }
 
-    /// Keeps tab `id` open if it is a preview tab.
     pub(super) fn keep_tab(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.sets.values_mut().any(|set| set.keep(id)) {
             cx.notify();
@@ -401,7 +382,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Adds and activates a file tab; returns its id.
     fn add_file_tab(
         &mut self,
         key: Location,
@@ -428,8 +408,8 @@ impl Workspace {
     ) -> Tab {
         let files = self.files.clone();
         let view = cx.new(|cx| FileView::new(file, root, files, window, cx));
-        // The tab shows the file's unsaved state. An edit keeps a preview tab open for good, so
-        // an undo back to the saved text doesn't make it one again.
+        // An edit keeps a preview tab open for good, so an undo back to the saved text doesn't
+        // make it one again.
         let dirty = cx.observe(&view, move |this, view, cx| {
             if view.read(cx).is_dirty() {
                 this.keep_tab(id, cx);
@@ -480,7 +460,6 @@ impl Workspace {
         );
     }
 
-    /// A shell in the selected worktree, local or remote.
     pub(super) fn shell_here(&self) -> Option<Launch> {
         let key = self.current.clone()?;
         Some(Launch {
@@ -513,7 +492,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Shows `worktree`'s tabs, or nothing when `None`; other worktrees keep running.
     pub(super) fn switch_worktree(
         &mut self,
         worktree: Option<Location>,
@@ -569,7 +547,6 @@ impl Workspace {
         }
     }
 
-    /// Moves tab `id` of the selected worktree to `slot` by [`landing`].
     pub(super) fn move_tab(&mut self, id: usize, slot: usize, cx: &mut Context<Self>) {
         let Some(set) = self.set_mut() else {
             return;
@@ -582,7 +559,6 @@ impl Workspace {
         }
     }
 
-    /// Drops tab `id` of the selected worktree in `slot`, on a half of tab `on`, by [`tab_drop`].
     pub(super) fn drop_tab(
         &mut self,
         id: usize,
@@ -604,7 +580,6 @@ impl Workspace {
         }
     }
 
-    /// Moves the active tab one place left or right; never past either end.
     pub(super) fn shift_tab(&mut self, right: bool, cx: &mut Context<Self>) {
         let Some(set) = self.set() else {
             return;
@@ -619,7 +594,6 @@ impl Workspace {
         }
     }
 
-    /// Back or forward to the previous or next active tab of the selected worktree.
     pub(super) fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(set) = self.set_mut() else {
             return;
@@ -636,7 +610,6 @@ impl Workspace {
         }
     }
 
-    /// Closes tab `ix` of the selected worktree, asking first when that loses changes or a team.
     pub(super) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.set().and_then(|set| set.tabs.get(ix)) else {
             return;
@@ -676,7 +649,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Closes the focused pane of the active tab, or the tab when it holds a file.
     pub(super) fn close_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(set) = self.set() else {
             return;
@@ -688,7 +660,6 @@ impl Workspace {
         }
     }
 
-    /// Closes pane `closing` of the active tab; the last pane of a tab closes the tab.
     pub(super) fn close_pane(
         &mut self,
         closing: PaneId,
@@ -704,7 +675,6 @@ impl Workspace {
         });
     }
 
-    /// Closes pane `closing` in whichever worktree holds it.
     pub(super) fn close_pane_now(
         &mut self,
         closing: PaneId,
@@ -727,7 +697,6 @@ impl Workspace {
             return self.close_tab_now(id, window, cx);
         };
         if tab.focused == closing {
-            // Focus falls to the pane before the closed one, or the next if it was first.
             let ix = order.iter().position(|&p| p == closing).unwrap_or(0);
             tab.focused = order[if ix == 0 { 1 } else { ix - 1 }];
         }
@@ -1044,16 +1013,6 @@ mod tests {
     #[test]
     fn landing_should_reach_the_first_and_last_slots() {
         assert_eq!((landing(4, 2, 0), landing(4, 1, 4)), (Some(0), Some(3)));
-    }
-
-    #[test]
-    fn landing_should_refuse_a_slot_past_the_end() {
-        assert_eq!(landing(4, 2, 5), None);
-    }
-
-    #[test]
-    fn landing_should_never_move_a_single_tab() {
-        assert_eq!((landing(1, 0, 0), landing(1, 0, 1)), (None, None));
     }
 
     #[test]

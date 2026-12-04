@@ -70,7 +70,6 @@ impl Render for QuotaWindow {
     }
 }
 
-/// The card's height, from its padding, header, and per block a rule, a title and its rows.
 /// Estimated at Medium for the open bounds, because the card hasn't been laid out yet; `fit`
 /// corrects it from the first frame.
 fn height(quota: &QuotaSummary) -> Pixels {
@@ -94,8 +93,7 @@ fn outer_size(card: Size<Pixels>, pad: Edges<Pixels>) -> Size<Pixels> {
     )
 }
 
-/// Resizes the window to the laid-out card. Rounded up, as the window is whole pixels while text
-/// heights in rem are not.
+/// Rounded up, as the window is whole pixels while text heights in rem are not.
 fn fit(card: Size<Pixels>, window: &mut Window) {
     let want = outer_size(card, window_paddings(window)).map(|side| side.ceil());
     let have = window.bounds().size;

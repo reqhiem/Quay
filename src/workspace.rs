@@ -98,14 +98,12 @@ type PaneId = usize;
 pub struct Workspace {
     sidebar: Entity<ProjectsSidebar>,
     files: Entity<FilesPanel>,
-    /// One tab strip per worktree, keyed like [`WorktreeSelected`]. Hidden sets keep running.
     // shortcut: a worktree deleted outside Quay keeps its set, unreachable until it is listed again.
     sets: HashMap<Location, TabSet>,
     pending: HashMap<Location, SavedSet>,
     written: Vec<SavedSet>,
-    /// Hosts whose tmux server was swept of teams no tab will attach to.
     swept: HashSet<Host>,
-    /// The worktree selected in the sidebar, whose tabs are shown; set only from its event.
+    /// Set only from the sidebar's event.
     current: Option<Location>,
     next_pane: PaneId,
     /// Holds focus while no tab is shown, so the workspace's shortcuts keep working.
@@ -114,9 +112,8 @@ pub struct Workspace {
     files_open: bool,
     ports: Entity<PortsSummary>,
     quota: Entity<QuotaSummary>,
-    /// The hotkey's floating card, if one is open; stale once it closes itself.
+    /// The floating card; stale once it closes itself.
     quota_window: Option<AnyWindowHandle>,
-    /// The last tab drag's ghost; see [`Workspace::dragged`].
     dragging: Option<WeakEntity<title_bar::TabGhost>>,
     /// Each pane's requests as last read, until sent to `usage_writer`.
     unsaved: Unsaved,
@@ -174,7 +171,6 @@ impl Workspace {
             window,
             |this, _, event: &FileRequest, window, cx| this.file_request(event, window, cx),
         );
-        // Alt+F4 and the window manager's close; the title bar's own button asks the same.
         let workspace = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             workspace

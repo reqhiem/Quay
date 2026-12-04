@@ -8,7 +8,6 @@ use crate::sidebar;
 const INSET: Rems = rems(0.5);
 
 impl Workspace {
-    /// Tab `ix` of the selected worktree.
     fn tab(
         &self,
         ix: usize,
@@ -197,7 +196,6 @@ impl Workspace {
             })
     }
 
-    /// The selected worktree's tab being dragged, by index.
     fn dragged(&self, cx: &App) -> Option<usize> {
         // gpui has no drag-end event, but the ghost lives exactly as long as its drag.
         let ghost = self.dragging.as_ref()?.upgrade()?;
@@ -206,8 +204,6 @@ impl Workspace {
         set.tabs.iter().position(|tab| tab.id() == id)
     }
 
-    /// Makes `zone`, on a half of tab `on`, drop the tab dragged `from` into `slot`, its border
-    /// lit as the insertion line unless the drop wouldn't move the tab.
     fn drop_slot(
         &self,
         zone: Div,
@@ -226,8 +222,6 @@ impl Workspace {
         }))
     }
 
-    /// One 32px row per Figma: logo, menu, sidebar toggle, tabs, new tab, drag space,
-    /// files toggle, then the window controls TitleBar adds.
     pub(super) fn title_bar(
         &self,
         window: &Window,
@@ -433,14 +427,12 @@ impl Workspace {
 /// A tab being dragged in the strip, by id.
 struct DraggedTab(usize);
 
-/// What a tab's icon shows: its agent, or its file's type.
 #[derive(Clone, Copy)]
 enum Mark {
     Agent(Agent),
     Icon(IconName),
 }
 
-/// A tab's icon and label, italic with an Eye while it is a preview.
 fn face(
     mark: Mark,
     label: SharedString,
@@ -471,7 +463,6 @@ fn face(
     [icon, title].into_iter().chain(eye)
 }
 
-/// What follows the pointer while a tab is dragged.
 pub(super) struct TabGhost {
     id: usize,
     offset: Point<Pixels>,

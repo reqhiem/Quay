@@ -31,7 +31,6 @@ pub use pty::shell;
 pub(crate) use pty::{INBOX_LIMIT, Inbox, without_inherited_env};
 use pty::{pump, read, spawn, window_size, writer};
 
-/// Where a terminal's typed and reported bytes go.
 type Sink = Box<dyn Fn(&[u8])>;
 
 pub struct TerminalView {
@@ -55,7 +54,6 @@ pub struct TerminalView {
     mouse_cell: Option<(usize, usize)>,
     /// A tmux pane: tmux sizes it from the layout and answers terminal queries itself.
     tmux: bool,
-    /// Rang the bell since the user last typed.
     waiting: bool,
     _reader: Option<Task<()>>,
     _keys: Subscription,
@@ -99,8 +97,7 @@ impl TerminalView {
         view
     }
 
-    /// A tmux pane's view: output from `inbox`, input to `keys`, `cols` x `rows` until its
-    /// owner sets the size tmux confirms.
+    /// `cols` x `rows` until its owner sets the size tmux confirms.
     pub(crate) fn tmux_pane(
         inbox: Arc<FairMutex<Inbox>>,
         keys: impl Fn(&[u8]) + 'static,
@@ -208,7 +205,6 @@ impl TerminalView {
         }
     }
 
-    /// Saves the image on the pane's host and pastes its path, as for a dropped file.
     fn paste_image(&mut self, image: Image, cx: &mut Context<Self>) {
         let Some(host) = self.image_host.clone() else {
             return;
@@ -238,7 +234,6 @@ impl TerminalView {
         self.input(&paste_bytes(text, bracketed), cx);
     }
 
-    /// What the user types or pastes: it brings the view back to the newest output.
     fn input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if std::mem::take(&mut self.waiting) {
             cx.notify();
@@ -252,7 +247,6 @@ impl TerminalView {
         self.write(bytes);
     }
 
-    /// The grid cell under a window position, and which half of it.
     fn cell_at(&self, position: Point<Pixels>) -> (GridPoint, Side) {
         let term = &self.emulator.term;
         let x = ((position.x - self.origin.x) / self.cell.width).max(0.);
@@ -268,7 +262,6 @@ impl TerminalView {
         (GridPoint::new(Line(line), Column(col)), side)
     }
 
-    /// The 0-based viewport cell under a window position, clamped to the screen.
     fn viewport_cell(&self, position: Point<Pixels>) -> (usize, usize) {
         let term = &self.emulator.term;
         let x = ((position.x - self.origin.x) / self.cell.width).max(0.) as usize;
@@ -276,7 +269,6 @@ impl TerminalView {
         (x.min(term.columns() - 1), y.min(term.screen_lines() - 1))
     }
 
-    /// The grid cell under a window position, or `None` when outside the grid.
     fn grid_cell_at(&self, position: Point<Pixels>) -> Option<GridPoint> {
         if self.cell.width <= px(0.) || self.cell.height <= px(0.) {
             return None;
@@ -491,7 +483,6 @@ impl TerminalView {
         self.waiting
     }
 
-    /// Whether the user is typing into this terminal: it has keyboard focus in the window in front.
     pub(crate) fn has_focus(&self, window: &Window) -> bool {
         window.is_window_active() && self.focus.is_focused(window)
     }
@@ -511,7 +502,6 @@ impl TerminalView {
         Some(status.and_then(|status| status.code()))
     }
 
-    /// Sets a tmux pane's size, as tmux confirmed it.
     pub(crate) fn set_size(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) {
         self.resize(cols, rows, self.cell);
         cx.notify();
@@ -701,7 +691,6 @@ impl Render for TerminalView {
     }
 }
 
-/// The terminal font, its size, and the size of one cell.
 fn mono(window: &Window, cx: &App) -> (Font, Pixels, Size<Pixels>) {
     let theme = cx.theme();
     let font_size = theme.mono_font_size;
@@ -724,7 +713,6 @@ pub(crate) const PADDING: Size<Rems> = Size {
     height: rems(0.75),
 };
 
-/// The size of one terminal cell, as every `TerminalView` paints it.
 pub(crate) fn cell_size(window: &Window, cx: &App) -> Size<Pixels> {
     mono(window, cx).2
 }

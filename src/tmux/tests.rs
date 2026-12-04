@@ -18,7 +18,7 @@ fn recovered_text_drops_tmuxs_dead_line_and_blank_rows() {
 #[test]
 fn output_is_unescaped_and_replies_are_collected() {
     let mut p = Parser::default();
-    assert_eq!(p.line(b"%begin 1 2 1"), None);
+    assert_eq!(p.line(b"%begin 1 2 1"), Some(Event::Begin));
     assert_eq!(p.line(b"%output %9 looks like output"), None);
     assert_eq!(p.line(b"%end 1 3 1"), None, "another block's end is text");
     assert_eq!(
@@ -48,13 +48,30 @@ fn output_is_unescaped_and_replies_are_collected() {
 }
 
 #[test]
+fn captured_screen_text_is_not_a_notification() {
+    let mut p = Parser::default();
+    assert_eq!(p.line(b"%begin 1 8 1"), Some(Event::Begin));
+    p.screen = true;
+    assert_eq!(p.line(b"%pause %4"), None);
+    assert_eq!(
+        p.line(b"%end 1 8 1"),
+        Some(Event::Reply {
+            ours: true,
+            ok: true,
+            lines: vec![b"%pause %4".to_vec()]
+        })
+    );
+    assert_eq!(p.line(b"%pause %4"), Some(Event::Pause(4)));
+}
+
+#[test]
 fn extended_output_and_flow_notifications_parse() {
     let mut p = Parser::default();
     assert_eq!(
         p.line(b"%extended-output %4 15 : a : b\\015"),
         Some(Event::Output(4, b"a : b\r".to_vec()))
     );
-    assert_eq!(p.line(b"%begin 1 7 1"), None);
+    assert_eq!(p.line(b"%begin 1 7 1"), Some(Event::Begin));
     assert_eq!(
         p.line(b"%pause %4"),
         Some(Event::Pause(4)),

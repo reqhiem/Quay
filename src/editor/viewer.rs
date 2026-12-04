@@ -22,32 +22,25 @@ use crate::preferences::segmented;
 pub(super) const MAX_IMAGE_BYTES: u64 = 32 << 20;
 /// Decoded pixels, across all frames of an animation: 256 MB at 4 bytes each.
 const MAX_PIXELS: u64 = 64 << 20;
-/// The longest side the GPU atlas takes everywhere; gpui caps SVGs the same. Longer images are
-/// scaled down to it.
+/// The longest side the GPU atlas takes everywhere; gpui caps SVGs the same.
 pub(super) const MAX_SIDE: u32 = 8192;
-/// Between the pane's edge and a fitted image.
 pub(super) const MARGIN: Pixels = px(16.);
 const ZOOM_STEP: f32 = 1.25;
-/// Zooming out stops here, or at what fits if that's smaller.
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 32.;
 const PAN_STEP: Pixels = px(40.);
 
-/// An image tab's content.
 pub(super) struct Viewer {
-    /// The file's size, once known.
     pub(super) len: Option<u64>,
     pub(super) state: State,
     /// None fits the image to the pane.
     pub(super) zoom: Option<f32>,
     /// The image centre's distance from the pane's.
     pub(super) offset: Point<Pixels>,
-    /// The pane, as last painted.
     pub(super) pane: Rc<Cell<Bounds<Pixels>>>,
     clock: Clock,
 }
 
-/// An animation's place in its loop.
 #[derive(Clone, Copy)]
 enum Clock {
     Playing(Instant),
@@ -57,10 +50,8 @@ enum Clock {
 pub(super) enum State {
     /// Bytes fetched so far over SSH.
     Fetching(u64),
-    /// An SVG's source, being rasterized.
     Rendering,
     Shown(Picture),
-    /// Why it opens outside Quay instead.
     TooLarge(SharedString),
     Failed(SharedString),
 }
@@ -69,7 +60,6 @@ pub(super) struct Picture {
     pub(super) image: Arc<RenderImage>,
     /// Its size at 100%; an SVG's, or a scaled-down image's, isn't its pixel count.
     size: Size<Pixels>,
-    /// How long each frame shows.
     delays: Vec<Duration>,
 }
 
@@ -108,7 +98,6 @@ impl Viewer {
         self.animated() && matches!(self.clock, Clock::Playing(_))
     }
 
-    /// Takes over `old`'s zoom, pan and playback, for the same file read again.
     pub(super) fn keep_view(&mut self, old: &Viewer) {
         self.zoom = old.zoom;
         self.offset = old.offset;
@@ -132,7 +121,6 @@ impl Viewer {
             .map_or(0, |picture| frame_at(&picture.delays, elapsed))
     }
 
-    /// The header's "1920 × 1080 · 248 KB", or only the size until the image shows.
     pub(super) fn label(&self) -> Option<String> {
         let len = self.len.map(human);
         let State::Shown(picture) = &self.state else {
@@ -159,7 +147,6 @@ impl Viewer {
     }
 }
 
-/// What the zoom controls, keys and pointer act on.
 pub(super) trait Zoomable {
     /// None fits.
     fn zoom(&self) -> Option<f32>;
@@ -171,13 +158,10 @@ pub(super) trait Zoomable {
     /// the pane's centre.
     fn zoom_to(&mut self, zoom: Option<f32>, anchor: Point<Pixels>);
 
-    /// Moves the content by `by`, as far as it overflows the pane.
     fn pan(&mut self, by: Point<Pixels>);
 
-    /// The pane, as last painted.
     fn pane(&self) -> Bounds<Pixels>;
 
-    /// Zooms by `factor`, at most down to what fits or the minimum, whichever is smaller.
     fn zoom_by(&mut self, factor: f32, anchor: Point<Pixels>) {
         let (Some(scale), Some(fitted)) = (self.scale(self.zoom()), self.scale(None)) else {
             return;
@@ -223,7 +207,6 @@ impl Zoomable for Viewer {
     }
 }
 
-/// Reads and decodes a local image, refusing one over the size limit before reading it.
 pub(super) fn open_local(
     path: &Path,
     svg: Option<&SvgRenderer>,
@@ -248,7 +231,6 @@ pub(super) fn read_capped(path: &Path, cap: u64) -> std::io::Result<(u64, Vec<u8
     Ok((bytes.len() as u64, bytes))
 }
 
-/// Fetches a remote image into the cache, then decodes it.
 pub(super) fn open_remote(
     dest: &str,
     path: &Path,
@@ -287,8 +269,7 @@ fn failed(error: impl std::fmt::Display) -> State {
     State::Failed(error.to_string().into())
 }
 
-/// Decodes `bytes` into BGRA frames as gpui's `img` does, within the pixel budget. An SVG is
-/// rasterized with `svg`.
+/// Decodes `bytes` into BGRA frames as gpui's `img` does, within the pixel budget.
 pub(super) fn decode(bytes: &[u8], svg: Option<&SvgRenderer>) -> Result<Picture, State> {
     let (format, picture) = match svg {
         Some(svg) => ("SVG".to_owned(), rasterize(bytes, svg)),
@@ -382,7 +363,6 @@ fn animation<'a>(
     Ok((frames, size(px(w as f32), px(h as f32))))
 }
 
-/// Refuses `frames` frames of `w` × `h` over the pixel budget.
 pub(super) fn within(w: u32, h: u32, frames: usize) -> Result<(), State> {
     if u64::from(w) * u64::from(h) * frames as u64 <= MAX_PIXELS {
         return Ok(());
@@ -402,7 +382,6 @@ pub(super) fn bgra(pixels: &mut [u8]) {
     }
 }
 
-/// "248 KB", "8.4 MB", "212 MB".
 pub(super) fn human(bytes: u64) -> String {
     const KB: u64 = 1 << 10;
     const MB: u64 = 1 << 20;
@@ -420,7 +399,6 @@ pub(super) fn human(bytes: u64) -> String {
     }
 }
 
-/// "3.2 of 8.4 MB": the unit once when both share it.
 fn progress(done: u64, total: u64) -> String {
     let (done, total) = (human(done), human(total));
     match done.split_once(' ') {
@@ -429,15 +407,13 @@ fn progress(done: u64, total: u64) -> String {
     }
 }
 
-/// The scale that fits `image` in `room`, never enlarging it.
 pub(super) fn fit(image: Size<Pixels>, room: Size<Pixels>) -> f32 {
     (room.width / image.width)
         .min(room.height / image.height)
         .clamp(0., 1.)
 }
 
-/// The frame showing `elapsed` into an animation's loop. Like browsers, a delay of 10 ms or less
-/// counts as 100 ms.
+/// Like browsers, a delay of 10 ms or less counts as 100 ms.
 pub(super) fn frame_at(delays: &[Duration], elapsed: Duration) -> usize {
     let delay = |&delay: &Duration| {
         if delay <= Duration::from_millis(10) {
@@ -464,8 +440,6 @@ fn room(pane: Size<Pixels>) -> Size<Pixels> {
     size(pane.width - MARGIN * 2., pane.height - MARGIN * 2.)
 }
 
-/// Where an image of `natural` size paints in `pane`: at `zoom` or fitted, centred, then moved by
-/// `offset` as far as it overflows the pane.
 pub(super) fn place(
     natural: Size<Pixels>,
     zoom: Option<f32>,
@@ -511,7 +485,6 @@ impl FileView {
         }
     }
 
-    /// Zoom and pan by key, while an image shows.
     pub(super) fn on_image_actions(root: Div, cx: &mut Context<Self>) -> Div {
         let center = Point::default();
         let pan = |by: Point<Pixels>| move |viewer: &mut dyn Zoomable| viewer.pan(by);
@@ -541,7 +514,6 @@ impl FileView {
         }))
     }
 
-    /// Play or pause, Fit | 100%, then − 66% +, once something shows.
     pub(super) fn image_controls(&self, cx: &mut Context<Self>) -> Option<Div> {
         let zoomable = self.zoomable()?;
         let (zoom, scale) = (zoomable.zoom(), zoomable.scale(zoomable.zoom())?);
@@ -615,7 +587,6 @@ impl FileView {
         )
     }
 
-    /// Ctrl+scroll zooms at the pointer; scrolling alone pans.
     pub(super) fn scroll_image(
         &mut self,
         event: &ScrollEvent,
@@ -666,7 +637,6 @@ impl FileView {
         cx.notify();
     }
 
-    /// "Too large to preview", and a way to open the file outside Quay.
     pub(super) fn too_large(
         &self,
         icon: IconName,
@@ -766,7 +736,7 @@ impl FileView {
     }
 }
 
-/// "Opening a.png", faded in late: a quick load shows nothing, only a real wait does.
+/// Faded in late: a quick load shows nothing, only a real wait does.
 pub(super) fn opening(name: String, cx: &App) -> impl IntoElement {
     let late = |t: f32| ((t - 0.5) * 2.).max(0.);
     empty_state(IconName::Loader, format!("Opening {name}"), "".into(), cx).with_animation(
@@ -776,7 +746,6 @@ pub(super) fn opening(name: String, cx: &App) -> impl IntoElement {
     )
 }
 
-/// "Fetching from devbox", with the bytes `done` of `len` once known.
 pub(super) fn fetching(dest: &str, done: u64, len: Option<u64>, cx: &App) -> Div {
     let title = format!("Fetching from {dest}");
     let description = len.map(|len| progress(done, len)).unwrap_or_default();
@@ -795,7 +764,7 @@ pub(super) fn fetching(dest: &str, done: u64, len: Option<u64>, cx: &App) -> Div
     )
 }
 
-/// Figma's Empty state (Centered): an icon, a title, why, then any actions.
+/// Figma's Empty state (Centered).
 pub(super) fn empty_state(
     icon: IconName,
     title: impl Into<SharedString>,
