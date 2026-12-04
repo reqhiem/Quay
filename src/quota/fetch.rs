@@ -305,7 +305,7 @@ for _, p in files[:20]:
          if command -v python3 >/dev/null 2>&1; then python3 -c {} \"$sessions\"; \
          else \
            ls -1t \"$sessions\"/*/*/*/rollout-*.jsonl 2>/dev/null | head -n {CODEX_SCAN} | while IFS= read -r f; do \
-             line=$(grep -F '\"token_count\"' \"$f\" 2>/dev/null | grep -F '\"used_percent\"' | tail -n 1); \
+             line=$(grep -F '\"token_count\"' \"$f\" 2>/dev/null | grep -F '\"used_percent\"' | awk '!/\"limit_id\": *\"/ || /\"limit_id\": *\"codex\"/' | tail -n 1); \
              if [ -n \"$line\" ]; then printf '%s\\n' \"$line\"; exit 0; fi; \
            done; \
          fi",

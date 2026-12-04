@@ -310,18 +310,32 @@ fn codex_ssh_command_returns_only_latest_valid_token_count_line() {
     .to_string();
     std::fs::write(&new_file, format!("{null_line}\n")).unwrap();
 
-    let out = Command::new("sh")
-        .args(["-c", &codex_ssh_command()])
-        .env("CODEX_HOME", &base)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(stdout.lines().count(), 1);
-    let reading = codex_reading_from_line(stdout.trim()).unwrap();
-    assert_eq!(reading.plan.as_deref(), Some("Pro"));
-    assert_eq!(reading.limits[0].used, 33.0);
-    assert_eq!(reading.read_at, rfc3339("2026-11-29T10:00:00Z").unwrap());
+    // The fallback's tools alone, so the run without python3 takes the shell branch.
+    let bin = base.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    for tool in ["sh", "ls", "head", "grep", "awk", "tail"] {
+        let real = std::env::split_paths(&path)
+            .map(|dir| dir.join(tool))
+            .find(|tool| tool.exists())
+            .unwrap();
+        std::os::unix::fs::symlink(real, bin.join(tool)).unwrap();
+    }
+    for path in [path, bin.into_os_string()] {
+        let out = Command::new("sh")
+            .args(["-c", &codex_ssh_command()])
+            .env("CODEX_HOME", &base)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.lines().count(), 1);
+        let reading = codex_reading_from_line(stdout.trim()).unwrap();
+        assert_eq!(reading.plan.as_deref(), Some("Pro"));
+        assert_eq!(reading.limits[0].used, 33.0);
+        assert_eq!(reading.read_at, rfc3339("2026-11-29T10:00:00Z").unwrap());
+    }
 
     std::fs::remove_dir_all(&base).unwrap();
 }
