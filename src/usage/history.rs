@@ -28,7 +28,8 @@ pub struct Source {
     /// The project's name when written, so a renamed or removed one still shows.
     pub project: String,
     pub worktree: PathBuf,
-    /// A teammate's lead session.
+    /// The team's lead session: on a pane's source, the session its tracker follows; on a
+    /// record, set only for a teammate's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
 }
@@ -233,7 +234,10 @@ fn records(
             }
             _ => records.push(Record {
                 session: session.to_owned(),
-                source: source.clone(),
+                source: Source {
+                    team: teammate(source, session),
+                    ..source.clone()
+                },
                 first,
                 last,
                 days: vec![row],
@@ -241,6 +245,16 @@ fn records(
         }
     }
     records
+}
+
+/// The lead's session when `session` is a teammate's: in a Teams pane, any but the lead's, as
+/// the lead's own subagents log under its session.
+fn teammate(pane: &Source, session: &str) -> Option<String> {
+    let lead = pane
+        .team
+        .as_deref()
+        .filter(|_| pane.agent == Agent::ClaudeTeams)?;
+    (lead != session).then(|| lead.to_owned())
 }
 
 #[cfg(test)]
@@ -375,6 +389,19 @@ mod tests {
             records.iter().map(days).collect::<Vec<_>>(),
             [vec!["2026-11-30"], vec!["2026-12-01", "2026-12-02"]]
         );
+    }
+
+    #[test]
+    fn only_a_team_panes_other_sessions_should_be_teammates() {
+        let pane = |agent| Source {
+            agent,
+            team: Some("lead".into()),
+            ..source()
+        };
+        let team = pane(Agent::ClaudeTeams);
+        assert_eq!(teammate(&team, "mate"), Some("lead".into()));
+        assert_eq!(teammate(&team, "lead"), None);
+        assert_eq!(teammate(&pane(Agent::ClaudeCode), "other"), None);
     }
 
     #[test]

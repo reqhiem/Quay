@@ -267,7 +267,10 @@ impl Workspace {
                         if let Some(pane) = pane
                             && pane.usage.as_ref() != Some(&usage)
                         {
-                            let source = usage_source(&pane.launch, sidebar.read(cx));
+                            let lead = pane.tracker.as_ref().and_then(|tracker| {
+                                tracker.lock().ok()?.session().map(String::from)
+                            });
+                            let source = usage_source(&pane.launch, lead, sidebar.read(cx));
                             changed.push((id, (source, usage.requests.clone())));
                             pane.usage = Some(usage);
                         }
@@ -476,8 +479,12 @@ impl Workspace {
     }
 }
 
-/// Where `launch` runs, for the usage history.
-fn usage_source(launch: &Launch, sidebar: &ProjectsSidebar) -> history::Source {
+/// Where `launch` runs, for the usage history; `lead` is the session its tracker follows.
+fn usage_source(
+    launch: &Launch,
+    lead: Option<String>,
+    sidebar: &ProjectsSidebar,
+) -> history::Source {
     let location = &launch.location;
     history::Source {
         agent: launch.agent,
@@ -486,7 +493,7 @@ fn usage_source(launch: &Launch, sidebar: &ProjectsSidebar) -> history::Source {
             .project_name(location)
             .map_or_else(|| location.folder_name(), str::to_owned),
         worktree: launch.path.clone(),
-        team: None,
+        team: lead,
     }
 }
 
