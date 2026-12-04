@@ -39,7 +39,7 @@ pub(super) struct UsageStats {
     records: Option<Vec<Record>>,
     /// Bumped by Clear, so a read that started before it can't bring the history back.
     generation: u64,
-    /// The sections list, which takes focus once Clear removes the button that had it.
+    /// The sections list, which takes focus when the focused control goes away.
     nav: FocusHandle,
     today: NaiveDate,
     range: Range,
@@ -216,7 +216,6 @@ impl UsageStats {
                 Ok(()) => {
                     this.generation += 1;
                     this.set_records(Vec::new(), cx);
-                    window.focus(&this.nav, cx);
                 }
                 Err(e) => window.push_notification(
                     Notification::error(format!("Couldn't clear the usage history: {e}")),
@@ -761,6 +760,24 @@ fn empty(cx: &App) -> impl IntoElement {
 impl Render for UsageStats {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let empty_history = self.records.as_ref().is_some_and(Vec::is_empty);
+        let content = self
+            .records
+            .as_ref()
+            .is_some_and(|records| !records.is_empty());
+        let shown = [
+            (&self.range_focus, !empty_history),
+            (&self.metric_focus, content && self.range != Range::Today),
+            (&self.by_focus, content),
+            (&self.clear_focus, content),
+        ];
+        if shown
+            .iter()
+            .any(|(focus, shown)| !shown && focus.is_focused(window))
+        {
+            // After this frame, so the sections list repaints with the focus ring.
+            let nav = self.nav.clone();
+            window.defer(cx, move |window, cx| window.focus(&nav, cx));
+        }
         let body = match &self.records {
             None => loading(cx).into_any_element(),
             Some(records) if records.is_empty() => empty(cx).into_any_element(),
