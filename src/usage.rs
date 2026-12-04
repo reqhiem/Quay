@@ -76,11 +76,28 @@ pub struct Tracker {
     file: Option<PathBuf>,
     /// Where the next unread line starts.
     offset: u64,
-    /// Claude Code's subagent logs of the session, each with its offset, and the folders that
-    /// hold them with their mtimes when last listed.
+    team: Team,
+    /// Claude Code's subagent logs of the session and its teammates, each with its offset, and
+    /// the folders that hold them with their mtimes when last listed, `None` where missing.
     subagents: Vec<(PathBuf, u64)>,
-    subagent_dirs: Vec<(PathBuf, SystemTime)>,
+    subagent_dirs: Vec<(PathBuf, Option<SystemTime>)>,
     log: Log,
+}
+
+/// A Claude Teams lead's teammates: sessions whose first user row names its team, in its
+/// project folder or, for those that entered a worktree, in the worktree's.
+#[derive(Default)]
+struct Team {
+    /// Each teammate's log with its offset.
+    logs: Vec<(PathBuf, u64)>,
+    /// Logs whose first user row isn't written yet, with their size when last checked; `judged`
+    /// are the rest.
+    pending: Vec<(PathBuf, Option<u64>)>,
+    judged: HashSet<PathBuf>,
+    /// The lead's folder and its worktrees' with their mtimes when last listed, and the
+    /// projects folder's.
+    folders: Vec<(PathBuf, Option<SystemTime>)>,
+    projects_listed: Option<SystemTime>,
 }
 
 enum Find {
@@ -132,6 +149,7 @@ impl Tracker {
             started: SystemTime::now(),
             file: None,
             offset: 0,
+            team: Team::default(),
             subagents: Vec::new(),
             subagent_dirs: Vec::new(),
             log,
@@ -154,6 +172,7 @@ impl Tracker {
             started: SystemTime::now(),
             file: claude_log(id),
             offset: 0,
+            team: Team::default(),
             subagents: Vec::new(),
             subagent_dirs: Vec::new(),
             log: Log::Claude(Claude::default()),
@@ -201,16 +220,105 @@ impl Tracker {
             changed = true;
         }
         let file = self.file.as_ref()?;
-        changed |= read(file, &mut self.offset, &mut self.log);
+        changed |= read(file, &mut self.offset, &mut self.log, true);
+        self.list_teammates();
         self.list_subagents();
-        for (path, offset) in &mut self.subagents {
-            changed |= read(path, offset, &mut self.log);
+        for (path, offset) in self.team.logs.iter_mut().chain(&mut self.subagents) {
+            changed |= read(path, offset, &mut self.log, false);
         }
         changed.then(|| self.log.usage())
     }
 
-    /// Follows the `agent-*.jsonl` files that turned up under `<session>/subagents/`, at any
-    /// depth: workflows' agents log in `workflows/wf_<id>/`.
+    /// Follows the logs whose first user row names the lead's team, in its folder and in its
+    /// worktrees' (`<folder>--claude-worktrees-<name>`).
+    /// shortcut: two leads in one folder whose ids share their first 8 hex digits share
+    /// teammates; tell them apart if Claude logs the lead's full id.
+    fn list_teammates(&mut self) {
+        let (
+            Find::Claude {
+                id,
+                follows_clear: false,
+                ..
+            },
+            Some(file),
+        ) = (&self.find, &self.file)
+        else {
+            return;
+        };
+        let Some(dir) = file.parent() else {
+            return;
+        };
+        let (Some(projects), Some(folder)) = (dir.parent(), dir.file_name()) else {
+            return;
+        };
+        let team = &mut self.team;
+        if team.folders.is_empty() {
+            team.folders.push((dir.to_path_buf(), None));
+        }
+        if let Some(mtime) = modified(projects)
+            && team.projects_listed != Some(mtime)
+            && let Ok(entries) = fs::read_dir(projects)
+        {
+            team.projects_listed = settled(mtime).then_some(mtime);
+            let worktrees = format!("{}--claude-worktrees-", folder.to_string_lossy());
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_name().to_string_lossy().starts_with(&worktrees)
+                    && !team.folders.iter().any(|(folder, _)| *folder == path)
+                {
+                    team.folders.push((path, None));
+                }
+            }
+        }
+        for (folder, listed) in &mut team.folders {
+            let Some(mtime) = modified(folder) else {
+                continue;
+            };
+            if *listed == Some(mtime) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(folder) else {
+                continue;
+            };
+            *listed = settled(mtime).then_some(mtime);
+            for path in entries.flatten().map(|e| e.path()) {
+                if path.extension().is_some_and(|e| e == "jsonl")
+                    && path != *file
+                    && !team.judged.contains(&path)
+                    && !team.pending.iter().any(|(pending, _)| *pending == path)
+                {
+                    team.pending.push((path, None));
+                }
+            }
+        }
+        let name = format!("session-{}", id.get(..8).unwrap_or(id));
+        let followed = team.logs.len();
+        team.pending.retain_mut(|(path, size)| {
+            let Ok(len) = fs::metadata(&path).map(|m| m.len()) else {
+                return false;
+            };
+            if size.replace(len) == Some(len) {
+                return true;
+            }
+            match team_of(path, &name) {
+                Err(_) => false,
+                Ok(None) => true,
+                Ok(Some(member)) => {
+                    if member {
+                        team.logs.push((path.clone(), 0));
+                    }
+                    team.judged.insert(path.clone());
+                    false
+                }
+            }
+        });
+        if team.logs.len() > followed {
+            self.subagent_dirs.clear();
+        }
+    }
+
+    /// Follows the `agent-*.jsonl` files that turned up under `<session>/subagents/` of the
+    /// session and its teammates, at any depth: workflows' agents log in `workflows/wf_<id>/`.
     fn list_subagents(&mut self) {
         let (Some(file), Log::Claude(_)) = (&self.file, &self.log) else {
             return;
@@ -219,26 +327,26 @@ impl Tracker {
             && self
                 .subagent_dirs
                 .iter()
-                .all(|(dir, mtime)| modified(dir) == Some(*mtime))
+                .all(|(dir, mtime)| modified(dir) == *mtime)
         {
             return;
         }
         self.subagent_dirs.clear();
-        let now = SystemTime::now();
-        let mut settled = true;
-        let mut dirs = vec![file.with_extension("").join("subagents")];
+        let mut all_settled = true;
+        let mut dirs: Vec<PathBuf> = std::iter::once(file)
+            .chain(self.team.logs.iter().map(|(log, _)| log))
+            .map(|log| log.with_extension("").join("subagents"))
+            .collect();
         while let Some(dir) = dirs.pop() {
             let Some(mtime) = modified(&dir) else {
+                self.subagent_dirs.push((dir, None));
                 continue;
             };
             let Ok(entries) = fs::read_dir(&dir) else {
-                settled = false;
+                all_settled = false;
                 continue;
             };
-            // A file created in the same timestamp tick as `mtime` leaves it unchanged.
-            settled &= now
-                .duration_since(mtime)
-                .is_ok_and(|age| age >= Duration::from_secs(2));
+            all_settled &= settled(mtime);
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name();
@@ -252,9 +360,9 @@ impl Tracker {
                     self.subagents.push((path, 0));
                 }
             }
-            self.subagent_dirs.push((dir, mtime));
+            self.subagent_dirs.push((dir, Some(mtime)));
         }
-        if !settled {
+        if !all_settled {
             self.subagent_dirs.clear();
         }
     }
@@ -436,9 +544,31 @@ fn is_rollout_of(path: &Path, cwd: &[PathBuf]) -> Option<bool> {
     )
 }
 
+/// Whether the Claude log at `path` is a teammate of `team`, judged by its first user row;
+/// `None` until that row is written.
+fn team_of(path: &Path, team: &str) -> std::io::Result<Option<bool>> {
+    for line in BufReader::new(File::open(path)?).lines() {
+        let Ok(row) = serde_json::from_str::<Value>(&line?) else {
+            continue;
+        };
+        if row["type"] == "user" {
+            return Ok(Some(row["teamName"] == team));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a folder's mtime will change with its next file: one created in the same timestamp
+/// tick as `mtime` leaves it unchanged.
+fn settled(mtime: SystemTime) -> bool {
+    mtime
+        .elapsed()
+        .is_ok_and(|age| age >= Duration::from_secs(2))
+}
+
 /// Feeds `log` the complete lines `path` gained past `offset`; whether there were any or it
-/// started over.
-fn read(path: &Path, offset: &mut u64, log: &mut Log) -> bool {
+/// started over. `main` as in [`Log::feed`].
+fn read(path: &Path, offset: &mut u64, log: &mut Log, main: bool) -> bool {
     if fs::metadata(path).is_ok_and(|m| m.len() == *offset) {
         return false;
     }
@@ -463,7 +593,7 @@ fn read(path: &Path, offset: &mut u64, log: &mut Log) -> bool {
     let done = complete(&buf);
     String::from_utf8_lossy(done)
         .lines()
-        .for_each(|line| log.feed(line));
+        .for_each(|line| log.feed(line, main));
     *offset += done.len() as u64;
     rewound || !done.is_empty()
 }

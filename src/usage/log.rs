@@ -10,12 +10,13 @@ pub(super) enum Log {
 }
 
 impl Log {
-    pub(super) fn feed(&mut self, line: &str) {
+    /// `main`: whether `line` comes from the pane's own log, the only one that sets context.
+    pub(super) fn feed(&mut self, line: &str, main: bool) {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             return;
         };
         match self {
-            Log::Claude(log) => log.feed(&row),
+            Log::Claude(log) => log.feed(&row, main),
             Log::Codex(log) => log.feed(&row),
         }
     }
@@ -67,7 +68,7 @@ pub(super) struct Claude {
 impl Claude {
     /// `usage.iterations` lists each model call of a request; the top-level fields sum the main
     /// model's calls and leave out the advisor's.
-    pub(super) fn feed(&mut self, row: &Value) {
+    pub(super) fn feed(&mut self, row: &Value, main: bool) {
         if row["type"] != "assistant" {
             return;
         }
@@ -85,7 +86,7 @@ impl Claude {
         let iterations = usage["iterations"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        if row["isSidechain"] != true {
+        if main && row["isSidechain"] != true {
             let last = iterations.iter().rfind(|call| call["type"] == "message");
             let prompt = last.map_or(tokens, claude_tokens).prompt();
             self.context = Some((prompt, model.clone()));
