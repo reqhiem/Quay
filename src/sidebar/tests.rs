@@ -1,5 +1,6 @@
 use super::avatar::{AVATAR_SLOTS, color, letter};
 use super::host::{self, HostStatus, INTERVAL, Shown};
+use super::remove::{Confirmed, LocationDialog, RemoveDialog};
 use super::state::first_selection;
 use super::{
     Host, Load, Location, LocationState, ProjectState, Selection, Worktree, WorktreeStatus,
@@ -7,8 +8,11 @@ use super::{
 };
 use crate::theme::palette;
 use crate::worktree::{SshError, SshFailure};
+use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 fn worktree(path: &str) -> Worktree {
@@ -594,4 +598,48 @@ fn a_listing_should_be_dropped_when_its_location_disconnected_meanwhile() {
     state.disconnect();
     let taken = state.listed(&Ok(vec![worktree("/repo")]), false);
     assert!(!taken && matches!(state.worktrees, Load::Unopened));
+}
+
+#[gpui_kit::test]
+fn removal_should_wait_until_the_tabs_are_closed(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (window, worktree) = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+            cx.new(|cx| RemoveDialog {
+                focus: cx.focus_handle(),
+                tabs: 1,
+                host: String::new(),
+                location: Location {
+                    host: Host::Local,
+                    path: "/nonexistent/quay".into(),
+                },
+                path: "/nonexistent/quay/wt".into(),
+                branch: None,
+                changes: 0,
+                force: false,
+                delete_branch: false,
+                error: None,
+                busy: false,
+            })
+        })
+        .unwrap()
+    });
+    let folder = cx.new(|cx| LocationDialog {
+        focus: cx.focus_handle(),
+        body: "".into(),
+        tabs: 1,
+    });
+    let confirmed = Rc::new(Cell::new(false));
+    cx.update(|cx| {
+        let confirmed = confirmed.clone();
+        cx.subscribe(&folder, move |_, _: &Confirmed, _| confirmed.set(true))
+            .detach();
+    });
+    cx.update_window(window, |_, window, cx| {
+        worktree.update(cx, |dialog, cx| dialog.remove(window, cx));
+        folder.update(cx, |dialog, cx| dialog.confirm(window, cx));
+    })
+    .unwrap();
+    assert!(!worktree.read_with(cx, |dialog, _| dialog.busy));
+    assert!(!confirmed.get());
 }
