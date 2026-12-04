@@ -579,18 +579,10 @@ fn usage_tooltip(summary: &UsageSummary, cx: &App) -> impl IntoElement + use<> {
     } else {
         h_flex().child("All tabs")
     };
-    let footer = match summary.unpriced.as_slice() {
-        [] => "Costs at API prices.".to_owned(),
-        models => {
-            let verb = if models.len() == 1 { "has" } else { "have" };
-            let models = models.join(", ");
-            if summary.all.is_some_and(|all| all.cost.priced) {
-                format!("~ leaves out {models}, which {verb} no price.")
-            } else {
-                format!("{models} {verb} no price.")
-            }
-        }
-    };
+    let footer = price_note(
+        &summary.unpriced,
+        summary.all.is_some_and(|all| all.cost.priced),
+    );
     v_flex()
         .w(rems(if summary.shown || !summary.unpriced.is_empty() {
             13.
@@ -619,6 +611,20 @@ fn usage_tooltip(summary: &UsageSummary, cx: &App) -> impl IntoElement + use<> {
             )
         })
         .child(div().text_color(muted).child(footer))
+}
+
+/// "Costs at API prices.", or the models a cost leaves out: `m1`, `m1 and m2`, `m1, m2 and m3`.
+fn price_note(unpriced: &[String], priced: bool) -> String {
+    let (models, verb) = match unpriced {
+        [] => return "Costs at API prices.".into(),
+        [model] => (model.clone(), "has"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "have"),
+    };
+    if priced {
+        format!("~ leaves out {models}, which {verb} no price.")
+    } else {
+        format!("{models} {verb} no price.")
+    }
 }
 
 pub(super) type Unsaved = HashMap<PaneId, (history::Source, Vec<Request>)>;
@@ -688,7 +694,7 @@ mod tests {
 
     use super::{
         Agent, Host, Launch, Location, Request, Total, Unsaved, UsageLabel, UsageSummary,
-        ends_as_shell, history, shell_launch, usage_label, write_usage,
+        ends_as_shell, history, price_note, shell_launch, usage_label, write_usage,
     };
     use crate::usage::Tokens;
 
@@ -733,6 +739,21 @@ mod tests {
         assert_eq!(
             usage_label(&summary, UsageLabel::Cost),
             "~$1.84 · 23% · Σ ~$12.40"
+        );
+    }
+
+    #[test]
+    fn price_note_should_list_the_models_without_a_price() {
+        let models = |n: usize| ["m1", "m2", "m3"].map(String::from)[..n].to_vec();
+        assert_eq!(
+            [(0, true), (1, true), (2, true), (3, false)]
+                .map(|(n, priced)| price_note(&models(n), priced)),
+            [
+                "Costs at API prices.",
+                "~ leaves out m1, which has no price.",
+                "~ leaves out m1 and m2, which have no price.",
+                "m1, m2 and m3 have no price.",
+            ]
         );
     }
 
