@@ -18,7 +18,6 @@ use crate::agent::Agent;
 use crate::editor::{Choice, confirm};
 use crate::usage as tokens;
 use crate::usage::history::{self, Record};
-use crate::usage::price::Cost;
 use crate::usage::stats::{self, Range, Row, Session, Stats, Total};
 use crate::workspace::agent_tile;
 
@@ -364,7 +363,11 @@ impl UsageStats {
             })
             .collect();
         let cost = self.metric == Metric::Cost;
-        let cents = stats.bars.iter().all(|bar| bar.total.cost.usd < 1.);
+        let max = stats
+            .bars
+            .iter()
+            .map(|bar| bar.total.cost.usd)
+            .fold(0., f64::max);
         // An all-zero chart would label every tick 0.
         let any = if cost {
             stats.total.cost.usd > 0.
@@ -423,10 +426,9 @@ impl UsageStats {
                         .value_axis(any)
                         .value_tick_count(3)
                         .value_tick_format(move |value| match value {
+                            _ if cost => stats::cost_tick(value, max),
                             0. => "0".to_owned(),
-                            _ if !cost => tokens::short(value as u64),
-                            _ if cents || value >= 100. => Cost::from(Some(value)).to_string(),
-                            _ => format!("${value:.0}"),
+                            _ => tokens::short(value as u64),
                         })
                         .grid_dashed(false)
                         .tooltip_content(|point: &Point, _, cx| tooltip(point, cx)),

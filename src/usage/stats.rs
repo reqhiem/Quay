@@ -305,6 +305,16 @@ pub fn bar_label(stats: &Stats, start: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
+/// A cost axis label: cents while the largest bar is under $10, whole dollars from there, and
+/// `0` at the baseline.
+pub fn cost_tick(usd: f64, max: f64) -> String {
+    match usd {
+        0. => "0".to_owned(),
+        _ if max < 10. || usd >= 100. => Cost::from(Some(usd)).to_string(),
+        _ => format!("${usd:.0}"),
+    }
+}
+
 /// `Mon, Nov 23`, or `Week of Nov 2`.
 pub fn bar_title(stats: &Stats, start: NaiveDate) -> String {
     if stats.weekly {
@@ -504,6 +514,14 @@ mod tests {
             .map(|s| s.id)
             .collect();
         assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn cost_ticks_should_keep_cents_under_10_dollars() {
+        let ticks = |max: f64| [0., max / 2., max].map(|usd| cost_tick(usd, max));
+        assert_eq!(ticks(3.33), ["0", "$1.67", "$3.33"]);
+        assert_eq!(ticks(26.36), ["0", "$13", "$26"]);
+        assert_eq!(ticks(2568.), ["0", "$1,284", "$2,568"]);
     }
 
     #[test]
