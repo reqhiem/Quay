@@ -400,6 +400,7 @@ fn complete(buf: &[u8]) -> &[u8] {
 }
 mod log;
 use log::{Claude, Codex, Log};
+pub mod price;
 
 #[cfg(test)]
 mod tests;
