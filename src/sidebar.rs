@@ -132,6 +132,9 @@ impl ProjectsSidebar {
         open: bool,
         cx: &mut Context<Self>,
     ) {
+        if open {
+            self.select_once_listed(&project.locations[0]);
+        }
         let p = self.projects.len();
         let locations = project
             .locations
@@ -282,6 +285,14 @@ impl ProjectsSidebar {
             .detach();
             cx.emit(WorktreeSelected(selected));
             cx.notify();
+        }
+    }
+
+    /// Selects a location just added once it is listed, if nothing else is selected: listings
+    /// select on their own only before the run's first selection.
+    fn select_once_listed(&mut self, location: &Location) {
+        if self.selected.is_none() && self.opening.is_none() {
+            self.opening = Some(location.clone());
         }
     }
 
@@ -547,6 +558,7 @@ impl ProjectsSidebar {
                         this.projects[p]
                             .locations
                             .push(LocationState::new(location.clone()));
+                        this.select_once_listed(&location);
                         this.load(location, cx);
                         this.save(cx);
                     }

@@ -195,6 +195,8 @@ impl Workspace {
             _subscriptions: vec![refresh, select, sleep, open, diff, file_op, quit, answered],
         };
         this.sweep(&Host::Local);
+        // Worktrees asleep since the last run show so even when nothing is selected.
+        this.sync_sidebar(cx);
         window.focus(&this.focus, cx);
         this
     }
