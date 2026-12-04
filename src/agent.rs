@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::project::{Host, Location};
 use crate::terminal::{shell, without_inherited_env};
 use crate::theme::palette;
-use crate::worktree::{self, remote_path};
+use crate::worktree::{self, quote, remote_path};
 use crate::{quota, teams};
 
 /// In the order of the new-tab picker (keys 1-5).
@@ -306,10 +306,6 @@ pub fn not_found(out: &str) -> Option<Vec<&'static str>> {
             .filter(|program| !found.contains(program))
             .collect(),
     )
-}
-
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 #[cfg(test)]
