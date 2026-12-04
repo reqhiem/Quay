@@ -265,10 +265,9 @@ impl NewTab {
         cx.notify();
     }
 
-    /// Calls `on_launch` unless the chosen agent is unavailable; true when it did.
-    fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.notes[self.agent].is_some() {
-            return false;
+            return;
         }
         let launch = Launch {
             location: self.worktree.clone(),
@@ -279,7 +278,6 @@ impl NewTab {
         // Close first: closing hands focus back to the old pane, and `on_launch` focuses the new one.
         window.close_dialog(cx);
         (self.on_launch)(launch, window, cx);
-        true
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
