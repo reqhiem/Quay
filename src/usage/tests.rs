@@ -8,7 +8,7 @@ fn claude_row(request: &str, input: u64, output: u64) -> String {
 }
 
 fn feed(log: &mut Log, lines: &[String]) -> Usage {
-    lines.iter().for_each(|line| log.feed(line));
+    lines.iter().for_each(|line| log.feed(line, true));
     log.usage()
 }
 
@@ -46,16 +46,18 @@ fn claude_should_keep_each_kind_and_the_1h_cache_write() {
     );
 }
 
+/// A team lead's tracker, following `file`.
 fn claude_tracker(file: PathBuf) -> Tracker {
     Tracker {
         find: Find::Claude {
-            id: session_id(),
+            id: file.file_stem().unwrap().to_string_lossy().into(),
             follows_clear: false,
             listed: None,
         },
         started: SystemTime::now(),
         file: Some(file),
         offset: 0,
+        team: Team::default(),
         subagents: Vec::new(),
         subagent_dirs: Vec::new(),
         log: Log::Claude(Claude::default()),
@@ -86,6 +88,62 @@ fn refresh_should_return_none_while_no_new_row_is_complete() {
 
 fn side(request: &str, input: u64) -> String {
     claude_row(request, input, 1).replace(r#""isSidechain":false"#, r#""isSidechain":true"#) + "\n"
+}
+
+fn user_row(team: &str) -> String {
+    format!(r#"{{"type":"user","teamName":"{team}","message":{{"content":"hi"}}}}"#) + "\n"
+}
+
+#[test]
+fn refresh_should_count_teammates_and_their_subagents_only() {
+    let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
+    let lead = session_id();
+    let team = format!("session-{}", &lead[..8]);
+    let (one, two) = (session_id(), session_id());
+    fs::create_dir_all(dir.join(&one).join("subagents")).unwrap();
+    let log = |id: &str| dir.join(format!("{id}.jsonl"));
+    fs::write(log(&lead), claude_row("lead", 99_000, 1) + "\n").unwrap();
+    let setting = r#"{"type":"agent-setting"}"#.to_owned() + "\n";
+    fs::write(
+        log(&one),
+        setting.clone() + &user_row(&team) + &claude_row("one", 10, 1) + "\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join(&one).join("subagents/agent-x.jsonl"),
+        side("x", 20),
+    )
+    .unwrap();
+    fs::write(
+        log("other-team"),
+        user_row("session-ffffffff") + &claude_row("o", 30, 1) + "\n",
+    )
+    .unwrap();
+    fs::write(
+        log("plain"),
+        r#"{"type":"user","message":{"content":"hi"}}"#.to_owned()
+            + "\n"
+            + &claude_row("p", 40, 1)
+            + "\n",
+    )
+    .unwrap();
+    let mut tracker = claude_tracker(log(&lead));
+    let first = tracker.refresh().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(log(&two), &setting).unwrap();
+    let unjudged = tracker.refresh().map(|usage| usage.tokens);
+    fs::write(
+        log(&two),
+        setting + &user_row(&team) + &claude_row("two", 50, 1) + "\n",
+    )
+    .unwrap();
+    let joined = tracker.refresh().map(|usage| usage.tokens);
+    fs::remove_dir_all(dir).unwrap();
+    let first_tokens = 100_001 + 1_011 + 1_021;
+    assert_eq!(
+        (first.tokens, first.context, unjudged, joined),
+        (first_tokens, Some(0.1), None, Some(first_tokens + 1_051))
+    );
 }
 
 #[test]
