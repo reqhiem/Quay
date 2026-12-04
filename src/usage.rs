@@ -84,16 +84,19 @@ pub struct Tracker {
     log: Log,
 }
 
-/// A Claude Teams lead's teammates: sessions in its folder whose first user row names its team.
+/// A Claude Teams lead's teammates: sessions whose first user row names its team, in its
+/// project folder or, for those that entered a worktree, in the worktree's.
 #[derive(Default)]
 struct Team {
     /// Each teammate's log with its offset.
     logs: Vec<(PathBuf, u64)>,
-    /// Logs of the folder whose first user row isn't written yet; `judged` are the rest.
+    /// Logs whose first user row isn't written yet; `judged` are the rest.
     pending: Vec<PathBuf>,
     judged: HashSet<PathBuf>,
-    /// The folder's mtime when last listed.
-    listed: Option<SystemTime>,
+    /// The lead's folder and its worktrees' with their mtimes when last listed, and the
+    /// projects folder's.
+    folders: Vec<(PathBuf, Option<SystemTime>)>,
+    projects_listed: Option<SystemTime>,
 }
 
 enum Find {
@@ -225,7 +228,8 @@ impl Tracker {
         changed.then(|| self.log.usage())
     }
 
-    /// Follows the logs in a team lead's folder whose first user row names its team.
+    /// Follows the logs whose first user row names the lead's team, in its folder and in its
+    /// worktrees' (`<folder>--claude-worktrees-<name>`).
     /// shortcut: two leads in one folder whose ids share their first 8 hex digits share
     /// teammates; tell them apart if Claude logs the lead's full id.
     fn list_teammates(&mut self) {
@@ -243,12 +247,39 @@ impl Tracker {
         let Some(dir) = file.parent() else {
             return;
         };
+        let (Some(projects), Some(folder)) = (dir.parent(), dir.file_name()) else {
+            return;
+        };
         let team = &mut self.team;
-        if let Some(mtime) = modified(dir)
-            && team.listed != Some(mtime)
-            && let Ok(entries) = fs::read_dir(dir)
+        if team.folders.is_empty() {
+            team.folders.push((dir.to_path_buf(), None));
+        }
+        if let Some(mtime) = modified(projects)
+            && team.projects_listed != Some(mtime)
+            && let Ok(entries) = fs::read_dir(projects)
         {
-            team.listed = settled(mtime).then_some(mtime);
+            team.projects_listed = settled(mtime).then_some(mtime);
+            let worktrees = format!("{}--claude-worktrees-", folder.to_string_lossy());
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_name().to_string_lossy().starts_with(&worktrees)
+                    && !team.folders.iter().any(|(folder, _)| *folder == path)
+                {
+                    team.folders.push((path, None));
+                }
+            }
+        }
+        for (folder, listed) in &mut team.folders {
+            let Some(mtime) = modified(folder) else {
+                continue;
+            };
+            if *listed == Some(mtime) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(folder) else {
+                continue;
+            };
+            *listed = settled(mtime).then_some(mtime);
             for path in entries.flatten().map(|e| e.path()) {
                 if path.extension().is_some_and(|e| e == "jsonl")
                     && path != *file

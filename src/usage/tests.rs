@@ -95,14 +95,23 @@ fn user_row(team: &str) -> String {
 }
 
 #[test]
-fn refresh_should_count_teammates_and_their_subagents_only() {
-    let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
+fn refresh_should_count_teammates_of_the_leads_and_worktree_folders_only() {
+    let projects = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
+    let dir = projects.join("-w");
+    let worktree = projects.join("-w--claude-worktrees-x");
+    let elsewhere = projects.join("-w-x");
     let lead = session_id();
     let team = format!("session-{}", &lead[..8]);
     let (one, two) = (session_id(), session_id());
     fs::create_dir_all(dir.join(&one).join("subagents")).unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
     let log = |id: &str| dir.join(format!("{id}.jsonl"));
     fs::write(log(&lead), claude_row("lead", 99_000, 1) + "\n").unwrap();
+    fs::write(
+        elsewhere.join("three.jsonl"),
+        user_row(&team) + &claude_row("three", 60, 1) + "\n",
+    )
+    .unwrap();
     let setting = r#"{"type":"agent-setting"}"#.to_owned() + "\n";
     fs::write(
         log(&one),
@@ -130,15 +139,17 @@ fn refresh_should_count_teammates_and_their_subagents_only() {
     let mut tracker = claude_tracker(log(&lead));
     let first = tracker.refresh().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    fs::write(log(&two), &setting).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    let two = worktree.join(format!("{two}.jsonl"));
+    fs::write(&two, &setting).unwrap();
     let unjudged = tracker.refresh().map(|usage| usage.tokens);
     fs::write(
-        log(&two),
+        &two,
         setting + &user_row(&team) + &claude_row("two", 50, 1) + "\n",
     )
     .unwrap();
     let joined = tracker.refresh().map(|usage| usage.tokens);
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(projects).unwrap();
     let first_tokens = 100_001 + 1_011 + 1_021;
     assert_eq!(
         (first.tokens, first.context, unjudged, joined),
