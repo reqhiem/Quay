@@ -507,7 +507,6 @@ impl Workspace {
 }
 
 /// Each pane's requests to write; a newer read of a pane replaces the older.
-/// The status bar's token use: the shown tab's and all tabs'.
 #[derive(Clone, Default)]
 struct UsageSummary {
     /// Whether a tab is shown; its usage stays `None` until a log is found.
@@ -520,8 +519,6 @@ struct UsageSummary {
     unpriced: Vec<String>,
 }
 
-/// `45k · 23% · Σ 210k` or `$1.84 · 23% · Σ $12.40`; "—" for what no log tells, and only the
-/// sum with no tab shown.
 fn usage_label(summary: &UsageSummary, counts: UsageLabel) -> String {
     let value = |total: &Total| match counts {
         UsageLabel::Tokens => usage::short(total.tokens.total()),
@@ -545,7 +542,6 @@ fn usage_label(summary: &UsageSummary, counts: UsageLabel) -> String {
     format!("{here}{context} · Σ {all}")
 }
 
-/// Each kind of token and the cost, for the shown tab and all tabs.
 fn usage_tooltip(summary: &UsageSummary, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
@@ -613,7 +609,6 @@ fn usage_tooltip(summary: &UsageSummary, cx: &App) -> impl IntoElement + use<> {
         .child(div().text_color(muted).child(footer))
 }
 
-/// "Costs at API prices.", or the models a cost leaves out: `m1`, `m1 and m2`, `m1, m2 and m3`.
 fn price_note(unpriced: &[String], priced: bool) -> String {
     let (models, verb) = match unpriced {
         [] => return "Costs at API prices.".into(),

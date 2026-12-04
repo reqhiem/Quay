@@ -19,7 +19,6 @@ use stats::Total;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
-    /// Every token sent and received by kind, and what they would cost.
     pub total: Total,
     /// The models of requests without a price, sorted.
     pub unpriced: Vec<String>,
