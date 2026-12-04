@@ -57,7 +57,7 @@ pub fn uncommitted(location: &Location, path: &Path) -> io::Result<usize> {
 }
 
 pub fn delete_branch(location: &Location, branch: &str) -> io::Result<()> {
-    run(location, &["branch", "-D", "--", branch]).map(drop)
+    run(location, &["branch", "-d", "--", branch]).map(drop)
 }
 
 /// When ssh itself failed, the error holds an [`SshError`]; see [`ssh_error`].
@@ -428,7 +428,7 @@ mod tests {
 
         let loc = Location {
             host: Host::Local,
-            path: repo,
+            path: repo.clone(),
         };
         let new = base.join("new wt");
         create(&loc, &new, "feature").unwrap();
@@ -462,6 +462,21 @@ mod tests {
         delete_branch(&loc, "feature").unwrap();
         create(&loc, &new, "feature").unwrap();
         remove(&loc, &new, false).unwrap();
+
+        create(&loc, &new, "unmerged").unwrap();
+        git(&[
+            "-C",
+            "../new wt",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "wip",
+        ]);
+        remove(&loc, &new, false).unwrap();
+        assert!(delete_branch(&loc, "unmerged").is_err());
+        git(&["rev-parse", "--verify", "-q", "unmerged"]);
+
         assert!(create(&loc, Path::new("/nonexistent/x/y"), "").is_err());
         std::fs::remove_dir_all(&base).unwrap();
     }
