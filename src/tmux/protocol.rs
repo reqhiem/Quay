@@ -9,7 +9,7 @@ pub enum Event {
     /// tmux stopped sending a pane's output; what the pane writes meanwhile is dropped.
     Pause(PaneId),
     Continue(PaneId),
-    /// A command's reply. `ours` when this client sent the command.
+    /// `ours` when this client sent the command.
     Reply {
         ours: bool,
         ok: bool,
@@ -17,11 +17,9 @@ pub enum Event {
     },
     SubscriptionChanged,
     Exit,
-    /// A notification the view doesn't use (`%window-pane-changed`, `%session-changed`, ...).
     Other,
 }
 
-/// Splits the control stream into events, collecting command replies between `%begin` and `%end`.
 #[derive(Default)]
 pub struct Parser {
     /// The open reply: its `%begin` arguments, whether it is ours, and its lines so far.
@@ -85,7 +83,6 @@ impl Parser {
     }
 }
 
-/// `%N` and what follows it.
 pub(super) fn pane_id(s: &[u8]) -> Option<(PaneId, &[u8])> {
     number(s.strip_prefix(b"%")?)
 }
@@ -112,7 +109,6 @@ pub(super) fn unescape(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `send-keys` arguments that type `bytes` literally into `pane`.
 pub fn send_keys(pane: PaneId, bytes: &[u8]) -> String {
     let mut cmd = format!("send-keys -t %{pane} -H");
     for b in bytes {

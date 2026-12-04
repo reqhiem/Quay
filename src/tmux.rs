@@ -1,6 +1,3 @@
-//! tmux control mode (`tmux -C`) for the Teams view: a client on plain pipes, the parser for
-//! its notifications and replies, and layout strings.
-
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::io::{self, BufRead, BufReader, Write as _};
@@ -21,7 +18,7 @@ pub use layout::Rect;
 pub use layout::{Layout, lead_and_grid};
 pub use protocol::{Event, Parser, send_keys};
 
-/// What to do with a command's reply. Replies come back in the order the commands went out.
+/// Replies come back in the order the commands went out.
 #[derive(Clone, Copy)]
 enum Ask {
     Nothing,
@@ -29,15 +26,12 @@ enum Ask {
     Panes,
     Capture(PaneId),
     Cursor(PaneId),
-    /// A dead pane's whole history and screen.
     Recover(PaneId),
 }
 
-/// A pane as `list-panes` shows it.
 #[derive(Debug, PartialEq)]
 pub struct PaneInfo {
     pub id: PaneId,
-    /// The teammate's `--agent-name`, else its title: Claude titles a pane with its task.
     pub name: String,
     /// A Claude Code hook said the pane waits on the user, who hasn't typed in it since.
     pub asks: bool,
@@ -45,27 +39,24 @@ pub struct PaneInfo {
     pub exit: Option<Option<i32>>,
 }
 
-/// What the view learns from the client.
 #[derive(Debug)]
 pub enum Change {
-    /// tmux confirmed the window's layout.
     Layout(Layout),
     /// The panes in window order, the lead first.
     Panes(Vec<PaneInfo>),
-    /// The client ended: the session is gone or tmux failed.
     Exit,
 }
 
-/// True on tmux older than 3.5, whose sessions end with their client as before: after a client
-/// dies with output pending (a crash mid-flood), tmux 3.4 can segfault the whole server when the
-/// next client connects (see `TeamsView`).
+/// True on tmux older than 3.5, whose sessions end with their client: after a client dies with
+/// output pending (a crash mid-flood), tmux 3.4 can segfault the whole server when the next client
+/// connects.
 /// shortcut: compares strings, so a 3.10 counts as older; compare numbers once tmux gets there.
 const BEFORE_3_5: &str = "#{<:#{version},3.5}";
 
 const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{@quay_state} #{pane_title}\t#{pane_start_command}'";
 
-/// What a pane's header calls it: the `--agent-name` Claude Code started it with, else its title
-/// minus the status glyph Claude puts in front.
+/// The `--agent-name` Claude Code started it with, else its title minus the status glyph Claude
+/// puts in front.
 fn pane_name(title: &str, command: &str) -> String {
     let mut words = command.split_whitespace();
     let named = words.find(|w| *w == "--agent-name").and(words.next());
@@ -84,7 +75,6 @@ struct Pane {
     recovered: bool,
     /// The screen captured after a pause, waiting for the cursor position.
     capture: Vec<Vec<u8>>,
-    /// [`PaneInfo::asks`] as last listed.
     asks: bool,
 }
 
@@ -119,15 +109,12 @@ struct Shared {
     commands: FairMutex<Commands>,
 }
 
-/// One `tmux -C` client on plain pipes, the only client of its session. Pane output goes to
-/// per-pane inboxes, read by `TerminalView`s; layouts and pane lists come from [`changes`].
-/// Dropping it leaves the session running for the next client from tmux 3.5, and ends it before.
-///
-/// [`changes`]: ControlClient::changes
+/// The only client of its session. Dropping it leaves the session running for the next client
+/// from tmux 3.5, and ends it before.
 pub struct ControlClient(Arc<Shared>);
 
 impl ControlClient {
-    /// Starts `command`, a tmux invocation ending in `-C new-session ...`, which may attach to a
+    /// `command` is a tmux invocation ending in `-C new-session ...`, which may attach to a
     /// session an earlier client left running.
     pub fn spawn(mut command: Command) -> io::Result<Self> {
         let mut child = without_inherited_env(&mut command)
@@ -175,13 +162,11 @@ impl ControlClient {
         Ok(Self(shared))
     }
 
-    /// Where `pane`'s output arrives.
     pub fn inbox(&self, pane: PaneId) -> Arc<FairMutex<Inbox>> {
         let mut state = self.0.state.lock();
         Arc::clone(&state.panes.entry(pane).or_default().inbox)
     }
 
-    /// A sink that types bytes into `pane`.
     pub fn keys(&self, pane: PaneId) -> impl Fn(&[u8]) + 'static {
         let shared = Arc::clone(&self.0);
         move |bytes| {
@@ -198,12 +183,10 @@ impl ControlClient {
         }
     }
 
-    /// Declares the client's size in cells; tmux fits the window to it.
     pub fn resize(&self, cols: u16, rows: u16) {
         self.0.send(&format!("refresh-client -C {cols}x{rows}"));
     }
 
-    /// Closes `pane`, dead or alive.
     pub fn kill_pane(&self, pane: PaneId) {
         self.0.send(&format!("kill-pane -t %{pane}"));
     }
@@ -213,7 +196,6 @@ impl ControlClient {
             .send(&format!("select-layout '{}'", layout.to_tmux()));
     }
 
-    /// Waits for what changed since the last call.
     pub async fn changes(&self) -> Vec<Change> {
         poll_fn(|task| {
             let mut state = self.0.state.lock();
@@ -259,7 +241,6 @@ impl Shared {
         }
     }
 
-    /// Drains tmux's stdout until it closes, whether or not anyone still listens.
     fn read(self: Arc<Self>, stdout: ChildStdout, mut child: Child) {
         let mut parser = Parser::default();
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
@@ -300,7 +281,6 @@ impl Shared {
         let pane = state.panes.entry(id).or_default();
         let mut inbox = pane.inbox.lock();
         inbox.push(bytes);
-        // The view fell this far behind: tmux holds the pane until it has caught up.
         let behind = inbox.bytes.len() > INBOX_LIMIT;
         drop(inbox);
         if behind && !pane.paused {
@@ -331,7 +311,6 @@ impl Shared {
         self.redraw(id);
     }
 
-    /// Redraws `pane` from what tmux shows now.
     fn redraw(&self, id: PaneId) {
         self.ask(&format!("capture-pane -p -e -t %{id}"), Ask::Capture(id));
         let cursor = format!("display-message -p -t %{id} '#{{cursor_x}} #{{cursor_y}}'");
@@ -444,8 +423,8 @@ impl Shared {
     }
 }
 
-/// Bytes that redraw a dead pane from what `capture-pane -S -` showed of it, history included,
-/// minus the blank rows and the "Pane is dead" line tmux adds below its output.
+/// Bytes that redraw a dead pane, minus the blank rows and the "Pane is dead" line tmux adds
+/// below its output.
 fn recovered(mut lines: Vec<Vec<u8>>) -> Vec<u8> {
     let blank = |line: &Vec<u8>| line.iter().all(u8::is_ascii_whitespace);
     while lines.last().is_some_and(blank) {
@@ -466,7 +445,6 @@ fn recovered(mut lines: Vec<Vec<u8>>) -> Vec<u8> {
     out
 }
 
-/// Bytes that redraw a screen from `capture-pane -e` lines and put the cursor back at `x`, `y`.
 fn repaint(lines: &[Vec<u8>], x: u16, y: u16) -> Vec<u8> {
     // CAN drops any escape sequence the pause cut in half.
     let mut out = b"\x18\x1b[0m\x1b[H\x1b[2J".to_vec();
@@ -482,6 +460,5 @@ fn repaint(lines: &[Vec<u8>], x: u16, y: u16) -> Vec<u8> {
 #[cfg(test)]
 mod tests;
 
-/// Runs real control clients against throwaway servers on sockets of their own.
 #[cfg(test)]
 mod live;
