@@ -61,8 +61,7 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// Asks the workspace to open a file of the current worktree, by absolute path: in the preview
-/// tab, or kept open when `keep`.
+/// In the preview tab, or kept open when `keep`.
 pub struct OpenFile {
     pub file: Location,
     pub keep: bool,
@@ -88,10 +87,10 @@ pub struct FileRequest {
 }
 
 /// Sent after each batch of filesystem events (or fallback poll), and when the window is
-/// activated, whichever worktree is selected: open files check themselves against the disk.
+/// activated, whichever worktree is selected.
 pub struct Tick;
 
-/// What a file's change looks like, weakest first: a folder shows the strongest below it.
+/// Weakest first: a folder shows the strongest below it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Untracked,
@@ -153,7 +152,6 @@ enum Load {
     Failed(String),
 }
 
-/// Events are batched this long before the panel rereads git.
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// How often the panel rereads git while the window is active, when watching failed.
@@ -177,7 +175,6 @@ pub struct FilesPanel {
     show_ignored: bool,
     changes: Vec<Change>,
     letters: Rc<HashMap<String, char>>,
-    /// Tree id (file or folder) to the change shown on it.
     marks: Rc<HashMap<String, Kind>>,
     /// Open folders, kept across reloads since a reload rebuilds the tree.
     expanded: HashSet<SharedString>,
@@ -538,7 +535,6 @@ impl FilesPanel {
         self.letters.get(self.relative(file)?).copied()
     }
 
-    /// Selects `file` in the tree, opening its folders, when it is in this worktree.
     pub fn reveal(&mut self, file: &Location, cx: &mut Context<Self>) {
         if !matches!(self.state, Load::Loaded) {
             self.revealed = Some(file.clone());
@@ -571,7 +567,6 @@ impl FilesPanel {
         });
     }
 
-    /// Rereads the tree and git changes now, e.g. after a save.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.show_ignored {
             let reload: Vec<SharedString> = self
@@ -840,7 +835,6 @@ fn status_color(kind: Kind, cx: &App) -> Hsla {
     }
 }
 
-/// The letter (or folder dot) closing a row, in the change's colour; a conflict is bold.
 fn status_mark(mark: char, kind: Kind, mono: SharedString, cx: &App) -> Div {
     div()
         .text_xs()

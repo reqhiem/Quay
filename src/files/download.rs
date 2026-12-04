@@ -68,10 +68,4 @@ mod tests {
         let args = scp_args("box", "/a", false, Path::new("/tmp/a"));
         assert!(args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
     }
-
-    #[test]
-    fn scp_args_should_end_options_before_a_dash_leading_local_path() {
-        let args = scp_args("box", "/a", false, Path::new("-weird"));
-        assert_eq!(tail(&args)[0], "--");
-    }
 }

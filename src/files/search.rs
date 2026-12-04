@@ -20,7 +20,6 @@ impl Hit {
     }
 }
 
-/// Files whose name contains `query`, ignoring ASCII case; names that start with it come first.
 pub(super) fn search(files: &[String], query: &str) -> Vec<Hit> {
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
