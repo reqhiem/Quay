@@ -2,6 +2,7 @@ use std::path::Path;
 
 use super::*;
 use crate::agent::Session;
+use crate::settings::{Appearance, UsageLabel};
 use crate::usage::Tokens;
 use crate::usage::stats::Total;
 
@@ -429,7 +430,7 @@ impl Workspace {
                 div()
                     .id("token-usage")
                     .text_color(cx.theme().muted_foreground)
-                    .child(usage_label(&summary))
+                    .child(usage_label(&summary, cx.global::<Appearance>().usage))
                     .tooltip(move |window, cx| {
                         let summary = summary.clone();
                         Tooltip::element(move |_, cx| usage_tooltip(&summary, cx))
@@ -519,11 +520,19 @@ struct UsageSummary {
     unpriced: Vec<String>,
 }
 
-/// `45k · 23% · Σ 210k`; "—" for what no log tells, and only the sum with no tab shown.
-fn usage_label(summary: &UsageSummary) -> String {
-    let value = |total: &Total| usage::short(total.tokens.total());
+/// `45k · 23% · Σ 210k` or `$1.84 · 23% · Σ $12.40`; "—" for what no log tells, and only the
+/// sum with no tab shown.
+fn usage_label(summary: &UsageSummary, counts: UsageLabel) -> String {
+    let value = |total: &Total| match counts {
+        UsageLabel::Tokens => usage::short(total.tokens.total()),
+        UsageLabel::Cost => total.cost.to_string(),
+    };
     let Some(all) = &summary.all else {
-        return "— tok".into();
+        return match counts {
+            UsageLabel::Tokens => "— tok",
+            UsageLabel::Cost => "—",
+        }
+        .into();
     };
     let all = value(all);
     if !summary.shown {
@@ -674,10 +683,73 @@ mod tests {
     use chrono::NaiveDate;
 
     use super::{
-        Agent, Host, Launch, Location, Request, Unsaved, ends_as_shell, history, shell_launch,
-        write_usage,
+        Agent, Host, Launch, Location, Request, Total, Unsaved, UsageLabel, UsageSummary,
+        ends_as_shell, history, shell_launch, usage_label, write_usage,
     };
     use crate::usage::Tokens;
+
+    fn total(input: u64, usd: Option<f64>) -> Option<Total> {
+        Some(Total {
+            tokens: Tokens {
+                input,
+                ..Tokens::default()
+            },
+            cost: usd.into(),
+        })
+    }
+
+    fn summary() -> UsageSummary {
+        UsageSummary {
+            shown: true,
+            tab: total(45_000, Some(1.84)),
+            context: Some(0.23),
+            all: total(210_000, Some(12.4)),
+            unpriced: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn usage_label_should_count_tokens_or_cost() {
+        let summary = summary();
+        assert_eq!(
+            [UsageLabel::Tokens, UsageLabel::Cost].map(|counts| usage_label(&summary, counts)),
+            ["45k · 23% · Σ 210k", "$1.84 · 23% · Σ $12.40"]
+        );
+    }
+
+    #[test]
+    fn usage_label_should_mark_a_partial_cost() {
+        let partial = |t: Option<Total>| Some(t.unwrap() + total(10, None).unwrap());
+        let summary = summary();
+        let summary = UsageSummary {
+            tab: partial(summary.tab),
+            all: partial(summary.all),
+            ..summary
+        };
+        assert_eq!(
+            usage_label(&summary, UsageLabel::Cost),
+            "~$1.84 · 23% · Σ ~$12.40"
+        );
+    }
+
+    #[test]
+    fn usage_label_should_dash_what_no_log_tells() {
+        let label = |summary: &UsageSummary| {
+            [UsageLabel::Tokens, UsageLabel::Cost].map(|counts| usage_label(summary, counts))
+        };
+        let no_tab = UsageSummary {
+            shown: false,
+            ..summary()
+        };
+        assert_eq!(label(&no_tab), ["Σ 210k", "Σ $12.40"]);
+        let no_log = UsageSummary {
+            tab: None,
+            context: None,
+            ..summary()
+        };
+        assert_eq!(label(&no_log), ["— · Σ 210k", "— · Σ $12.40"]);
+        assert_eq!(label(&UsageSummary::default()), ["— tok", "—"]);
+    }
 
     fn agent_at(host: Host) -> Launch {
         Launch {
