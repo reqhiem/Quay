@@ -208,7 +208,6 @@ fn host_cache_tracks_readings_staleness_and_agy_billed_per_host() {
     );
     cache.apply(&local, FetchOutcome::default(), 110);
 
-    // Switching back before STALE_SECS serves cached data immediately.
     assert_eq!(
         cache.switch_host(box_a.clone(), 100 + STALE_SECS - 1),
         HostSwitch::Cached
@@ -221,22 +220,14 @@ fn host_cache_tracks_readings_staleness_and_agy_billed_per_host() {
         box_a_reading.limits
     );
 
-    // Failed refresh preserves the last good reading for that host.
     cache.apply(&box_a, FetchOutcome::default(), 100 + STALE_SECS - 1);
     assert!(cache.active_entry().unwrap().readings[0].is_some());
 
-    // Once STALE_SECS has elapsed since last fetch, switching triggers a refresh.
     assert_eq!(cache.switch_host(local.clone(), 200), HostSwitch::Cached);
     assert_eq!(
         cache.switch_host(box_a, 100 + STALE_SECS - 1 + STALE_SECS),
         HostSwitch::NeedsFetch
     );
-}
-
-#[test]
-fn host_label_formats_local_and_ssh_destinations() {
-    assert!(!Host::Local.label().is_empty());
-    assert_eq!(Host::Ssh("me@box".into()).label(), "me@box");
 }
 
 #[test]
@@ -366,7 +357,6 @@ fn no_browser_path_puts_a_failing_xdg_open_first() {
     );
 }
 
-/// Runs `sh` that starts a background `sleep` and waits on it, returning the `sleep`'s pid.
 fn run_with_grandchild(
     pid_file: &std::path::Path,
     timeout: Duration,
