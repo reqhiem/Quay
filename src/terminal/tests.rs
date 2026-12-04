@@ -98,7 +98,6 @@ fn keys_send_xterm_bytes() {
     assert_eq!(sent("delete", false), Some(b"\x1b[3~".to_vec()));
     assert_eq!(sent("ctrl-delete", false), Some(b"\x1bd".to_vec()));
     assert_eq!(sent("ctrl-f12", false), Some(b"\x1b[24;5~".to_vec()));
-    // Ctrl+Shift+Page Up/Down move tabs; every other Page Up/Down still reaches the program.
     assert_eq!(sent("ctrl-shift-pageup", false), None);
     assert_eq!(sent("ctrl-shift-pagedown", false), None);
     assert_eq!(sent("ctrl-pageup", false), Some(b"\x1b[5;5~".to_vec()));
@@ -112,7 +111,6 @@ fn keys_send_xterm_bytes() {
         key: text.into(),
         key_char: Some(text.into()),
     };
-    // Plain text is left to the input handler; Alt as Meta still prefixes ESC.
     assert_eq!(key_bytes(&with_text(Modifiers::none(), "a"), false), None);
     assert_eq!(
         key_bytes(&with_text(Modifiers::alt(), "a"), false),
@@ -258,8 +256,6 @@ fn bell_needs_input_until_the_user_types() {
     assert_eq!(*seen.borrow(), [true, false]);
 }
 
-/// Runs `script` in the whole view on a headless GPUI app (real PTY, reader thread, pump,
-/// key dispatch), types `keys`, and returns the grid once `done` holds or time runs out.
 fn headless(script: &str, keys: Vec<Keystroke>, done: fn(&str) -> bool) -> String {
     let _app = one_app_at_a_time();
     let argv = ["/bin/sh", "-c", script].map(String::from).to_vec();
@@ -612,14 +608,11 @@ fn ctrl_and_cmd_click_on_link_take_precedence_over_mouse_mode() {
                             );
                         };
 
-                        // Ctrl+Click and Cmd+Click on link open without forwarding mouse reports.
                         click_at(link_pos, link_pos, Modifiers::control());
                         click_at(link_pos, link_pos, Modifiers::command());
-                        // Dragging off the link before release cancels without reporting to PTY.
                         click_at(link_pos, text_pos, Modifiers::control());
                         assert!(sent_log.borrow().is_empty());
 
-                        // Plain click on link and Ctrl+Click off link still forward to MOUSE_MODE.
                         click_at(link_pos, link_pos, Modifiers::none());
                         click_at(text_pos, text_pos, Modifiers::control());
                         *opened_log.borrow_mut() = std::mem::take(&mut view.opened_links);

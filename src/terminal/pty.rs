@@ -63,7 +63,6 @@ pub(crate) const INHERITED: [&str; 21] = [
     "GIT_COMMON_DIR",
 ];
 
-/// Removes [`INHERITED`] from the environment `cmd` will start with.
 pub(crate) fn without_inherited_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
     for var in INHERITED {
         cmd.env_remove(var);
@@ -122,7 +121,6 @@ pub(super) fn writer(mut pty: File) -> mpsc::Sender<Vec<u8>> {
 pub(crate) const INBOX_LIMIT: usize = 1 << 20;
 pub(super) const BATCH_GAP: Duration = Duration::from_millis(4);
 
-/// Output waiting for a view, filled by a reader thread.
 #[derive(Default)]
 pub(crate) struct Inbox {
     pub(crate) bytes: Vec<u8>,
@@ -151,7 +149,6 @@ impl Inbox {
     }
 }
 
-/// Reads the PTY on its own thread into an inbox for `pump`.
 pub(super) fn read(mut reader: File) -> Arc<FairMutex<Inbox>> {
     let inbox = Arc::new(FairMutex::new(Inbox::default()));
     let sink = Arc::clone(&inbox);
