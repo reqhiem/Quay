@@ -448,13 +448,19 @@ fn fetch(host: &Host) -> Result<Vec<ListeningPort>, String> {
                 });
             }
             // -ww prevents ps from truncating args to 80 columns when stdout is piped.
-            let ps_out = Command::new("ps")
-                .args(["-ww", "-eo", "pid=,user=,comm=,args="])
-                .output()
-                .or_else(|_| {
-                    Command::new("ps")
-                        .args(["-eo", "pid=,user=,comm=,args="])
-                        .output()
+            let ps = |wide: &[&str]| {
+                Command::new("ps")
+                    .args(wide)
+                    .args(["-eo", "pid=,user=,comm=,args="])
+                    .output()
+            };
+            let ps_out = ps(&["-ww"])
+                .and_then(|out| {
+                    if out.status.success() {
+                        Ok(out)
+                    } else {
+                        ps(&[])
+                    }
                 })
                 .map_err(|e| format!("Failed to run ps: {e}"))?;
             let ss_text = String::from_utf8_lossy(&ss_out.stdout);
