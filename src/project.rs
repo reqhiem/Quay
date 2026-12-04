@@ -344,7 +344,7 @@ mod tests {
 
         std::fs::write(&file, "not json").unwrap();
         assert!(load_from::<Vec<Project>>(&file).is_empty());
-        assert!(file.with_extension("json.bak").exists());
+        assert!(!file.exists() && file.with_extension("json.bak").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

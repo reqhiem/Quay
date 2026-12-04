@@ -348,17 +348,6 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_should_be_backed_up_and_ignored() {
-        let dir = std::env::temp_dir().join(format!("quay-tabs-corrupt-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tabs.json");
-        std::fs::write(&path, "{").unwrap();
-        assert!(project::load_from::<Vec<SavedSet>>(&path).is_empty());
-        assert!(!path.exists() && path.with_extension("json.bak").exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn prune_should_drop_missing_worktrees_and_files() {
         let tabs = || {
             vec![
