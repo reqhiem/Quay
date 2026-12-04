@@ -1,10 +1,11 @@
 //! Token and context use per pane, read from the agents' local session logs. The formats are
 //! unofficial; rows that don't parse are skipped and a missing log reads as unknown.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -15,12 +16,68 @@ use crate::agent::Agent;
 use crate::new_tab::Launch;
 use crate::project::Host;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
     /// Every token sent and received, cache reads included.
     pub tokens: u64,
     /// The share of the model's context window the last request filled.
     pub context: Option<f32>,
+    /// Each counted request, in the order first logged.
+    pub requests: Vec<Request>,
+}
+
+impl Usage {
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn models(&self) -> BTreeMap<&str, Tokens> {
+        let mut models = BTreeMap::<&str, Tokens>::new();
+        for request in &self.requests {
+            *models.entry(&request.model).or_default() += request.tokens;
+        }
+        models
+    }
+}
+
+/// A Claude request or a Codex model call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    /// The session of the log it came from; a Claude subagent's is its parent's.
+    pub session: String,
+    pub model: String,
+    /// The row's RFC 3339 `timestamp`.
+    pub at: String,
+    pub tokens: Tokens,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tokens {
+    /// Input neither read from nor written to the cache.
+    pub input: u64,
+    /// Reasoning included.
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// The part of `cache_write` cached for 1 hour rather than 5 minutes.
+    pub cache_write_1h: u64,
+}
+
+impl Tokens {
+    pub fn prompt(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    pub fn total(&self) -> u64 {
+        self.prompt() + self.output
+    }
+}
+
+impl AddAssign for Tokens {
+    fn add_assign(&mut self, other: Self) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.cache_write_1h += other.cache_write_1h;
+    }
 }
 
 /// `45k`, `4.5k`, `1.2M`.
@@ -156,9 +213,10 @@ impl Tracker {
         let read = (|| {
             let mut f = File::open(file)?;
             let len = f.metadata()?.len();
-            // Rewritten in place: read it again; Claude requests are counted once anyway.
+            // Rewritten in place: read it again.
             if len < self.offset {
                 self.offset = 0;
+                self.log.rewind();
             }
             let mut buf = Vec::new();
             f.seek(SeekFrom::Start(self.offset))?;
