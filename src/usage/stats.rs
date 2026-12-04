@@ -142,12 +142,15 @@ pub fn stats(records: &[Record], range: Range, today: NaiveDate) -> Stats {
     for record in records {
         let source = &record.source;
         let session = source.team.as_deref().unwrap_or(&record.session);
-        for day in record.days.iter().filter(|d| days.contains(&d.day)) {
+        // An empty day would add a row, a session or an unpriced model to a priced sum.
+        let used = record
+            .days
+            .iter()
+            .filter(|d| d.tokens.total() > 0 && days.contains(&d.day));
+        for day in used {
             let sum = Total::from(day);
             total = total + sum;
-            if day.tokens.total() > 0 {
-                active.insert(day.day);
-            }
+            active.insert(day.day);
             let bucket = buckets.entry(bucket(day.day, weekly)).or_default();
             *bucket = *bucket + sum;
             // A model's tile is its maker's, and Teams runs Claude Code.
@@ -171,6 +174,10 @@ pub fn stats(records: &[Record], range: Range, today: NaiveDate) -> Stats {
                 last: record.last,
                 total: Total::default(),
             });
+            if record.session == session {
+                group.agent = source.agent;
+                group.project = &source.project;
+            }
             *group.models.entry(&day.model).or_default() += day.tokens.total();
             group.last = group.last.max(record.last);
             group.total = group.total + sum;
@@ -210,7 +217,7 @@ pub fn stats(records: &[Record], range: Range, today: NaiveDate) -> Stats {
             }
         })
         .collect();
-    recent.sort_by_key(|session| std::cmp::Reverse(session.last));
+    recent.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.id.cmp(&b.id)));
     recent.truncate(8);
     let [by_agent, by_model, by_project] = by.map(rows);
     Stats {
@@ -390,6 +397,18 @@ mod tests {
     }
 
     #[test]
+    fn empty_days_should_count_nowhere() {
+        let records = [
+            record("a", "quay", vec![day(0, "priced", 1, Some(2.0))]),
+            record("b", "notes", vec![day(0, "free", 0, None)]),
+        ];
+        let today = stats(&records, Range::Today, TODAY);
+        assert_eq!(today.total.cost.to_string(), "$2.00");
+        assert_eq!((today.sessions, today.by_model.len()), (1, 1));
+        assert_eq!(today.by_project.len(), 1);
+    }
+
+    #[test]
     fn over_60_days_should_chart_weeks_from_their_monday() {
         let records = [record(
             "s",
@@ -460,6 +479,31 @@ mod tests {
         );
         assert_eq!(week.recent[1].project, "notes");
         assert_eq!(week.by_model[0].agent, Some(Agent::ClaudeCode));
+    }
+
+    #[test]
+    fn a_team_should_show_its_leads_agent_and_project() {
+        let mut lead = record("lead", "quay", vec![day(0, "opus", 1, None)]);
+        lead.source.agent = Agent::ClaudeTeams;
+        let mut mate = record("mate", "elsewhere", vec![day(0, "sonnet", 1, None)]);
+        mate.source.team = Some("lead".into());
+        let today = stats(&[mate, lead], Range::Today, TODAY);
+        let team = &today.recent[0];
+        assert_eq!(
+            (team.agent, team.project.as_str()),
+            (Agent::ClaudeTeams, "quay")
+        );
+    }
+
+    #[test]
+    fn sessions_active_at_once_should_list_by_id() {
+        let records = ["c", "a", "b"].map(|id| record(id, "quay", vec![day(0, "m", 1, None)]));
+        let ids: Vec<_> = stats(&records, Range::Today, TODAY)
+            .recent
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["a", "b", "c"]);
     }
 
     #[test]
