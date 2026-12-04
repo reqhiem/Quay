@@ -74,6 +74,9 @@ pub fn save(dir: &Path, panes: &[(Source, Vec<Request>)]) -> io::Result<()> {
     let mut months: BTreeMap<NaiveDate, Vec<Record>> = BTreeMap::new();
     for (source, requests) in panes {
         for record in records(source, requests, since, &Local) {
+            // shortcut: after the machine's timezone changes, a request near a month's end can
+            // land in the other month's file, and the old one keeps its copy; drop the session
+            // from its other months if that shows up.
             if let Some(first) = record.days.first() {
                 months.entry(month(first.day)).or_default().push(record);
             }
