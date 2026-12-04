@@ -57,7 +57,7 @@ fn claude_tracker(file: PathBuf) -> Tracker {
         file: Some(file),
         offset: 0,
         subagents: Vec::new(),
-        subagents_listed: None,
+        subagent_dirs: Vec::new(),
         log: Log::Claude(Claude::default()),
     }
 }
@@ -84,6 +84,10 @@ fn refresh_should_return_none_while_no_new_row_is_complete() {
     assert_eq!(read, [Some(1_015), None, None, Some(1_015 + 1_025)]);
 }
 
+fn side(request: &str, input: u64) -> String {
+    claude_row(request, input, 1).replace(r#""isSidechain":false"#, r#""isSidechain":true"#) + "\n"
+}
+
 #[test]
 fn refresh_should_count_subagents_once_and_pick_up_new_ones() {
     let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
@@ -91,10 +95,6 @@ fn refresh_should_count_subagents_once_and_pick_up_new_ones() {
     let subagents = dir.join(&id).join("subagents");
     fs::create_dir_all(&subagents).unwrap();
     let main = dir.join(format!("{id}.jsonl"));
-    let side = |request: &str, input: u64| {
-        claude_row(request, input, 1).replace(r#""isSidechain":false"#, r#""isSidechain":true"#)
-            + "\n"
-    };
     fs::write(
         &main,
         claude_row("main", 99_000, 1) + "\n" + &side("both", 10),
@@ -126,6 +126,29 @@ fn refresh_should_count_subagents_once_and_pick_up_new_ones() {
             Some(first_tokens + 1_031),
             Some(first_tokens + 1_031 + 1_041)
         )
+    );
+}
+
+#[test]
+fn refresh_should_follow_workflow_agents() {
+    let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
+    let id = session_id();
+    let workflow = dir.join(&id).join("subagents/workflows/wf_1");
+    fs::create_dir_all(&workflow).unwrap();
+    let main = dir.join(format!("{id}.jsonl"));
+    fs::write(&main, claude_row("main", 99_000, 1) + "\n").unwrap();
+    fs::write(workflow.join("agent-w1.jsonl"), side("w1", 10)).unwrap();
+    fs::write(workflow.join("agent-w1.meta.json"), "{}\n").unwrap();
+    fs::write(workflow.join("journal.jsonl"), side("journal", 50)).unwrap();
+    let mut tracker = claude_tracker(main);
+    let first = tracker.refresh().map(|usage| usage.tokens);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(workflow.join("agent-w2.jsonl"), side("w2", 20)).unwrap();
+    let added = tracker.refresh().map(|usage| usage.tokens);
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(
+        (first, added),
+        (Some(100_001 + 1_011), Some(100_001 + 1_011 + 1_021))
     );
 }
 

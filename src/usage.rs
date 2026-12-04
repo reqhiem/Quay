@@ -76,10 +76,10 @@ pub struct Tracker {
     file: Option<PathBuf>,
     /// Where the next unread line starts.
     offset: u64,
-    /// Claude Code's subagent logs of the session, each with its offset, and the mtime of
-    /// their folder when last listed.
+    /// Claude Code's subagent logs of the session, each with its offset, and the folders that
+    /// hold them with their mtimes when last listed.
     subagents: Vec<(PathBuf, u64)>,
-    subagents_listed: Option<SystemTime>,
+    subagent_dirs: Vec<(PathBuf, SystemTime)>,
     log: Log,
 }
 
@@ -133,7 +133,7 @@ impl Tracker {
             file: None,
             offset: 0,
             subagents: Vec::new(),
-            subagents_listed: None,
+            subagent_dirs: Vec::new(),
             log,
         })
     }
@@ -155,7 +155,7 @@ impl Tracker {
             file: claude_log(id),
             offset: 0,
             subagents: Vec::new(),
-            subagents_listed: None,
+            subagent_dirs: Vec::new(),
             log: Log::Claude(Claude::default()),
         })
     }
@@ -196,7 +196,7 @@ impl Tracker {
             self.file = Some(file);
             self.offset = 0;
             self.subagents.clear();
-            self.subagents_listed = None;
+            self.subagent_dirs.clear();
             self.log.next_session();
             changed = true;
         }
@@ -209,31 +209,40 @@ impl Tracker {
         changed.then(|| self.log.usage())
     }
 
-    /// Follows the `agent-*.jsonl` files that turned up in `<session>/subagents/`.
+    /// Follows the `agent-*.jsonl` files that turned up under `<session>/subagents/`, at any
+    /// depth: workflows' agents log in `workflows/wf_<id>/`.
     fn list_subagents(&mut self) {
-        let Some(dir) = self
-            .file
-            .as_ref()
-            .map(|f| f.with_extension("").join("subagents"))
-        else {
+        let Some(file) = &self.file else {
             return;
         };
-        let Some(mtime) = modified(&dir) else {
-            return;
-        };
-        if self.subagents_listed.replace(mtime) == Some(mtime) {
+        if !self.subagent_dirs.is_empty()
+            && self
+                .subagent_dirs
+                .iter()
+                .all(|(dir, mtime)| modified(dir) == Some(*mtime))
+        {
             return;
         }
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("agent-")
-                && name.ends_with(".jsonl")
-                && !self.subagents.iter().any(|(p, _)| *p == path)
-            {
-                self.subagents.push((path, 0));
+        self.subagent_dirs.clear();
+        let mut dirs = vec![file.with_extension("").join("subagents")];
+        while let Some(dir) = dirs.pop() {
+            let Some(mtime) = modified(&dir) else {
+                continue;
+            };
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    dirs.push(path);
+                } else if name.starts_with("agent-")
+                    && name.ends_with(".jsonl")
+                    && !self.subagents.iter().any(|(p, _)| *p == path)
+                {
+                    self.subagents.push((path, 0));
+                }
             }
+            self.subagent_dirs.push((dir, mtime));
         }
     }
 
