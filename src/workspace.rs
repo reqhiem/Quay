@@ -190,7 +190,7 @@ impl Workspace {
             let leaving = this.leaving(live, cx);
             let (done, written) = mpsc::channel();
             this.save_usage(leaving, Some(done));
-            written.recv().ok();
+            written.recv_timeout(Duration::from_secs(5)).ok();
             async {}
         });
         let mut this = Self {
