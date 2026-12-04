@@ -558,7 +558,7 @@ fn a_team_should_keep_and_save_its_leads_id_before_the_lead_logs() {
 #[test]
 fn short_should_abbreviate() {
     assert_eq!(
-        [850, 4_520, 45_300, 1_230_000].map(short),
-        ["850", "4.5k", "45k", "1.2M"]
+        [850, 4_520, 45_300, 1_230_000, 1_349_600_000].map(short),
+        ["850", "4.5k", "45k", "1.2M", "1.3B"]
     );
 }

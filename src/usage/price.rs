@@ -2,7 +2,9 @@
 //! tokens, taken on 2026-12-03 from <https://platform.claude.com/docs/en/about-claude/pricing>
 //! and the standard tier of <https://developers.openai.com/api/docs/pricing>.
 
+use std::fmt;
 use std::iter::Sum;
+use std::ops::Add;
 
 use super::Tokens;
 
@@ -118,19 +120,68 @@ fn normalize(model: &str) -> &str {
         .unwrap_or(model)
 }
 
-/// The cost of several requests; partial when one had no price.
+/// The cost of several requests; partial when one had no price, priced when one had.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Cost {
     pub usd: f64,
     pub partial: bool,
+    pub priced: bool,
+}
+
+impl From<Option<f64>> for Cost {
+    fn from(usd: Option<f64>) -> Self {
+        Self {
+            usd: usd.unwrap_or(0.0),
+            partial: usd.is_none(),
+            priced: usd.is_some(),
+        }
+    }
+}
+
+impl Add for Cost {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            usd: self.usd + other.usd,
+            partial: self.partial || other.partial,
+            priced: self.priced || other.priced,
+        }
+    }
 }
 
 impl Sum<Option<f64>> for Cost {
     fn sum<I: Iterator<Item = Option<f64>>>(costs: I) -> Self {
-        costs.fold(Self::default(), |sum, usd| Self {
-            usd: sum.usd + usd.unwrap_or(0.0),
-            partial: sum.partial || usd.is_none(),
-        })
+        costs.map(Self::from).fold(Self::default(), Add::add)
+    }
+}
+
+/// `<$0.01`, `$12.40` under $100 and `$1,284` from there; `~` marks a partial sum and `—` one
+/// with nothing priced.
+impl fmt::Display for Cost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.partial && !self.priced {
+            return f.write_str("—");
+        }
+        if self.partial {
+            f.write_str("~")?;
+        }
+        let cents = (self.usd * 100.0).round();
+        if cents == 0.0 && self.usd > 0.0 {
+            return f.write_str("<$0.01");
+        }
+        if cents < 10_000.0 {
+            return write!(f, "${:.2}", cents / 100.0);
+        }
+        let digits = (self.usd.round() as u64).to_string();
+        f.write_str("$")?;
+        for (i, digit) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                f.write_str(",")?;
+            }
+            write!(f, "{digit}")?;
+        }
+        Ok(())
     }
 }
 
@@ -210,11 +261,33 @@ mod tests {
             sum,
             Cost {
                 usd: 1.5,
-                partial: true
+                partial: true,
+                priced: true,
             }
         );
         let sum: Cost = [Some(1.0)].into_iter().sum();
         assert!(!sum.partial);
+    }
+
+    #[test]
+    fn cost_should_format_cents_under_100_dollars_and_whole_dollars_from_there() {
+        let usd = |usd| Cost::from(Some(usd)).to_string();
+        assert_eq!(Cost::default().to_string(), "$0.00");
+        assert_eq!(usd(0.004), "<$0.01");
+        assert_eq!(usd(12.4), "$12.40");
+        assert_eq!(usd(99.994), "$99.99");
+        assert_eq!(usd(99.996), "$100");
+        assert_eq!(usd(231.4), "$231");
+        assert_eq!(usd(1284.0), "$1,284");
+        assert_eq!(usd(1_234_567.0), "$1,234,567");
+    }
+
+    #[test]
+    fn cost_should_mark_a_partial_sum_and_one_with_nothing_priced() {
+        let partial: Cost = [Some(12.4), None].into_iter().sum();
+        assert_eq!(partial.to_string(), "~$12.40");
+        let unpriced: Cost = [None, None].into_iter().sum();
+        assert_eq!(unpriced.to_string(), "—");
     }
 
     #[test]

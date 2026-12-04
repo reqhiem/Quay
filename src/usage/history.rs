@@ -110,7 +110,6 @@ pub fn save<'a>(
 }
 
 /// The records with days in `range`, holding only those days. Blocking I/O.
-#[cfg_attr(not(test), expect(dead_code, reason = "#188 reads it"))]
 pub fn load(dir: &Path, range: RangeInclusive<NaiveDate>) -> Vec<Record> {
     if range.is_empty() {
         return Vec::new();
@@ -144,7 +143,6 @@ pub fn load(dir: &Path, range: RangeInclusive<NaiveDate>) -> Vec<Record> {
 }
 
 /// Deletes every record and leaves out of later ones what was logged until now.
-#[cfg_attr(not(test), expect(dead_code, reason = "#188 clears it"))]
 pub fn clear(dir: &Path) -> io::Result<()> {
     let _write = lock();
     project::save_to(&dir.join(CLEARED), &Utc::now())?;
