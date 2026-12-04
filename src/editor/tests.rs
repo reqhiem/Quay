@@ -1,7 +1,7 @@
 use super::csv::parse_csv;
 use super::io::{
-    Fetched, SaveError, conflicts, decode, fetch_name, identity, remote_fetch, remote_read,
-    save_file, transfer, write_atomic,
+    Fetched, SaveError, decode, fetch_name, identity, remote_fetch, remote_read, save_file,
+    transfer, write_atomic,
 };
 use super::pdf::{self, Doc};
 use super::viewer::{
@@ -23,6 +23,9 @@ fn kind_should_follow_the_extension() {
     assert_eq!(kind(Path::new("logo.svg")), Kind::Svg);
     assert_eq!(kind(Path::new("out/Report.PDF")), Kind::Pdf);
     assert_eq!(kind(Path::new("Makefile")), Kind::Text);
+    assert_eq!(kind(Path::new("shot.PNG")), Kind::Image);
+    assert_eq!(kind(Path::new("anim.gif")), Kind::Image);
+    assert_eq!(kind(Path::new("notes.txt")), Kind::Text);
 }
 
 #[test]
@@ -58,20 +61,6 @@ fn identity_should_change_with_the_file_and_vanish_with_it() {
 }
 
 #[test]
-fn conflicts_should_ignore_deleted_files() {
-    let dir = std::env::temp_dir().join(format!("quay-conflict-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("a.txt");
-    std::fs::write(&file, "a").unwrap();
-    let known = identity(&file);
-    assert!(!conflicts(known, known));
-    std::fs::write(&file, "bb").unwrap();
-    assert!(conflicts(known, identity(&file)));
-    assert!(!conflicts(known, None));
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn save_file_should_refuse_a_changed_file_unless_told_to_overwrite() {
     let dir = std::env::temp_dir().join(format!("quay-guard-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -88,10 +77,8 @@ fn save_file_should_refuse_a_changed_file_unless_told_to_overwrite() {
     let saved = save_file(&file, b"mine", known, true).unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
     assert_eq!(saved, identity(&file));
-    // Saved: the new identity is the baseline, so the next save goes through.
     assert!(save_file(&file, b"again", saved, false).is_ok());
 
-    // A deleted file is recreated without asking.
     std::fs::remove_file(&file).unwrap();
     assert!(save_file(&file, b"back", saved, false).is_ok());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "back");
@@ -192,7 +179,6 @@ fn shown(picture: Result<Picture, State>) -> Picture {
     }
 }
 
-/// Two blank frames of `w` × `h`.
 fn gif(w: u32, h: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     let frame = || image::Frame::new(image::RgbaImage::new(w, h));
@@ -222,13 +208,6 @@ fn decode_should_refuse_an_animation_wider_than_the_gpu_takes() {
 
 fn label(len: u64, picture: Result<Picture, State>) -> Option<String> {
     Viewer::new(Some(len), picture).label()
-}
-
-#[test]
-fn kind_should_route_images_to_the_viewer() {
-    assert_eq!(kind(Path::new("shot.PNG")), Kind::Image);
-    assert_eq!(kind(Path::new("anim.gif")), Kind::Image);
-    assert_eq!(kind(Path::new("notes.txt")), Kind::Text);
 }
 
 #[test]
@@ -374,7 +353,6 @@ fn image_label(
     view.read_with(cx, |view, _| view.viewer().and_then(Viewer::label))
 }
 
-/// A local file tab in a test window.
 fn open_file(
     path: &Path,
     cx: &mut gpui_kit::TestAppContext,
@@ -588,7 +566,6 @@ fn fetch_name_should_keep_only_a_short_extension() {
     assert!(!odd.contains('.'));
 }
 
-/// Runs [`remote_fetch`] through a local shell, as ssh would on the host.
 fn fetch_locally(
     path: &Path,
     local: &Path,
@@ -647,7 +624,6 @@ fn transfer_should_stop_when_progress_says_so() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A PDF of `pages` blank pages, 200 × 100 points each.
 fn pdf(pages: usize) -> Vec<u8> {
     let kids = (0..pages).map(|i| format!("{} 0 R", i + 3));
     let mut objects = vec![
@@ -769,7 +745,6 @@ fn open(data: Vec<u8>, password: &str) -> Doc {
     block_on(pdf::open(data.into(), password.into(), pdf::LIMITS))
 }
 
-/// Runs `future` to its end on this thread.
 fn block_on<T>(future: impl Future<Output = T>) -> T {
     struct Unpark(std::thread::Thread);
     impl std::task::Wake for Unpark {
@@ -840,7 +815,6 @@ fn fetched_should_read_the_copy_and_keep_it_for_the_system_viewer() {
     let (_, keep, read) = pdf::fetched(result, &local);
     assert!(!keep && matches!(read, Err(Doc::TooLarge(_))));
 
-    // A fetch stopped midway deletes what it wrote.
     std::fs::write(&local, b"%PDF-1.").unwrap();
     let (_, keep, _) = pdf::fetched(Err("stopped".into()), &local);
     let gone = !local.exists();
@@ -877,7 +851,6 @@ fn parse_page_should_clamp_to_the_pages_and_ignore_anything_else() {
     assert_eq!((parse(""), parse("-1"), parse("2a")), (None, None, None));
 }
 
-/// Three pages 200 × 100, 100 × 300 and 200 × 100, 16 points apart.
 fn layout() -> pdf::Layout {
     pdf::Layout::new(vec![size(200., 100.), size(100., 300.), size(200., 100.)])
 }

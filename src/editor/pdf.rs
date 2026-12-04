@@ -26,42 +26,34 @@ use super::*;
 pub(super) const MAX_PDF_BYTES: u64 = 128 << 20;
 /// Between pages, in points at 100%.
 const GAP: f32 = 16.;
-/// Left and right of the pages at fit width; above and below, `MARGIN`.
 const SIDE: Pixels = px(40.);
 /// A page's bitmap holds at most this many pixels, 64 MB. Zooming in further scales it up.
 const MAX_PAGE_PIXELS: f32 = (16 << 20) as f32;
 /// The largest page the PDF format allows, in points.
 const MAX_PAGE: f32 = 14_400.;
-/// Workers running at once across Quay, opening files or rendering pages, each up to [`LIMITS`].
 const WORKERS: usize = 2;
-/// The argument that runs Quay as a PDF worker.
 pub(crate) const WORKER: &str = "--pdf-worker";
 /// What a worker may use: bytes of address space and seconds of CPU. Past either, the kernel ends
 /// it, so a hostile PDF fails on its own instead of taking Quay down.
 pub(super) const LIMITS: (u64, u64) = (2 << 30, 10);
-/// What a page of a malformed size shows as: US Letter.
 const LETTER: Size<f32> = Size {
     width: 612.,
     height: 792.,
 };
 
-/// A PDF tab's content. It outlives a reload, which keeps the page, the zoom and the password.
+/// It outlives a reload, which keeps the page, the zoom and the password.
 pub(super) struct Document {
-    /// The file's size, once known.
     pub(super) len: Option<u64>,
     pub(super) state: Doc,
     /// None fits the width.
     zoom: Option<f32>,
     /// The point of the pages at the pane's top-left margin, in points at 100%: a resize keeps it.
     pub(super) pos: Point<f32>,
-    /// The page the header shows: the one jumped to, or the one at the top after a scroll.
     pub(super) page: usize,
-    /// The pane, as last painted.
     pane: Rc<Cell<Bounds<Pixels>>>,
     /// What opened the file, tried again when it reloads.
     password: String,
-    /// A remote file's local copy, which the system viewer opens once fetched. It's here from
-    /// the fetch's start, so quitting midway deletes it too.
+    /// It's here from the fetch's start, so quitting midway deletes it too.
     pub(super) copy: Option<CacheCopy>,
     pub(super) page_field: Entity<InputState>,
     pub(super) password_field: Entity<InputState>,
@@ -74,13 +66,11 @@ pub(super) enum Doc {
     /// Bytes fetched so far over SSH.
     Fetching(u64),
     Opening,
-    /// Encrypted: the bytes wait for a password; `wrong` once one didn't open them.
     Locked {
         data: PdfData,
         wrong: bool,
     },
     Shown(Pages),
-    /// Why it opens outside Quay instead.
     TooLarge(SharedString),
     Failed(SharedString),
 }
@@ -89,7 +79,6 @@ pub(super) struct Pages {
     /// The file, which each page's worker opens again.
     data: PdfData,
     pub(super) layout: Arc<Layout>,
-    /// The pages in view and next to it, as last rendered.
     bitmaps: HashMap<usize, Bitmap>,
     rendering: HashMap<usize, Task<()>>,
 }
@@ -109,7 +98,7 @@ impl Pages {
     }
 }
 
-/// The pages stacked top to bottom, centred across, in points at 100%.
+/// In points at 100%.
 pub(super) struct Layout {
     sizes: Vec<Size<f32>>,
     tops: Vec<f32>,
@@ -142,13 +131,11 @@ impl Layout {
         self.sizes.len()
     }
 
-    /// The scale that fits the widest page in `pane`, margins aside.
     pub(super) fn fit(&self, pane: Size<Pixels>) -> f32 {
         // Before the first paint the pane is empty.
         ((pane.width - SIDE * 2.).as_f32() / self.size.width).max(0.01)
     }
 
-    /// `pos` moved back as far as the pages overflow `pane` at `scale`.
     pub(super) fn clamp(&self, pos: Point<f32>, scale: f32, pane: Size<Pixels>) -> Point<f32> {
         let overflow = |len: f32, pane: Pixels, margin: Pixels| {
             ((len * scale + (margin * 2.).as_f32() - pane.as_f32()) / scale).max(0.)
@@ -160,7 +147,6 @@ impl Layout {
         )
     }
 
-    /// Where the first page's top-left paints: centred across when the pages fit the width.
     pub(super) fn origin(
         &self,
         pos: Point<f32>,
@@ -185,7 +171,6 @@ impl Layout {
         )
     }
 
-    /// The pages any part of which shows in `pane`.
     pub(super) fn visible(
         &self,
         pos: Point<f32>,
@@ -267,7 +252,6 @@ impl Document {
         }
     }
 
-    /// The textures of the rendered pages.
     pub(super) fn images(&self) -> Vec<Arc<RenderImage>> {
         match &self.state {
             Doc::Shown(pages) => pages.images().collect(),
@@ -275,7 +259,6 @@ impl Document {
         }
     }
 
-    /// Shows `state`, freeing the textures of the pages it replaces.
     pub(super) fn set_state(&mut self, state: Doc, window: &mut Window, cx: &mut App) {
         for image in self.images() {
             cx.drop_image(image, Some(window));
@@ -286,7 +269,6 @@ impl Document {
         }
     }
 
-    /// Jumps to the top of `page`, or of the last page past it.
     pub(super) fn go_to(&mut self, page: usize) {
         let Some(layout) = self.layout().cloned() else {
             return;
@@ -353,7 +335,6 @@ impl Zoomable for Document {
     }
 }
 
-/// A count of slots, each taken until its [`Slot`] drops. The app's global holds [`WORKERS`].
 #[derive(Clone)]
 pub(super) struct Slots(Sender<()>, Receiver<()>);
 
@@ -371,7 +352,6 @@ impl Slots {
         Self(take, free)
     }
 
-    /// Waits for a free slot.
     pub(super) async fn take(&self) -> Slot {
         // Both ends live in `self`, so the channel never closes.
         let _ = self.0.send(()).await;
@@ -387,7 +367,6 @@ impl Drop for Slot {
     }
 }
 
-/// A remote file's local copy, deleted with it.
 pub(super) struct CacheCopy(pub(super) PathBuf);
 
 impl Drop for CacheCopy {
@@ -396,8 +375,6 @@ impl Drop for CacheCopy {
     }
 }
 
-/// Reads a local PDF, refusing one over the size limit before reading it: its bytes to open, or
-/// what shows instead.
 pub(super) fn read(path: &Path) -> (Option<u64>, Result<PdfData, Doc>) {
     match read_capped(path, MAX_PDF_BYTES) {
         Err(e) => (None, Err(failed(e))),
@@ -406,7 +383,7 @@ pub(super) fn read(path: &Path) -> (Option<u64>, Result<PdfData, Doc>) {
     }
 }
 
-/// Fetches a remote PDF into `local` and reads it; `true` keeps the copy for the system viewer.
+/// `true` keeps the copy for the system viewer.
 pub(super) fn fetch(
     dest: &str,
     path: &Path,
@@ -417,8 +394,8 @@ pub(super) fn fetch(
     fetched(result, local)
 }
 
-/// Reads what a fetch copied into `local`, and keeps the copy unless the fetch failed or the file
-/// is over the cap. Otherwise it's deleted here, even if the tab that wanted it has closed.
+/// Keeps the copy unless the fetch failed or the file is over the cap. Otherwise it's deleted
+/// here, even if the tab that wanted it has closed.
 pub(super) fn fetched(
     result: Result<Fetched, String>,
     local: &Path,
@@ -436,7 +413,6 @@ pub(super) fn fetched(
     (len, keep, read)
 }
 
-/// Opens `data` with `password` in a worker held to `limits`, or says why it can't.
 pub(super) async fn open(data: PdfData, password: String, limits: (u64, u64)) -> Doc {
     let request = Request {
         password,
@@ -465,7 +441,6 @@ pub(super) async fn open(data: PdfData, password: String, limits: (u64, u64)) ->
     }
 }
 
-/// Renders page `index` at `scale` in a worker held to `limits`; `None` when it fails on the page.
 pub(super) async fn render(
     data: PdfData,
     password: String,
@@ -489,13 +464,11 @@ pub(super) async fn render(
     Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }
 
-/// What a worker does with the PDF that follows it on stdin.
 #[derive(Serialize, Deserialize)]
 struct Request {
     password: String,
     /// The page to render and its scale; `None` opens the file.
     page: Option<(usize, f32)>,
-    /// See [`LIMITS`].
     limits: (u64, u64),
 }
 
@@ -503,7 +476,6 @@ struct Request {
 /// password would open it.
 type Opened = Result<Vec<(f32, f32)>, Option<String>>;
 
-/// A worker process, killed and reaped when dropped.
 pub(super) struct Worker(pub(super) Child);
 
 impl Drop for Worker {
@@ -513,7 +485,6 @@ impl Drop for Worker {
     }
 }
 
-/// Quay run again as a PDF worker; under test, the test binary's own worker test.
 fn worker() -> Command {
     // Not `current_exe()`: once an upgrade replaces Quay on disk, that path is the new build.
     let mut command = Command::new("/proc/self/exe");
@@ -527,8 +498,7 @@ fn worker() -> Command {
     command
 }
 
-/// Runs `request` on `data` in a worker and returns its answer. Dropping the future kills the
-/// worker.
+/// Dropping the future kills the worker.
 async fn run(request: &Request, data: PdfData) -> Option<Vec<u8>> {
     let mut header = serde_json::to_vec(request).ok()?;
     header.push(b'\n');
@@ -562,8 +532,6 @@ async fn run(request: &Request, data: PdfData) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Runs Quay as a PDF worker: a [`Request`] and the PDF on stdin, the answer on stdout with its
-/// length last.
 pub(crate) fn serve() -> ! {
     let mut input = std::io::stdin().lock();
     let mut header = Vec::new();
@@ -632,8 +600,7 @@ pub(super) fn why(error: LoadPdfError) -> Option<&'static str> {
     }
 }
 
-/// A page's size in points, scaled down whole to the largest the format allows. hayro makes each
-/// side at least 1 point; one too large for `f32` shows as US Letter.
+/// hayro makes each side at least 1 point; one too large for `f32` shows as US Letter.
 pub(super) fn page_size((width, height): (f32, f32)) -> Size<f32> {
     if !(width.is_finite() && height.is_finite()) {
         return LETTER;
@@ -642,8 +609,6 @@ pub(super) fn page_size((width, height): (f32, f32)) -> Size<f32> {
     size(width * fit, height * fit)
 }
 
-/// The page typed in the go-to field, numbered from 1 and clamped to the `count` pages; `None`
-/// for anything but digits.
 pub(super) fn parse_page(text: &str, count: usize) -> Option<usize> {
     let text = text.trim();
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -653,8 +618,6 @@ pub(super) fn parse_page(text: &str, count: usize) -> Option<usize> {
     Some(page.clamp(1, count) - 1)
 }
 
-/// Page `index` at `scale`, or smaller to stay within the GPU's limit and the pixel budget, as
-/// BGRA followed by its width and height.
 fn rasterize(data: Vec<u8>, password: &str, index: usize, scale: f32) -> Option<Vec<u8>> {
     let pdf = Pdf::new_with_password(data, password).ok()?;
     let page = pdf.pages().get(index)?;
@@ -717,8 +680,7 @@ impl FileView {
         }
     }
 
-    /// Reads, or fetches, the PDF in the background. A local one keeps showing until the new
-    /// read is ready.
+    /// A local one keeps showing until the new read is ready.
     pub(super) fn load_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.document().is_none() {
             let doc = Document::new(window, cx);
@@ -795,7 +757,6 @@ impl FileView {
         });
     }
 
-    /// Tries the typed password in the background, without reading the file again.
     pub(super) fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.document_mut() else {
             return;
@@ -836,7 +797,6 @@ impl FileView {
         });
     }
 
-    /// Jumps to the page typed in the header, then gives the keys back to the pages.
     fn go_to_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.document_mut() else {
             return;
@@ -854,7 +814,6 @@ impl FileView {
         cx.notify();
     }
 
-    /// Shows the page in view in the go-to field, unless it's being typed in.
     pub(super) fn sync_page_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.document().filter(|doc| doc.layout().is_some()) else {
             return;
@@ -873,7 +832,6 @@ impl FileView {
         }
     }
 
-    /// Page by page, and to either end, by key.
     pub(super) fn on_pdf_actions(root: Div, cx: &mut Context<Self>) -> Div {
         root.on_action(cx.listener(|this, _: &NextPage, _, cx| this.turn(cx, |doc| doc.page + 1)))
             .on_action(cx.listener(|this, _: &PreviousPage, _, cx| {
@@ -883,7 +841,6 @@ impl FileView {
             .on_action(cx.listener(|this, _: &LastPage, _, cx| this.turn(cx, |_| usize::MAX)))
     }
 
-    /// Renders the pages in view, and one on each side, in the background, and frees the others.
     pub(super) fn render_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.document_mut() else {
             return;
@@ -970,7 +927,6 @@ impl FileView {
         cx.notify();
     }
 
-    /// "Page [3] of 12", once the pages show.
     pub(super) fn page_nav(&self, cx: &App) -> Option<Div> {
         let doc = self.document()?;
         let count = doc.layout()?.len();
@@ -1129,7 +1085,6 @@ impl FileView {
                                     border,
                                     BorderStyle::default(),
                                 ));
-                                // Rendering, or failed on this page.
                                 let icon = match images.get(&page) {
                                     Some(None) => IconName::TriangleAlert,
                                     _ => IconName::Loader,
