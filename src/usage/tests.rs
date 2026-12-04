@@ -29,7 +29,7 @@ fn claude_should_count_each_request_once() {
 }
 
 #[test]
-fn usage_should_list_models_without_a_price_and_skip_empty_requests() {
+fn usage_should_list_named_models_without_a_price_and_skip_empty_requests() {
     let row = |request: &str, model: &str, input: u64| {
         format!(
             r#"{{"type":"assistant","isSidechain":false,"requestId":"{request}","message":{{"model":"{model}","usage":{{"input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}}}}"#
@@ -41,6 +41,7 @@ fn usage_should_list_models_without_a_price_and_skip_empty_requests() {
         row("b", "mystery", 10),
         row("c", "mystery", 10),
         row("d", "empty", 0),
+        row("e", " ", 10),
     ];
     let usage = feed(&mut log, &rows);
     assert_eq!(usage.unpriced, ["mystery"]);

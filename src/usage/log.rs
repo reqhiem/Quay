@@ -53,7 +53,7 @@ impl Log {
         // An empty request would make a priced sum partial.
         for r in requests.iter().filter(|r| r.tokens.total() > 0) {
             let cost = price::cost(&r.model, &r.tokens);
-            if cost.is_none() && !unpriced.contains(&r.model) {
+            if cost.is_none() && !r.model.trim().is_empty() && !unpriced.contains(&r.model) {
                 unpriced.push(r.model.clone());
             }
             total = total
