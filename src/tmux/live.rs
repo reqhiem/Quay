@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::terminal::Emulator;
 
-/// A throwaway tmux server, killed with its socket on drop. A detached session keeps it up
-/// while tests end theirs.
+/// A detached session keeps it up while tests end theirs.
 struct Server {
     name: String,
     socket: Option<String>,
@@ -43,7 +42,7 @@ impl Server {
         cmd
     }
 
-    /// A control client on a new session `t` running `argv`; `None` without tmux.
+    /// `None` without tmux.
     fn client(&self, cols: u16, rows: u16, argv: &[&str]) -> Option<ControlClient> {
         let mut cmd = self.tmux();
         cmd.args(["-C", "new-session", "-s", "t"])
@@ -62,7 +61,6 @@ impl Drop for Server {
     }
 }
 
-/// `changes()` polled once: what is there, without waiting.
 fn take_changes(client: &ControlClient) -> Vec<Change> {
     let mut changes = std::pin::pin!(client.changes());
     let mut task = std::task::Context::from_waker(Waker::noop());
@@ -72,7 +70,6 @@ fn take_changes(client: &ControlClient) -> Vec<Change> {
     }
 }
 
-/// Feeds each pane's inbox into its emulator, as a view's pump does.
 fn drain(client: &ControlClient, emulators: &mut [(PaneId, Emulator)]) {
     for (pane, emulator) in emulators {
         let inbox = client.inbox(*pane);
@@ -88,8 +85,6 @@ fn drain(client: &ControlClient, emulators: &mut [(PaneId, Emulator)]) {
     }
 }
 
-/// Follows layouts and output until `done` holds or 5 s pass; returns the last layout and
-/// pane list seen.
 fn run(
     client: &ControlClient,
     emulators: &mut Vec<(PaneId, Emulator)>,
@@ -100,7 +95,6 @@ fn run(
     while Instant::now() < deadline && !done(emulators, &panes) {
         for change in take_changes(client) {
             match change {
-                // Size every emulator from the layout tmux confirms, never from pixels.
                 Change::Layout(layout) => {
                     let rects = layout.panes();
                     emulators.retain(|(p, _)| rects.iter().any(|(q, _)| q == p));
@@ -225,7 +219,6 @@ fn control_client_drives_emulators_layouts_and_titles() {
         screen(&emulators, c)
     );
 
-    // The window follows the declared client size; tmux rescales the custom layout.
     client.resize(90, 30);
     let (shrunk, _) = run(&client, &mut emulators, |e, _| {
         e.iter().any(|(p, e)| *p == lead && e.size().1 == 30)
@@ -250,8 +243,6 @@ fn control_client_drives_emulators_layouts_and_titles() {
     assert!(closing.lock().closed, "a closed pane's inbox closes");
 }
 
-/// What the Teams view does: declare a client size, then a layout of exactly that size whose
-/// panes are smaller than an even split would make them. tmux must take it as is.
 #[test]
 fn tmux_takes_uneven_layouts_of_the_declared_size() {
     let server = Server::new("uneven");
@@ -298,7 +289,6 @@ fn tmux_takes_uneven_layouts_of_the_declared_size() {
     }
 }
 
-/// tmux passes a pane's bell on in its output, for the emulator to report.
 #[test]
 fn a_bell_in_a_pane_reaches_its_emulator() {
     let server = Server::new("bell");
@@ -316,7 +306,6 @@ fn a_bell_in_a_pane_reaches_its_emulator() {
     assert!(rang.get(), "no bell reached the emulator");
 }
 
-/// A pane whose program exited stays, dead, with the code it exited with.
 #[test]
 fn a_pane_that_exits_stays_with_its_exit_status() {
     let server = Server::new("dead");
@@ -415,8 +404,7 @@ fn a_flooding_pane_is_paused_then_redrawn() {
 }
 
 /// From tmux 3.5 a session outlives its client, and the next attaches to it, redrawn from
-/// tmux's screen; before, it ends with its client as it always did. Once ended, the next client
-/// starts it again.
+/// tmux's screen; before, it ends with its client. Once ended, the next client starts it again.
 #[test]
 fn the_next_client_attaches_to_the_session_or_starts_it() {
     let server = Server::new("attach");

@@ -16,7 +16,6 @@ use gpui_kit::*;
 use super::links::HoveredLink;
 use crate::theme::palette;
 
-/// Byte-fed screen, fed from a PTY or a tmux pane.
 pub(crate) struct Emulator {
     pub(super) term: Term<Replies>,
     pub(super) parser: Processor,
@@ -24,8 +23,6 @@ pub(crate) struct Emulator {
     bell: Rc<Cell<bool>>,
 }
 
-/// Collects what the terminal answers to queries (DA, DSR), to send back to the source, and
-/// whether it rang the bell.
 pub(super) struct Replies {
     bytes: Rc<RefCell<Vec<u8>>>,
     bell: Rc<Cell<bool>>,
@@ -58,7 +55,6 @@ pub(super) struct Run {
 }
 
 impl Emulator {
-    /// The visible grid as text, one line per row.
     #[cfg(test)]
     pub(crate) fn text(&self) -> String {
         use alacritty_terminal::index::{Column, Line};
@@ -89,7 +85,6 @@ impl Emulator {
         }
     }
 
-    /// Whether a bell rang since the last call.
     pub(crate) fn take_bell(&self) -> bool {
         self.bell.take()
     }

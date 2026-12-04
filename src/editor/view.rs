@@ -2,7 +2,6 @@ use super::pdf::Doc;
 use super::*;
 
 impl FileView {
-    /// The banner for a file that differs from the disk.
     fn banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let found = self.stale?;
         let theme = cx.theme();
@@ -63,7 +62,6 @@ impl FileView {
         )
     }
 
-    /// Breadcrumb, git status, then the preview toggle and the file's format.
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let muted = theme.muted_foreground;

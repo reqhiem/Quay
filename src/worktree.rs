@@ -16,7 +16,6 @@ pub fn list(location: &Location) -> io::Result<Vec<Worktree>> {
     }
 }
 
-/// Checks out `branch` into `path` if the branch exists, otherwise creates it from HEAD.
 /// A relative `path` is resolved against `location.path`.
 pub fn create(location: &Location, path: &Path, branch: &str) -> io::Result<()> {
     let path = path.to_string_lossy();
@@ -49,7 +48,6 @@ pub fn remove(location: &Location, path: &Path, force: bool) -> io::Result<()> {
     run(location, &args).map(drop)
 }
 
-/// Uncommitted changes in the worktree at `path` on `location`'s host.
 pub fn uncommitted(location: &Location, path: &Path) -> io::Result<usize> {
     let worktree = Location {
         host: location.host.clone(),
@@ -59,10 +57,9 @@ pub fn uncommitted(location: &Location, path: &Path) -> io::Result<usize> {
 }
 
 pub fn delete_branch(location: &Location, branch: &str) -> io::Result<()> {
-    run(location, &["branch", "-D", "--", branch]).map(drop)
+    run(location, &["branch", "-d", "--", branch]).map(drop)
 }
 
-/// Runs `git -C <location.path> <args>` locally or over ssh; stdout on success, stderr as the error.
 /// When ssh itself failed, the error holds an [`SshError`]; see [`ssh_error`].
 /// ponytail: paths go through `to_string_lossy`, so non-UTF-8 paths are mangled; `~` is not expanded remotely.
 pub(crate) fn run(location: &Location, args: &[&str]) -> io::Result<String> {
@@ -80,7 +77,6 @@ pub(crate) fn run(location: &Location, args: &[&str]) -> io::Result<String> {
     )
 }
 
-/// `git -C <location.path> <args>`, locally or over ssh.
 pub(crate) fn command(location: &Location, args: &[&str]) -> Command {
     let mut cmd = match &location.host {
         Host::Local => {
@@ -107,14 +103,12 @@ pub(crate) fn git_cmd() -> Command {
 // An unreachable host would otherwise hold "Loading…" for the full TCP timeout.
 pub(crate) const SSH_OPTIONS: [&str; 4] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
 
-/// `ssh` running `remote` on `dest`, never prompting and giving up on an unreachable host.
 pub(crate) fn ssh(dest: &str, remote: &str) -> Command {
     let mut cmd = Command::new("ssh");
     cmd.args(SSH_OPTIONS).args(["--", dest, remote]);
     cmd
 }
 
-/// Why ssh couldn't run a command on a host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SshFailure {
     Unreachable,
@@ -122,7 +116,6 @@ pub enum SshFailure {
     HostKey,
 }
 
-/// A failure of ssh itself, with what it printed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshError {
     pub failure: SshFailure,
@@ -137,7 +130,6 @@ impl std::fmt::Display for SshError {
 
 impl std::error::Error for SshError {}
 
-/// The ssh failure behind an error of [`run`], if ssh itself failed.
 pub fn ssh_error(e: &io::Error) -> Option<&SshError> {
     e.get_ref()?.downcast_ref()
 }
@@ -220,7 +212,6 @@ fn friendly(stderr: &str) -> String {
     }
 }
 
-/// The shell command the remote side runs.
 fn remote_command(location: &Location, args: &[&str]) -> String {
     let path = remote_path(&location.path.to_string_lossy());
     let mut words = vec!["LC_ALL=C".to_owned(), quote("git"), quote("-C"), path];
@@ -228,7 +219,6 @@ fn remote_command(location: &Location, args: &[&str]) -> String {
     words.join(" ")
 }
 
-/// `path` as a remote shell word: a leading `~` becomes `"$HOME"`, the rest is single-quoted.
 pub fn remote_path(path: &str) -> String {
     match path.strip_prefix('~') {
         Some("") => r#""$HOME""#.to_owned(),
@@ -237,7 +227,6 @@ pub fn remote_path(path: &str) -> String {
     }
 }
 
-/// Single-quotes `s` for a POSIX shell.
 pub(crate) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -439,7 +428,7 @@ mod tests {
 
         let loc = Location {
             host: Host::Local,
-            path: repo,
+            path: repo.clone(),
         };
         let new = base.join("new wt");
         create(&loc, &new, "feature").unwrap();
@@ -462,19 +451,32 @@ mod tests {
                 .any(|w| w.path.ends_with("new wt"))
         );
 
-        // a dirty worktree is kept unless forced
         std::fs::write(new.join("dirty"), "x").unwrap();
         assert_eq!(uncommitted(&loc, &new).unwrap(), 1);
         assert!(remove(&loc, &new, false).is_err());
         remove(&loc, &new, true).unwrap();
         assert_eq!(list(&loc).unwrap().len(), 1);
 
-        // existing branch is checked out rather than recreated
         create(&loc, &new, "feature").unwrap();
         remove(&loc, &new, false).unwrap();
         delete_branch(&loc, "feature").unwrap();
         create(&loc, &new, "feature").unwrap();
         remove(&loc, &new, false).unwrap();
+
+        create(&loc, &new, "unmerged").unwrap();
+        git(&[
+            "-C",
+            "../new wt",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "wip",
+        ]);
+        remove(&loc, &new, false).unwrap();
+        assert!(delete_branch(&loc, "unmerged").is_err());
+        git(&["rev-parse", "--verify", "-q", "unmerged"]);
+
         assert!(create(&loc, Path::new("/nonexistent/x/y"), "").is_err());
         std::fs::remove_dir_all(&base).unwrap();
     }

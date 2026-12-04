@@ -2,7 +2,6 @@ use gpui_kit::*;
 
 use crate::tmux::{self, Layout, PaneId};
 
-/// The room the view has, as last painted.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Metrics {
     pub(super) size: Size<Pixels>,
@@ -32,9 +31,8 @@ pub(super) fn fit(mut caps: Vec<u16>, total: u16) -> Option<Vec<u16>> {
 }
 
 /// Our layout for the panes in window order `order` (lead first): each pane's rectangle in the
-/// view, the lead in a column two fifths wide and teammates in a grid filled row by row, and the
-/// tmux layout giving each pane the cells that fit in its rectangle. `None` for the layout when a
-/// pane has no room for a cell.
+/// view, and the tmux layout giving each pane the cells that fit in its rectangle. `None` for the
+/// layout when a pane has no room for a cell.
 pub(super) fn plan(order: &[PaneId], metrics: Metrics) -> (Vec<Bounds<Pixels>>, Option<Layout>) {
     let Some(mates) = order.len().checked_sub(1) else {
         return (Vec::new(), None);
@@ -57,9 +55,8 @@ pub(super) fn plan(order: &[PaneId], metrics: Metrics) -> (Vec<Bounds<Pixels>>, 
     (rects, layout)
 }
 
-/// The tmux layout for `rects`: no pane gets more cells than fit in its rectangle, and the sizes
-/// add up as tmux needs. Where a pane has room for more than its row or column allows, the rest
-/// stays blank.
+/// No pane gets more cells than fit in its rectangle, and the sizes add up as tmux needs. Where a
+/// pane has room for more than its row or column allows, the rest stays blank.
 pub(super) fn cells(
     order: &[PaneId],
     rects: &[Bounds<Pixels>],

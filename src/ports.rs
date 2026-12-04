@@ -1,5 +1,3 @@
-//! Listening TCP ports and owning processes for the active host, shown in the status bar.
-
 use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -42,7 +40,6 @@ struct Snapshot {
     fetched_at: u64,
 }
 
-/// A fetch over ssh worked: the host answered.
 pub struct HostAnswered(pub String);
 
 impl EventEmitter<HostAnswered> for PortsSummary {}
@@ -451,13 +448,19 @@ fn fetch(host: &Host) -> Result<Vec<ListeningPort>, String> {
                 });
             }
             // -ww prevents ps from truncating args to 80 columns when stdout is piped.
-            let ps_out = Command::new("ps")
-                .args(["-ww", "-eo", "pid=,user=,comm=,args="])
-                .output()
-                .or_else(|_| {
-                    Command::new("ps")
-                        .args(["-eo", "pid=,user=,comm=,args="])
-                        .output()
+            let ps = |wide: &[&str]| {
+                Command::new("ps")
+                    .args(wide)
+                    .args(["-eo", "pid=,user=,comm=,args="])
+                    .output()
+            };
+            let ps_out = ps(&["-ww"])
+                .and_then(|out| {
+                    if out.status.success() {
+                        Ok(out)
+                    } else {
+                        ps(&[])
+                    }
                 })
                 .map_err(|e| format!("Failed to run ps: {e}"))?;
             let ss_text = String::from_utf8_lossy(&ss_out.stdout);

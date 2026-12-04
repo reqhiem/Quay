@@ -1,4 +1,7 @@
-//! The Preferences window: About, and Appearance choices that apply live and persist.
+//! The Preferences window: About, Appearance choices that apply live and persist, and Usage &
+//! Stats.
+
+mod stats;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -10,8 +13,21 @@ use gpui_kit::*;
 
 use crate::settings::{self, Appearance, InterfaceSize};
 use crate::theme;
+use stats::UsageStats;
 
-actions!(preferences, [OpenPreferences, Close, Previous, Next]);
+actions!(
+    preferences,
+    [
+        OpenPreferences,
+        Close,
+        Previous,
+        Next,
+        PageUp,
+        PageDown,
+        Top,
+        Bottom
+    ]
+);
 
 const CONTEXT: &str = "Preferences";
 const REPO: &str = "https://github.com/reqhiem/Quay";
@@ -28,6 +44,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("left", Previous, Some(CONTEXT)),
         KeyBinding::new("down", Next, Some(CONTEXT)),
         KeyBinding::new("right", Next, Some(CONTEXT)),
+        KeyBinding::new("pageup", PageUp, Some(CONTEXT)),
+        KeyBinding::new("pagedown", PageDown, Some(CONTEXT)),
+        KeyBinding::new("home", Top, Some(CONTEXT)),
+        KeyBinding::new("end", Bottom, Some(CONTEXT)),
     ]);
     cx.on_action(|_: &OpenPreferences, cx| open(cx));
 }
@@ -111,6 +131,11 @@ fn set(appearance: Appearance, cx: &mut App) {
 enum Section {
     About,
     Appearance,
+    Usage,
+}
+
+impl Section {
+    const ALL: [Self; 3] = [Self::About, Self::Appearance, Self::Usage];
 }
 
 struct Preferences {
@@ -118,6 +143,8 @@ struct Preferences {
     nav: FocusHandle,
     theme: FocusHandle,
     size: FocusHandle,
+    /// Made when first shown, so the history is only read once asked for.
+    usage: Option<Entity<UsageStats>>,
     interface: InterfaceSize,
     _resize: Subscription,
     first_bounds: Option<Subscription>,
@@ -132,6 +159,7 @@ impl Preferences {
             nav,
             theme: cx.focus_handle().tab_index(1).tab_stop(true),
             size: cx.focus_handle().tab_index(2).tab_stop(true),
+            usage: None,
             interface: cx.global::<Appearance>().size,
             _resize: cx.observe_global_in::<Appearance>(window, |this, window, cx| {
                 let interface = cx.global::<Appearance>().size;
@@ -149,38 +177,31 @@ impl Preferences {
         }
     }
 
-    /// Arrow keys move the focused list's selection, which for a choice applies it.
     fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = *cx.global::<Appearance>();
         if self.nav.is_focused(window) {
-            self.section = if forward {
-                Section::Appearance
-            } else {
-                Section::About
-            };
+            self.section = neighbour(&Section::ALL, self.section, forward);
             cx.notify();
         } else if self.theme.is_focused(window) {
-            let mode = if forward {
-                ThemeMode::Light
-            } else {
-                ThemeMode::Dark
-            };
+            let mode = neighbour(&[ThemeMode::Dark, ThemeMode::Light], current.mode, forward);
             set(Appearance { mode, ..current }, cx);
         } else if self.size.is_focused(window) {
-            let sizes = InterfaceSize::ALL;
-            let ix = sizes.iter().position(|&s| s == current.size).unwrap_or(1);
-            let ix = if forward {
-                (ix + 1).min(sizes.len() - 1)
-            } else {
-                ix.saturating_sub(1)
-            };
-            set(
-                Appearance {
-                    size: sizes[ix],
-                    ..current
-                },
-                cx,
-            );
+            let size = neighbour(&InterfaceSize::ALL, current.size, forward);
+            set(Appearance { size, ..current }, cx);
+        } else if let Some(usage) = self.shown_usage() {
+            usage.update(cx, |usage, cx| usage.step(forward, window, cx));
+        }
+    }
+
+    fn shown_usage(&self) -> Option<&Entity<UsageStats>> {
+        self.usage
+            .as_ref()
+            .filter(|_| self.section == Section::Usage)
+    }
+
+    fn scroll(&self, pages: f32, cx: &mut App) {
+        if let Some(usage) = self.shown_usage() {
+            usage.update(cx, |usage, cx| usage.scroll(pages, cx));
         }
     }
 
@@ -190,6 +211,7 @@ impl Preferences {
         let items = [
             (Section::About, IconName::Info, "About"),
             (Section::Appearance, IconName::Palette, "Appearance"),
+            (Section::Usage, IconName::ChartColumn, "Usage & Stats"),
         ];
         v_flex()
             .id("sections")
@@ -269,7 +291,13 @@ impl Preferences {
             .min_w_0()
             .gap_4()
             .p_6()
-            .child(div().text_base().font_semibold().child("Appearance"))
+            .child(
+                h_flex()
+                    .h_7()
+                    .text_base()
+                    .font_semibold()
+                    .child("Appearance"),
+            )
             .child(divider())
             .child(row(
                 "Theme",
@@ -305,6 +333,16 @@ impl Preferences {
     }
 }
 
+/// The option before or after `current`, stopping at either end.
+fn neighbour<T: Copy + PartialEq>(all: &[T], current: T, forward: bool) -> T {
+    let ix = all.iter().position(|&t| t == current).unwrap_or(0);
+    all[if forward {
+        (ix + 1).min(all.len() - 1)
+    } else {
+        ix.saturating_sub(1)
+    }]
+}
+
 fn row(title: &str, help: &str, control: impl IntoElement, cx: &App) -> impl IntoElement {
     h_flex()
         .gap_4()
@@ -330,7 +368,6 @@ fn row(title: &str, help: &str, control: impl IntoElement, cx: &App) -> impl Int
         .child(control)
 }
 
-/// Options that apply on click; arrow keys move focus and selection together.
 pub(crate) fn segmented<T: Copy + PartialEq + 'static>(
     id: &'static str,
     focus: Option<&FocusHandle>,
@@ -390,6 +427,11 @@ impl Render for Preferences {
         let content = match self.section {
             Section::About => Self::about(cx).into_any_element(),
             Section::Appearance => self.appearance(window, cx).into_any_element(),
+            Section::Usage => self
+                .usage
+                .get_or_insert_with(|| cx.new(|cx| UsageStats::new(self.nav.clone(), window, cx)))
+                .clone()
+                .into_any_element(),
         };
         let nav = self.nav(window, cx);
         let theme = cx.theme();
@@ -401,6 +443,10 @@ impl Render for Preferences {
             .on_action(cx.listener(|_, _: &Close, window, _| window.remove_window()))
             .on_action(cx.listener(|this, _: &Previous, window, cx| this.step(false, window, cx)))
             .on_action(cx.listener(|this, _: &Next, window, cx| this.step(true, window, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.scroll(-1., cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.scroll(1., cx)))
+            .on_action(cx.listener(|this, _: &Top, _, cx| this.scroll(f32::NEG_INFINITY, cx)))
+            .on_action(cx.listener(|this, _: &Bottom, _, cx| this.scroll(f32::INFINITY, cx)))
             .child(
                 TitleBar::new().h_8().pl_3().bg(theme.title_bar).child(
                     div()

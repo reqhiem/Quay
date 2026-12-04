@@ -112,7 +112,7 @@ impl FilesPanel {
         }
     }
 
-    /// Unstages `paths`; a rename takes its original path along.
+    /// A rename takes its original path along.
     pub(crate) fn unstage(
         &mut self,
         paths: Vec<String>,

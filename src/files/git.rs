@@ -175,7 +175,6 @@ fn plain_snapshot(location: &Location, hidden: bool) -> Result<Snapshot, String>
     })
 }
 
-/// The shell command listing a remote plain folder's files, NUL-separated.
 pub(super) fn find_command(path: &str, hidden: bool) -> String {
     let heavy = HEAVY_DIRS.map(|d| format!("-name '{d}'")).join(" -o ");
     let dotfiles = if hidden {
@@ -315,7 +314,6 @@ pub(super) fn parse_branch(line: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// One side of a porcelain `XY` pair: its letter and what it means there.
 pub(super) fn side(letter: char, index: bool) -> Option<(char, Kind)> {
     let kind = match letter {
         ' ' => return None,

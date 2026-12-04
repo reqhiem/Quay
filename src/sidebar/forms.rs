@@ -4,7 +4,6 @@ pub(super) struct FormClosed {
     pub(super) created: bool,
 }
 
-/// Inline "new worktree" form, shown under its location.
 pub(super) struct NewWorktreeForm {
     host: String,
     location: Location,
@@ -168,7 +167,6 @@ pub(super) struct SshFormClosed {
     pub(super) added: Option<Location>,
 }
 
-/// Inline "add SSH location" form, shown at the end of its project.
 pub(super) struct AddSshForm {
     title: String,
     existing: Vec<Location>,
@@ -347,7 +345,6 @@ impl Render for AddSshForm {
     }
 }
 
-/// Where a new worktree for `branch` goes: `<repo's parent>/<repo>-wt/<branch>`, slashes flattened.
 fn default_path(repo: &Path, branch: &str) -> PathBuf {
     let name = repo
         .file_name()

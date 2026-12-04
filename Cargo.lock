@@ -5838,11 +5838,12 @@ dependencies = [
 
 [[package]]
 name = "quay"
-version = "0.4.11"
+version = "0.5.0"
 dependencies = [
  "alacritty_terminal",
  "ashpd",
  "async-channel",
+ "chrono",
  "futures-util",
  "gpui-kit",
  "hayro",

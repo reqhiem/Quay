@@ -63,12 +63,23 @@ pub(crate) const INHERITED: [&str; 21] = [
     "GIT_COMMON_DIR",
 ];
 
-/// Removes [`INHERITED`] from the environment `cmd` will start with.
 pub(crate) fn without_inherited_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
     for var in INHERITED {
         cmd.env_remove(var);
     }
     cmd
+}
+
+/// Arguments for `/usr/bin/env` to run `program`: tty::Options can only add variables, so
+/// `env -u` removes them in the child.
+pub(super) fn env_args(program: &str, args: &[&str]) -> Vec<String> {
+    INHERITED
+        .iter()
+        .flat_map(|var| ["-u", var])
+        .chain([program])
+        .chain(args.iter().copied())
+        .map(String::from)
+        .collect()
 }
 
 pub(super) fn spawn(
@@ -77,16 +88,8 @@ pub(super) fn spawn(
     cwd: &Path,
     size: WindowSize,
 ) -> io::Result<(Pty, File)> {
-    // tty::Options can only add variables, so `env -u` removes them in the child.
-    let argv = INHERITED
-        .iter()
-        .flat_map(|var| ["-u", var])
-        .chain([program])
-        .chain(args.iter().copied())
-        .map(String::from)
-        .collect();
     let options = Options {
-        shell: Some(Shell::new("/usr/bin/env".into(), argv)),
+        shell: Some(Shell::new("/usr/bin/env".into(), env_args(program, args))),
         working_directory: Some(cwd.to_owned()),
         env: HashMap::from([
             ("TERM".into(), "xterm-256color".into()),
@@ -122,7 +125,6 @@ pub(super) fn writer(mut pty: File) -> mpsc::Sender<Vec<u8>> {
 pub(crate) const INBOX_LIMIT: usize = 1 << 20;
 pub(super) const BATCH_GAP: Duration = Duration::from_millis(4);
 
-/// Output waiting for a view, filled by a reader thread.
 #[derive(Default)]
 pub(crate) struct Inbox {
     pub(crate) bytes: Vec<u8>,
@@ -151,7 +153,6 @@ impl Inbox {
     }
 }
 
-/// Reads the PTY on its own thread into an inbox for `pump`.
 pub(super) fn read(mut reader: File) -> Arc<FairMutex<Inbox>> {
     let inbox = Arc::new(FairMutex::new(Inbox::default()));
     let sink = Arc::clone(&inbox);

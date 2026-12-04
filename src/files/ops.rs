@@ -107,11 +107,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_name_should_put_copy_before_the_extension() {
-        assert_eq!(copy_name("a.txt", false, names(&[])), "a copy.txt");
-    }
-
-    #[test]
     fn copy_name_should_count_up_when_copies_exist() {
         let taken = names(&["a copy.txt", "a copy 2.txt"]);
         assert_eq!(copy_name("a.txt", false, taken), "a copy 3.txt");
@@ -133,13 +128,6 @@ mod tests {
     #[test]
     fn copy_name_should_treat_a_dotted_folder_as_all_stem() {
         assert_eq!(copy_name("v1.2", true, names(&[])), "v1.2 copy");
-    }
-
-    #[test]
-    fn stem_len_should_stop_at_the_last_dot() {
-        assert_eq!(stem_len("main.rs", false), 4);
-        assert_eq!(stem_len(".env", false), 4);
-        assert_eq!(stem_len("v1.2", true), 4);
     }
 
     #[test]

@@ -8,7 +8,6 @@ pub(super) enum Rename {
     Folder(usize, Location),
 }
 
-/// The open inline name editor.
 pub(super) struct Renaming {
     pub(super) target: Rename,
     pub(super) input: Entity<InputState>,
@@ -16,7 +15,6 @@ pub(super) struct Renaming {
 }
 
 impl ProjectsSidebar {
-    /// The name editor, while `target` is being renamed.
     pub(super) fn editing(&self, target: &Rename) -> Option<Entity<InputState>> {
         self.renaming
             .as_ref()
@@ -53,7 +51,6 @@ impl ProjectsSidebar {
         cx.notify();
     }
 
-    /// Closes the editor, keeping the entered name when `save`.
     pub(super) fn finish_rename(
         &mut self,
         save: bool,

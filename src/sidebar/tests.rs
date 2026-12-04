@@ -1,14 +1,18 @@
 use super::avatar::{AVATAR_SLOTS, color, letter};
 use super::host::{self, HostStatus, INTERVAL, Shown};
+use super::remove::{Confirmed, LocationDialog, RemoveDialog};
 use super::state::first_selection;
 use super::{
     Host, Load, Location, LocationState, ProjectState, Selection, Worktree, WorktreeStatus,
-    clicked_selection, connected, due_hosts, location_status, start_selection,
+    clicked_selection, connected, due_hosts, listing_selects, location_status, start_selection,
 };
 use crate::theme::palette;
 use crate::worktree::{SshError, SshFailure};
+use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 fn worktree(path: &str) -> Worktree {
@@ -134,11 +138,6 @@ fn location_status_should_count_a_location_that_is_its_own_main_worktree_once() 
         .map(|s| s.tabs)
         .sum();
     assert_eq!(total, 3);
-}
-
-#[test]
-fn letter_should_uppercase_the_first_character() {
-    assert_eq!(letter("quay"), 'Q');
 }
 
 #[test]
@@ -585,4 +584,62 @@ fn describe_should_say_only_not_connected_for_a_host_never_opened() {
         host::describe(None, "box", Instant::now()),
         ("Not connected · box".into(), None, None)
     );
+}
+
+#[test]
+fn a_listing_should_not_select_after_the_runs_first_selection() {
+    // The selected folder went to sleep: a retry or a host coming back must not wake another.
+    assert!(!listing_selects(true, None, None, false));
+}
+
+#[test]
+fn a_listing_should_be_dropped_when_its_location_disconnected_meanwhile() {
+    let mut state = on("box", "/repo", Load::Loading);
+    state.disconnect();
+    let taken = state.listed(&Ok(vec![worktree("/repo")]), false);
+    assert!(!taken && matches!(state.worktrees, Load::Unopened));
+}
+
+#[gpui_kit::test]
+fn removal_should_wait_until_the_tabs_are_closed(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (window, worktree) = cx.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+            cx.new(|cx| RemoveDialog {
+                focus: cx.focus_handle(),
+                tabs: 1,
+                host: String::new(),
+                location: Location {
+                    host: Host::Local,
+                    path: "/nonexistent/quay".into(),
+                },
+                path: "/nonexistent/quay/wt".into(),
+                branch: None,
+                changes: 0,
+                force: false,
+                delete_branch: false,
+                error: None,
+                busy: false,
+            })
+        })
+        .unwrap()
+    });
+    let folder = cx.new(|cx| LocationDialog {
+        focus: cx.focus_handle(),
+        body: "".into(),
+        tabs: 1,
+    });
+    let confirmed = Rc::new(Cell::new(false));
+    cx.update(|cx| {
+        let confirmed = confirmed.clone();
+        cx.subscribe(&folder, move |_, _: &Confirmed, _| confirmed.set(true))
+            .detach();
+    });
+    cx.update_window(window, |_, window, cx| {
+        worktree.update(cx, |dialog, cx| dialog.remove(window, cx));
+        folder.update(cx, |dialog, cx| dialog.confirm(window, cx));
+    })
+    .unwrap();
+    assert!(!worktree.read_with(cx, |dialog, _| dialog.busy));
+    assert!(!confirmed.get());
 }

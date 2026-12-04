@@ -14,7 +14,6 @@ use wayland_client::protocol::{wl_registry::WlRegistry, wl_surface::WlSurface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
-/// Asks the compositor to activate `window` with `token`. Does nothing off Wayland.
 pub fn activate(window: &Window, token: &str) {
     if !carriable(token) {
         return;

@@ -1,6 +1,6 @@
 [package]
 name = "quay"
-version = "0.4.11"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Rust-native ADE for running CLI coding agents side by side"
@@ -23,6 +23,7 @@ assets = [
 alacritty_terminal = "0.26"
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 async-channel = "2"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde"] }
 futures-util = { version = "0.3", default-features = false }
 gpui-kit = { version = "0.11", features = ["syntect"] }
 hayro = "0.9"

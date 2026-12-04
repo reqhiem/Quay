@@ -17,8 +17,7 @@ const MAX_LEN: u64 = 1 << 20;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// `$XDG_STATE_HOME/quay`, defaulting to `~/.local/state/quay`; relative or empty values are ignored.
-fn state_dir(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+pub(crate) fn state_dir(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     let absolute = |dir: &OsString| Path::new(dir).is_absolute();
     let state = xdg.filter(absolute).map(PathBuf::from).or_else(|| {
         home.filter(absolute)
@@ -27,7 +26,6 @@ fn state_dir(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     Some(state.join("quay"))
 }
 
-/// Creates `dir`, moves the log to `quay.log.1` once it passes 1 MB (unless the last run was unclean), and marks this run as in progress.
 /// `None` when the log can't be written; `Some(true)` when the last run never cleared its mark.
 fn prepare(dir: &Path) -> Option<bool> {
     DirBuilder::new()
@@ -97,8 +95,7 @@ impl Log for Logger {
     fn flush(&self) {}
 }
 
-/// Logs warnings, errors and panics to stderr and the state-dir log. Returns the log path
-/// when the previous run didn't end cleanly.
+/// Returns the log path when the previous run didn't end cleanly.
 pub fn init() -> Option<PathBuf> {
     let _ = log::set_logger(&Logger);
     log::set_max_level(LevelFilter::Warn);

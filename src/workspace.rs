@@ -1,8 +1,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -29,10 +29,10 @@ use crate::new_tab::{self, Launch};
 use crate::ports::{HostAnswered, PortsSummary};
 use crate::project::{self, Host, Location};
 use crate::quota::QuotaSummary;
-use crate::sidebar::{ProjectsSidebar, WorktreeSelected, WorktreeStatus};
+use crate::sidebar::{Disconnect, ProjectsSidebar, SleepFolder, WorktreeSelected, WorktreeStatus};
 use crate::teams::{self, Status, TeamsView};
 use crate::terminal::{TerminalEvent, TerminalView};
-use crate::usage::{self, Tracker, Usage};
+use crate::usage::{self, Request, Tracker, Usage, history};
 
 actions!(
     workspace,
@@ -87,7 +87,7 @@ mod tabs;
 mod title_bar;
 
 use layout::Layout;
-use pane::Pane;
+use pane::{Pane, Unsaved, UsageWrite};
 pub(crate) use pane_view::agent_tile;
 pub(crate) use pane_view::{HEADER_HEIGHT, header_bar};
 use saved::{SavedLayout, SavedPane, SavedSet, SavedTab};
@@ -98,14 +98,12 @@ type PaneId = usize;
 pub struct Workspace {
     sidebar: Entity<ProjectsSidebar>,
     files: Entity<FilesPanel>,
-    /// One tab strip per worktree, keyed like [`WorktreeSelected`]. Hidden sets keep running.
     // shortcut: a worktree deleted outside Quay keeps its set, unreachable until it is listed again.
     sets: HashMap<Location, TabSet>,
     pending: HashMap<Location, SavedSet>,
     written: Vec<SavedSet>,
-    /// Hosts whose tmux server was swept of teams no tab will attach to.
     swept: HashSet<Host>,
-    /// The worktree selected in the sidebar, whose tabs are shown; set only from its event.
+    /// Set only from the sidebar's event.
     current: Option<Location>,
     next_pane: PaneId,
     /// Holds focus while no tab is shown, so the workspace's shortcuts keep working.
@@ -114,10 +112,12 @@ pub struct Workspace {
     files_open: bool,
     ports: Entity<PortsSummary>,
     quota: Entity<QuotaSummary>,
-    /// The hotkey's floating card, if one is open; stale once it closes itself.
+    /// The floating card; stale once it closes itself.
     quota_window: Option<AnyWindowHandle>,
-    /// The last tab drag's ghost; see [`Workspace::dragged`].
     dragging: Option<WeakEntity<title_bar::TabGhost>>,
+    /// Each pane's requests as last read, until sent to `usage_writer`.
+    unsaved: Unsaved,
+    usage_writer: mpsc::Sender<UsageWrite>,
     _usage: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -137,6 +137,23 @@ impl Workspace {
                 this.switch_worktree(event.0.clone(), window, cx)
             },
         );
+        let sleep = cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event: &SleepFolder, window, cx| {
+                let doing = format!("Sleeping {}", event.name);
+                this.sleep(vec![event.worktree.clone()], doing, None, window, cx)
+            },
+        );
+        let disconnect = cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event: &Disconnect, window, cx| {
+                let doing = format!("Disconnecting {}", event.name);
+                let location = Some(event.location.clone());
+                this.sleep(event.worktrees.clone(), doing, location, window, cx)
+            },
+        );
         let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.file.clone(), event.keep, window, cx)
         });
@@ -154,7 +171,6 @@ impl Workspace {
             window,
             |this, _, event: &FileRequest, window, cx| this.file_request(event, window, cx),
         );
-        // Alt+F4 and the window manager's close; the title bar's own button asks the same.
         let workspace = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             workspace
@@ -163,6 +179,14 @@ impl Workspace {
         });
         let quit = cx.on_app_quit(|this, cx| {
             this.save_tabs(cx);
+            let live = this
+                .all_tabs()
+                .filter_map(Tab::panes)
+                .flat_map(|tab| &tab.panes);
+            let leaving = this.leaving(live, cx);
+            let (done, written) = mpsc::channel();
+            this.save_usage(leaving, Some(done));
+            written.recv_timeout(Duration::from_secs(5)).ok();
             async {}
         });
         let mut this = Self {
@@ -184,10 +208,16 @@ impl Workspace {
             quota: cx.new(QuotaSummary::new),
             quota_window: None,
             dragging: None,
+            unsaved: Unsaved::new(),
+            usage_writer: pane::usage_writer(),
             _usage: Self::watch_usage(cx),
-            _subscriptions: vec![refresh, select, open, diff, file_op, quit, answered],
+            _subscriptions: vec![
+                refresh, select, sleep, disconnect, open, diff, file_op, quit, answered,
+            ],
         };
         this.sweep(&Host::Local);
+        // Worktrees asleep since the last run show so even when nothing is selected.
+        this.sync_sidebar(cx);
         window.focus(&this.focus, cx);
         this
     }

@@ -6,7 +6,6 @@ use gpui_kit::{App, SharedString};
 
 use crate::settings::Appearance;
 
-/// One mode's colours. Those gpui-kit's Theme has no field for are read through [`palette`].
 pub struct Palette {
     /// Terminal ANSI palette: normal 0-7, bright 8-15.
     pub ansi: [u32; 16],
@@ -31,7 +30,6 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Git status colours the theme has no field for: added files, and edits staged in the index.
     pub fn status_added(&self) -> u32 {
         self.ansi[10]
     }
@@ -98,7 +96,6 @@ const SCRIM: u32 = 0x0B0D0E;
 // Painters without an `App` at hand (the terminal grid, avatars) read the mode from here.
 static LIGHT_MODE: AtomicBool = AtomicBool::new(false);
 
-/// The active mode's palette.
 pub fn palette() -> &'static Palette {
     if LIGHT_MODE.load(Ordering::Relaxed) {
         &LIGHT
@@ -130,7 +127,6 @@ pub fn load_fonts(cx: &mut App) {
     }
 }
 
-/// Single plug-in point for the product palette and interface size.
 pub fn apply(appearance: Appearance, cx: &mut App) {
     let mode = appearance.mode;
     LIGHT_MODE.store(!mode.is_dark(), Ordering::Relaxed);
@@ -180,7 +176,6 @@ pub fn apply(appearance: Appearance, cx: &mut App) {
     c.popover = hex(p.raised);
     c.popover_foreground = hex(p.fg);
     c.sidebar = hex(p.sunken);
-    // bg/surface: the sidebar cards.
     c.group_box = hex(p.surface);
     c.sidebar_foreground = hex(p.fg);
     c.sidebar_border = hex(p.border);
@@ -242,7 +237,6 @@ mod tests {
     #[test]
     fn host_status_colours_should_reach_3_to_1_on_the_sidebar_in_both_modes() {
         for p in [&DARK, &LIGHT] {
-            // success and warning, on the sidebar and on the hovered button.
             for fg in [p.ansi[2], p.ansi[3]] {
                 for bg in [p.sunken, p.hover] {
                     let ratio = contrast(fg, bg);

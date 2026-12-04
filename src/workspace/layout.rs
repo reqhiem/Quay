@@ -2,7 +2,7 @@ use gpui_kit::Axis;
 
 use super::PaneId;
 
-/// Split tree of one tab. A split's id is the id of the pane that created it,
+/// A split's id is the id of the pane that created it,
 /// so ids never repeat and key the resizable group's state.
 #[derive(Clone, Debug)]
 pub(super) enum Layout {
@@ -16,7 +16,6 @@ pub(super) enum Layout {
 }
 
 impl Layout {
-    /// Replaces pane `target` with a split of itself and the new pane `new`.
     pub(super) fn split(&mut self, target: PaneId, new: PaneId, axis: Axis) {
         match self {
             Layout::Pane(id) if *id == target => {
@@ -35,7 +34,6 @@ impl Layout {
         }
     }
 
-    /// Removes pane `target`; a split left with one side becomes that side.
     pub(super) fn remove(self, target: PaneId) -> Option<Layout> {
         match self {
             Layout::Pane(id) if id == target => None,

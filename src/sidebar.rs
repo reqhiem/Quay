@@ -42,11 +42,11 @@ mod view;
 
 use avatar::Avatar;
 use host::{HostStatus, MAX_PROBES, TICK};
+pub use state::{Disconnect, SleepFolder, WorktreeSelected, WorktreeStatus};
 use state::{
     Load, LocationState, ProjectState, clicked_selection, connected, due_hosts, host_key,
-    location_status, start_selection, tabs_phrase,
+    listing_selects, location_status, start_selection, tabs_phrase,
 };
-pub use state::{WorktreeSelected, WorktreeStatus};
 
 use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
 use rename::{Rename, Renaming};
@@ -58,14 +58,15 @@ pub struct ProjectsSidebar {
     restore: Option<Selection>,
     /// The location a click opened, selected once listed unless another selection comes first.
     opening: Option<Location>,
-    /// The open "new worktree" form with the location it belongs to.
+    /// Set by the run's first selection: from then on a listing never selects, so it can't wake
+    /// a folder put to sleep.
+    chosen: bool,
     creating: Option<(Location, Entity<NewWorktreeForm>)>,
     /// The open "add SSH location" form with the project it belongs to; `None` makes a new one.
     adding_ssh: Option<(Option<usize>, Entity<AddSshForm>)>,
     status: HashMap<Location, WorktreeStatus>,
     /// Reachability by ssh destination, shared by every location on it.
     hosts: HashMap<String, HostStatus>,
-    /// The open inline name editor.
     renaming: Option<Renaming>,
     /// Takes focus when a form closes, so app shortcuts keep working.
     focus: FocusHandle,
@@ -73,6 +74,8 @@ pub struct ProjectsSidebar {
 }
 
 impl EventEmitter<WorktreeSelected> for ProjectsSidebar {}
+impl EventEmitter<SleepFolder> for ProjectsSidebar {}
+impl EventEmitter<Disconnect> for ProjectsSidebar {}
 
 impl ProjectsSidebar {
     pub fn new(projects: Vec<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -95,6 +98,7 @@ impl ProjectsSidebar {
             selected: None,
             restore: crate::project::load_selection(),
             opening: None,
+            chosen: false,
             creating: None,
             adding_ssh: None,
             renaming: None,
@@ -102,7 +106,6 @@ impl ProjectsSidebar {
             hosts: HashMap::new(),
             _probes: probes,
         };
-        // Saved projects start collapsed but the one holding the saved selection, else the first.
         let expanded = this
             .restore
             .as_ref()
@@ -127,6 +130,9 @@ impl ProjectsSidebar {
         open: bool,
         cx: &mut Context<Self>,
     ) {
+        if open {
+            self.select_once_listed(&project.locations[0]);
+        }
         let p = self.projects.len();
         let locations = project
             .locations
@@ -157,7 +163,6 @@ impl ProjectsSidebar {
         !self.projects.is_empty()
     }
 
-    /// Asks for a folder and adds it as a project with one local location.
     pub fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -239,6 +244,18 @@ impl ProjectsSidebar {
             .find(|w| w.path == key.path)
     }
 
+    /// The name of the project that lists worktree `key`.
+    pub fn project_name(&self, key: &Location) -> Option<&str> {
+        let lists = |l: &LocationState| {
+            l.location.host == key.host
+                && (l.location.path == key.path || l.known.iter().any(|w| w.path == key.path))
+        };
+        self.projects
+            .iter()
+            .find(|p| p.locations.iter().any(lists))
+            .map(|p| p.name.as_str())
+    }
+
     /// Holds focus on the sidebar when a closing form had it, or shortcuts go dead once the
     /// form's input is gone. A form that finishes in the background must not take focus
     /// from wherever the user went meanwhile.
@@ -253,6 +270,7 @@ impl ProjectsSidebar {
     fn select(&mut self, selected: Option<Location>, cx: &mut Context<Self>) {
         // Any pick, even of the current worktree, beats a location still being opened.
         self.opening = None;
+        self.chosen |= selected.is_some();
         if self.selected != selected {
             self.renaming = None;
             self.restore = None;
@@ -277,6 +295,68 @@ impl ProjectsSidebar {
             cx.emit(WorktreeSelected(selected));
             cx.notify();
         }
+    }
+
+    /// Selects a location just added once it is listed, if nothing else is selected: listings
+    /// select on their own only before the run's first selection.
+    fn select_once_listed(&mut self, location: &Location) {
+        if self.selected.is_none() && self.opening.is_none() {
+            self.opening = Some(location.clone());
+        }
+    }
+
+    /// Leaves nothing selected: the selected worktree went to sleep.
+    pub fn deselect(&mut self, cx: &mut Context<Self>) {
+        self.select(None, cx);
+    }
+
+    /// Returns `location` to not connected once its folders sleep. Its host keeps its status
+    /// and probes while another opened location is on it.
+    pub fn disconnected(&mut self, location: &Location, cx: &mut Context<Self>) {
+        let mut owned = false;
+        for state in self
+            .projects
+            .iter_mut()
+            .flat_map(|p| &mut p.locations)
+            .filter(|state| state.location == *location)
+        {
+            state.disconnect();
+            owned |= self.selected.as_ref().is_some_and(|sel| state.owns(sel));
+        }
+        if self.opening.as_ref() == Some(location) {
+            self.opening = None;
+        }
+        let projects = &self.projects;
+        self.hosts.retain(|dest, _| connected(projects, dest));
+        if owned {
+            self.select(None, cx);
+        }
+        cx.notify();
+    }
+
+    /// Asks to put `location`'s worktrees to sleep, which then disconnects it.
+    fn disconnect(&self, location: &Location, name: String, cx: &mut Context<Self>) {
+        cx.emit(Disconnect {
+            location: location.clone(),
+            worktrees: self.worktrees_of(location),
+            name,
+        });
+    }
+
+    /// The location and its listed worktrees.
+    fn worktrees_of(&self, location: &Location) -> Vec<Location> {
+        let known = self
+            .projects
+            .iter()
+            .flat_map(|p| &p.locations)
+            .filter(|state| state.location == *location)
+            .flat_map(|state| &state.known);
+        std::iter::once(location.clone())
+            .chain(known.map(|w| Location {
+                host: location.host.clone(),
+                path: w.path.clone(),
+            }))
+            .collect()
     }
 
     /// Where `location` is now: a removal shifts the positions of those after it.
@@ -329,34 +409,32 @@ impl ProjectsSidebar {
             this.update(cx, |this, cx| {
                 // Match by value: a removal meanwhile may have moved the location to another slot,
                 // or taken it away.
+                let mut listed = false;
                 for state in this
                     .projects
                     .iter_mut()
                     .flat_map(|p| &mut p.locations)
                     .filter(|state| state.location == location)
                 {
-                    state.worktrees = match &result {
-                        Ok(list) => {
-                            state.known = list.clone();
-                            Load::Loaded(list.clone())
-                        }
-                        Err(e) => Load::Failed {
-                            error: e.clone(),
-                            ssh,
-                        },
-                    };
+                    listed |= state.listed(&result, ssh);
                 }
                 // A faster listing must not take the start selection while the saved one loads.
                 let waiting = this.restore.as_ref().is_some_and(|r| {
                     r.location != location && this.find_location(&r.location).is_some()
                 });
-                let listed = this.find_location(&location).is_some();
                 if let Some(picked) = clicked_selection(this.opening.as_ref(), &location, &result) {
                     this.opening = None;
                     if picked.is_some() && listed {
                         this.select(picked, cx);
                     }
-                } else if this.selected.is_none() && this.opening.is_none() && !waiting && listed {
+                } else if listed
+                    && listing_selects(
+                        this.chosen,
+                        this.selected.as_ref(),
+                        this.opening.as_ref(),
+                        waiting,
+                    )
+                {
                     let first = start_selection(this.restore.as_ref(), &location, &result);
                     this.select(first, cx);
                 }
@@ -375,8 +453,6 @@ impl ProjectsSidebar {
         self.answered(dest, Ok(()), false, cx);
     }
 
-    /// Probes the ssh hosts whose last answer is too old, a few at a time. A host still being
-    /// listed is skipped: the listing answers for it.
     fn probe_due(&mut self, cx: &mut Context<Self>) {
         let running = self.hosts.values().filter(|h| h.probing()).count();
         let due = due_hosts(&self.projects, &self.hosts, Instant::now());
@@ -385,7 +461,7 @@ impl ProjectsSidebar {
         }
     }
 
-    /// Runs `ssh <dest> true` unless a probe of `dest` already runs; `asked` shows it as checking.
+    /// `asked` shows it as checking.
     fn probe(&mut self, dest: String, asked: bool, cx: &mut Context<Self>) {
         let status = self.hosts.entry(dest.clone()).or_default();
         let started = status.start(Instant::now(), asked);
@@ -403,8 +479,8 @@ impl ProjectsSidebar {
         .detach();
     }
 
-    /// What an ssh run on `dest` found, from a probe or not. A host that answers after a failure
-    /// lists again the locations ssh couldn't reach, so its dot and their cards agree.
+    /// A host that answers after a failure lists again the locations ssh couldn't reach, so its
+    /// dot and their cards agree.
     fn answered(
         &mut self,
         dest: &str,
@@ -436,7 +512,6 @@ impl ProjectsSidebar {
         cx.notify();
     }
 
-    /// Lists an unopened location, which connects its host, and selects it once listed.
     fn open(&mut self, location: &Location, cx: &mut Context<Self>) {
         let mut opened = false;
         for state in self
@@ -454,7 +529,6 @@ impl ProjectsSidebar {
         }
     }
 
-    /// Lists `location` again, showing it as loading meanwhile.
     fn retry(&mut self, location: &Location, cx: &mut Context<Self>) {
         for state in self
             .projects
@@ -529,6 +603,7 @@ impl ProjectsSidebar {
                         this.projects[p]
                             .locations
                             .push(LocationState::new(location.clone()));
+                        this.select_once_listed(&location);
                         this.load(location, cx);
                         this.save(cx);
                     }

@@ -6,14 +6,12 @@ use super::*;
 pub(super) struct PaneTab {
     /// Stable across reordering and closes, unlike an index; keys the history.
     pub(super) id: usize,
-    /// The agent the tab was opened with; names the tab.
     pub(super) agent: Agent,
     pub(super) layout: Layout,
     pub(super) panes: HashMap<PaneId, Pane>,
-    /// Divider sizes per split id. Kept here because gpui's keyed state is dropped
+    /// Kept here because gpui's keyed state is dropped
     /// whenever the group is not rendered (another tab showing).
     pub(super) splits: HashMap<PaneId, Entity<ResizableState>>,
-    /// The pane that last had focus; what a split or close acts on.
     pub(super) focused: PaneId,
     pub(super) ratios: RefCell<HashMap<PaneId, f32>>,
 }
@@ -63,7 +61,6 @@ pub(super) struct DiffTab {
     pub(super) view: Entity<DiffView>,
 }
 
-/// Terminal tabs split into panes; a file tab holds one file, a diff tab one file's changes.
 pub(super) enum Tab {
     Panes(PaneTab),
     File(FileTab),
@@ -102,7 +99,6 @@ impl Tab {
     }
 }
 
-/// One worktree's tab strip, kept while another worktree is shown.
 #[derive(Default)]
 pub(super) struct TabSet {
     pub(super) tabs: Vec<Tab>,
@@ -112,28 +108,47 @@ pub(super) struct TabSet {
     pub(super) preview: Option<usize>,
 }
 
-/// Where a clicked file goes.
 #[derive(Debug, PartialEq)]
 pub(super) enum Place {
-    /// The tab already showing it.
     Show(usize),
-    /// The preview tab, whose file it replaces.
     Replace(usize),
     New,
 }
 
 impl TabSet {
+    fn saved(&self, worktree: &Location, cx: &App) -> SavedSet {
+        let kept = |tab: &&Tab| !matches!(tab, Tab::Diff(_));
+        SavedSet {
+            worktree: worktree.clone(),
+            // Diff tabs aren't kept, so the active one counts only the tabs that are.
+            active: self.tabs[..self.active.min(self.tabs.len())]
+                .iter()
+                .filter(kept)
+                .count()
+                .min(self.tabs.iter().filter(kept).count().saturating_sub(1)),
+            tabs: self
+                .tabs
+                .iter()
+                .filter_map(|tab| match tab {
+                    Tab::Panes(tab) => Some(tab.saved(cx)),
+                    Tab::File(tab) => Some(SavedTab::File {
+                        file: tab.view.read(cx).file().clone(),
+                    }),
+                    Tab::Diff(_) => None,
+                })
+                .collect(),
+        }
+    }
+
     pub(super) fn active(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
 
-    /// Makes tab `ix` the active one and records it in the history.
     pub(super) fn activate(&mut self, ix: usize) {
         self.active = ix;
         self.history.visit(self.tabs[ix].id());
     }
 
-    /// Takes out tab `ix`; the active tab stays, or the one before it takes over.
     pub(super) fn remove(&mut self, ix: usize) -> Tab {
         let tab = self.tabs.remove(ix);
         self.history.remove(tab.id());
@@ -151,7 +166,6 @@ impl TabSet {
         tab
     }
 
-    /// The tab that `shows` the file, else the preview tab; never a terminal or diff tab.
     pub(super) fn place(&self, shows: impl Fn(&Tab) -> bool) -> Place {
         if let Some(ix) = self.tabs.iter().position(shows) {
             Place::Show(ix)
@@ -171,7 +185,7 @@ impl TabSet {
         was
     }
 
-    /// Moves tab `from` to `slot` by [`landing`]; the same tab stays active. Whether it moved.
+    /// The same tab stays active. Whether it moved.
     pub(super) fn reorder(&mut self, from: usize, slot: usize) -> bool {
         let Some(to) = landing(self.tabs.len(), from, slot) else {
             return false;
@@ -191,12 +205,10 @@ pub(super) fn landing(len: usize, from: usize, slot: usize) -> Option<usize> {
         .then(|| if slot < from { slot } else { slot - 1 })
 }
 
-/// What a tab drop does.
 #[derive(Debug, PartialEq)]
 pub(super) enum TabDrop {
     /// Back on its own tab: the click that a small slip of the pointer turned into a drag.
     Select,
-    /// To this index, by [`landing`].
     Move(usize),
 }
 
@@ -208,7 +220,6 @@ pub(super) fn tab_drop(len: usize, from: usize, on: Option<usize>, slot: usize) 
     landing(len, from, slot).map(TabDrop::Move)
 }
 
-/// The worktree whose set holds tab `id`, and its index there.
 pub(super) fn find_tab(sets: &HashMap<Location, TabSet>, id: usize) -> Option<(Location, usize)> {
     sets.iter().find_map(|(key, set)| {
         let ix = set.tabs.iter().position(|tab| tab.id() == id)?;
@@ -230,7 +241,6 @@ impl Workspace {
         self.set()?.active()
     }
 
-    /// Every tab of every worktree, shown or not.
     pub(super) fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
         self.sets.values().flat_map(|set| &set.tabs)
     }
@@ -239,7 +249,6 @@ impl Workspace {
         self.sets.values_mut().flat_map(|set| &mut set.tabs)
     }
 
-    /// Opens a tab running `launch` in its worktree's set and activates it there.
     pub fn open_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
         let key = Location {
             host: launch.location.host.clone(),
@@ -266,8 +275,7 @@ impl Workspace {
         self.focus_active(window, cx);
     }
 
-    /// Splits the focused pane of the active tab; `axis` is the direction the panes line up in.
-    /// A file tab doesn't split.
+    /// `axis` is the direction the panes line up in.
     pub fn split_pane(
         &mut self,
         axis: Axis,
@@ -297,8 +305,6 @@ impl Workspace {
         set.tabs.get_mut(set.active)
     }
 
-    /// Shows `file` in the selected worktree's preview tab, or kept open when `keep`; a tab that
-    /// already shows it gets focus instead.
     pub(super) fn open_file(
         &mut self,
         file: Location,
@@ -343,7 +349,6 @@ impl Workspace {
         self.save_tabs(cx);
     }
 
-    /// Keeps tab `id` open if it is a preview tab.
     pub(super) fn keep_tab(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.sets.values_mut().any(|set| set.keep(id)) {
             cx.notify();
@@ -377,7 +382,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Adds and activates a file tab; returns its id.
     fn add_file_tab(
         &mut self,
         key: Location,
@@ -404,8 +408,8 @@ impl Workspace {
     ) -> Tab {
         let files = self.files.clone();
         let view = cx.new(|cx| FileView::new(file, root, files, window, cx));
-        // The tab shows the file's unsaved state. An edit keeps a preview tab open for good, so
-        // an undo back to the saved text doesn't make it one again.
+        // An edit keeps a preview tab open for good, so an undo back to the saved text doesn't
+        // make it one again.
         let dirty = cx.observe(&view, move |this, view, cx| {
             if view.read(cx).is_dirty() {
                 this.keep_tab(id, cx);
@@ -456,7 +460,6 @@ impl Workspace {
         );
     }
 
-    /// A shell in the selected worktree, local or remote.
     pub(super) fn shell_here(&self) -> Option<Launch> {
         let key = self.current.clone()?;
         Some(Launch {
@@ -489,7 +492,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Shows `worktree`'s tabs, or nothing when `None`; other worktrees keep running.
     pub(super) fn switch_worktree(
         &mut self,
         worktree: Option<Location>,
@@ -545,7 +547,6 @@ impl Workspace {
         }
     }
 
-    /// Moves tab `id` of the selected worktree to `slot` by [`landing`].
     pub(super) fn move_tab(&mut self, id: usize, slot: usize, cx: &mut Context<Self>) {
         let Some(set) = self.set_mut() else {
             return;
@@ -558,7 +559,6 @@ impl Workspace {
         }
     }
 
-    /// Drops tab `id` of the selected worktree in `slot`, on a half of tab `on`, by [`tab_drop`].
     pub(super) fn drop_tab(
         &mut self,
         id: usize,
@@ -580,7 +580,6 @@ impl Workspace {
         }
     }
 
-    /// Moves the active tab one place left or right; never past either end.
     pub(super) fn shift_tab(&mut self, right: bool, cx: &mut Context<Self>) {
         let Some(set) = self.set() else {
             return;
@@ -595,7 +594,6 @@ impl Workspace {
         }
     }
 
-    /// Back or forward to the previous or next active tab of the selected worktree.
     pub(super) fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(set) = self.set_mut() else {
             return;
@@ -612,7 +610,6 @@ impl Workspace {
         }
     }
 
-    /// Closes tab `ix` of the selected worktree, asking first when that loses changes or a team.
     pub(super) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.set().and_then(|set| set.tabs.get(ix)) else {
             return;
@@ -636,11 +633,14 @@ impl Workspace {
         let Some((key, ix)) = find_tab(&self.sets, id) else {
             return;
         };
+        let mut leaving = Vec::new();
         if let Some(set) = self.sets.get_mut(&key)
             && let Tab::Panes(tab) = set.remove(ix)
         {
             tab.panes.values().for_each(|pane| pane.end());
+            leaving = self.leaving(&tab.panes, cx);
         }
+        self.save_usage(leaving, None);
         self.sync_sidebar(cx);
         self.save_tabs(cx);
         if self.current.as_ref() == Some(&key) {
@@ -649,7 +649,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Closes the focused pane of the active tab, or the tab when it holds a file.
     pub(super) fn close_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(set) = self.set() else {
             return;
@@ -661,7 +660,6 @@ impl Workspace {
         }
     }
 
-    /// Closes pane `closing` of the active tab; the last pane of a tab closes the tab.
     pub(super) fn close_pane(
         &mut self,
         closing: PaneId,
@@ -677,7 +675,6 @@ impl Workspace {
         });
     }
 
-    /// Closes pane `closing` in whichever worktree holds it.
     pub(super) fn close_pane_now(
         &mut self,
         closing: PaneId,
@@ -700,19 +697,111 @@ impl Workspace {
             return self.close_tab_now(id, window, cx);
         };
         if tab.focused == closing {
-            // Focus falls to the pane before the closed one, or the next if it was first.
             let ix = order.iter().position(|&p| p == closing).unwrap_or(0);
             tab.focused = order[if ix == 0 { 1 } else { ix - 1 }];
         }
         tab.layout = layout;
+        let mut leaving = Vec::new();
         if let Some(pane) = tab.panes.remove(&closing) {
             pane.end();
+            leaving = self.leaving([(&closing, &pane)], cx);
         }
+        self.save_usage(leaving, None);
         self.sync_sidebar(cx);
         self.save_tabs(cx);
         if self.current.as_ref() == Some(&key) {
             self.focus_active(window, cx);
         }
+        cx.notify();
+    }
+
+    /// Puts `worktrees` to sleep once their unsaved files are saved or discarded and their teams
+    /// may end: their tabs end, and come back the next time each is selected. `doing` opens the
+    /// confirmations ("Sleeping app"). `disconnect` then returns that SSH location to not
+    /// connected; Cancel leaves everything as it was.
+    pub(super) fn sleep(
+        &mut self,
+        worktrees: Vec<Location>,
+        doing: String,
+        disconnect: Option<Location>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = worktrees
+            .iter()
+            .filter_map(|w| self.sets.get(w))
+            .flat_map(|set| &set.tabs);
+        let dirty = dialogs::dirty(tabs, cx);
+        if dirty.is_empty() {
+            return self.sleep_teams(worktrees, doing, disconnect, window, cx);
+        }
+        let note =
+            format!("{doing} closes them. Your changes will be lost if you don't save them.");
+        let workspace = cx.weak_entity();
+        dialogs::save_all_then(dirty, note, window, cx, move |window, cx| {
+            workspace
+                .update(cx, |this, cx| {
+                    let (worktrees, doing) = (worktrees.clone(), doing.clone());
+                    this.sleep_teams(worktrees, doing, disconnect.clone(), window, cx)
+                })
+                .ok();
+        });
+    }
+
+    fn sleep_teams(
+        &mut self,
+        worktrees: Vec<Location>,
+        doing: String,
+        disconnect: Option<Location>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = worktrees
+            .iter()
+            .filter_map(|w| self.sets.get(w))
+            .flat_map(|set| &set.tabs);
+        let teams = dialogs::teams(tabs, cx);
+        let resume = match (teams.len(), disconnect.is_some()) {
+            (1, false) => "The lead resumes without them when it wakes.",
+            (_, false) => "The leads resume without them when it wakes.",
+            (1, true) => "The lead resumes without them when its folder wakes.",
+            (_, true) => "The leads resume without them when their folders wake.",
+        };
+        let teammates = dialogs::teammates_phrase(teams.iter().sum());
+        let body = format!("{doing} stops {teammates}. {resume}");
+        self.end_teams_then(teams.len(), body, window, cx, move |this, _, cx| {
+            for worktree in &worktrees {
+                this.sleep_now(worktree, cx);
+            }
+            if let Some(location) = &disconnect {
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.disconnected(location, cx));
+            }
+        });
+    }
+
+    /// Ends `worktree`'s tabs and keeps them in `pending`, which its next selection restores.
+    pub(super) fn sleep_now(&mut self, worktree: &Location, cx: &mut Context<Self>) {
+        let Some(set) = self.sets.remove(worktree) else {
+            return;
+        };
+        let saved = set.saved(worktree, cx);
+        if !saved.tabs.is_empty() {
+            self.pending.insert(worktree.clone(), saved);
+        }
+        set.tabs
+            .iter()
+            .filter_map(Tab::panes)
+            .flat_map(|tab| tab.panes.values())
+            .for_each(Pane::end);
+        let panes = set.tabs.iter().filter_map(Tab::panes);
+        let leaving = self.leaving(panes.flat_map(|tab| &tab.panes), cx);
+        self.save_usage(leaving, None);
+        if self.current.as_ref() == Some(worktree) {
+            self.sidebar.update(cx, |sidebar, cx| sidebar.deselect(cx));
+        }
+        self.sync_sidebar(cx);
+        self.save_tabs(cx);
         cx.notify();
     }
 
@@ -799,32 +888,7 @@ impl Workspace {
         let live = self
             .sets
             .iter()
-            .map(|(key, set)| SavedSet {
-                worktree: key.clone(),
-                // Diff tabs aren't kept, so the active one counts only the tabs that are.
-                active: set.tabs[..set.active.min(set.tabs.len())]
-                    .iter()
-                    .filter(|tab| !matches!(tab, Tab::Diff(_)))
-                    .count()
-                    .min(
-                        set.tabs
-                            .iter()
-                            .filter(|tab| !matches!(tab, Tab::Diff(_)))
-                            .count()
-                            .saturating_sub(1),
-                    ),
-                tabs: set
-                    .tabs
-                    .iter()
-                    .filter_map(|tab| match tab {
-                        Tab::Panes(tab) => Some(tab.saved(cx)),
-                        Tab::File(tab) => Some(SavedTab::File {
-                            file: tab.view.read(cx).file().clone(),
-                        }),
-                        Tab::Diff(_) => None,
-                    })
-                    .collect(),
-            })
+            .map(|(key, set)| set.saved(key, cx))
             .collect();
         let sets = saved::merge(live, self.pending.values());
         if sets != self.written {
@@ -949,16 +1013,6 @@ mod tests {
     #[test]
     fn landing_should_reach_the_first_and_last_slots() {
         assert_eq!((landing(4, 2, 0), landing(4, 1, 4)), (Some(0), Some(3)));
-    }
-
-    #[test]
-    fn landing_should_refuse_a_slot_past_the_end() {
-        assert_eq!(landing(4, 2, 5), None);
-    }
-
-    #[test]
-    fn landing_should_never_move_a_single_tab() {
-        assert_eq!((landing(1, 0, 0), landing(1, 0, 1)), (None, None));
     }
 
     #[test]

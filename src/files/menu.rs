@@ -83,7 +83,6 @@ impl FilesPanel {
         );
     }
 
-    /// Opens a menu at `position`; dismissing it hands focus back to where it was.
     pub(super) fn open_menu(
         &mut self,
         position: Point<Pixels>,

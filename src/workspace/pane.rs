@@ -1,7 +1,11 @@
+use std::path::Path;
+
 use super::*;
 use crate::agent::Session;
+use crate::settings::{Appearance, UsageLabel};
+use crate::usage::Tokens;
+use crate::usage::stats::Total;
 
-/// A pane's content: one terminal, or a whole Claude Code team in tmux.
 pub(super) enum PaneView {
     Terminal(Entity<TerminalView>),
     Team(Entity<TeamsView>),
@@ -25,13 +29,13 @@ impl PaneView {
 
 pub(super) struct Pane {
     pub(super) view: PaneView,
-    /// What the pane runs and where; `launch.path` is its worktree.
+    /// `launch.path` is its worktree.
     pub(super) launch: Launch,
     /// `Some` once the program exited, with its exit code when it has one.
     pub(super) exited: Option<Option<i32>>,
-    /// Follows the agent's log; `None` where none can be read.
+    /// `None` where no log can be read.
     pub(super) tracker: Option<Arc<Mutex<Tracker>>>,
-    /// Token use as last read; for a team, the lead's.
+    /// For a team, the lead's.
     pub(super) usage: Option<Usage>,
     /// The team's tmux session, saved from the start so a restored tab attaches to it.
     pub(super) tmux: Option<String>,
@@ -39,6 +43,23 @@ pub(super) struct Pane {
 }
 
 impl Pane {
+    /// Where the pane runs, for the usage history; `team` is the session its tracker follows.
+    fn usage_source(&self, sidebar: &ProjectsSidebar) -> history::Source {
+        let location = &self.launch.location;
+        history::Source {
+            agent: self.launch.agent,
+            host: location.host.clone(),
+            project: sidebar
+                .project_name(location)
+                .map_or_else(|| location.folder_name(), str::to_owned),
+            worktree: self.launch.path.clone(),
+            team: self
+                .tracker
+                .as_ref()
+                .and_then(|tracker| tracker.lock().ok()?.session().map(String::from)),
+        }
+    }
+
     pub(super) fn saved(&self) -> SavedPane {
         let session = self
             .launch
@@ -68,7 +89,6 @@ impl Pane {
         }
     }
 
-    /// Teammates still running in the pane's team, if it holds one.
     pub(super) fn teammates(&self, cx: &App) -> usize {
         match &self.view {
             PaneView::Team(_) => self.running(cx).saturating_sub(1),
@@ -97,7 +117,6 @@ impl Pane {
             }
     }
 
-    /// How many programs the pane runs: a team counts each of its panes.
     pub(super) fn running(&self, cx: &App) -> usize {
         match (&self.view, self.exited) {
             (_, Some(_)) => 0,
@@ -108,7 +127,6 @@ impl Pane {
 }
 
 impl Workspace {
-    /// Starts `launch` in a new terminal for pane `id`, or picks up what `saved` ran.
     pub(super) fn new_pane(
         &mut self,
         id: PaneId,
@@ -223,12 +241,18 @@ impl Workspace {
         }
     }
 
-    /// Rereads the logs of live agent panes every 2 s, off the main thread.
+    /// Rereads the logs of live agent panes every 2 s, off the main thread, and writes what
+    /// changed to the usage history at most every 30 s.
     pub(super) fn watch_usage(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
+            let mut written = Instant::now();
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let Ok(trackers) = this.update(cx, |this, _| {
+                    if written.elapsed() >= Duration::from_secs(30) {
+                        this.save_usage(Vec::new(), None);
+                        written = Instant::now();
+                    }
                     this.all_tabs()
                         .filter_map(Tab::panes)
                         .flat_map(|tab| &tab.panes)
@@ -251,20 +275,23 @@ impl Workspace {
                     })
                     .await;
                 let applied = this.update(cx, |this, cx| {
-                    let mut changed = false;
+                    let sidebar = this.sidebar.clone();
+                    let mut changed = Vec::new();
                     for (id, usage) in read {
                         let pane = this
                             .all_tabs_mut()
                             .filter_map(Tab::panes_mut)
                             .find_map(|tab| tab.panes.get_mut(&id));
                         if let Some(pane) = pane
-                            && pane.usage != Some(usage)
+                            && pane.usage.as_ref() != Some(&usage)
                         {
+                            let source = pane.usage_source(sidebar.read(cx));
+                            changed.push((id, (source, usage.requests.clone())));
                             pane.usage = Some(usage);
-                            changed = true;
                         }
                     }
-                    if changed {
+                    if !changed.is_empty() {
+                        this.unsaved.extend(changed);
                         this.save_tabs(cx);
                         cx.notify();
                     }
@@ -276,8 +303,27 @@ impl Workspace {
         })
     }
 
-    /// An agent the user ended becomes a shell in the same place; anything else keeps the
-    /// pane with the exit callout.
+    /// Sends the usage read since the last write to the writer, which reads the `leaving` panes'
+    /// logs once more first: what they logged since the last 2 s read. `done` hears once it's
+    /// written.
+    pub(super) fn save_usage(&mut self, leaving: Vec<Leaving>, done: Option<mpsc::Sender<()>>) {
+        let unsaved = std::mem::take(&mut self.unsaved);
+        self.usage_writer.send((unsaved, leaving, done)).ok();
+    }
+
+    /// Those of `panes` with a log, for [`Self::save_usage`].
+    pub(super) fn leaving<'a>(
+        &self,
+        panes: impl IntoIterator<Item = (&'a PaneId, &'a Pane)>,
+        cx: &App,
+    ) -> Vec<Leaving> {
+        let sidebar = self.sidebar.read(cx);
+        panes
+            .into_iter()
+            .filter_map(|(id, pane)| Some((*id, pane.usage_source(sidebar), pane.tracker.clone()?)))
+            .collect()
+    }
+
     pub(super) fn pane_exited(
         &mut self,
         id: PaneId,
@@ -302,17 +348,21 @@ impl Workspace {
         let had_focus = pane.view.focus_handle(cx).contains_focused(window, cx);
         let focused = window.focused(cx);
         let shell = self.new_pane(id, launch, None, window, cx);
+        let mut old = None;
         if let Some(tab) = self
             .all_tabs_mut()
             .filter_map(Tab::panes_mut)
             .find(|t| t.panes.contains_key(&id))
         {
-            if let Some(old) = tab.panes.insert(id, shell) {
-                old.end();
-            }
+            old = tab.panes.insert(id, shell);
             // Splits are always shells, so the agent that named the tab is gone.
             tab.agent = Agent::Shell;
         }
+        if let Some(old) = &old {
+            old.end();
+        }
+        let leaving = self.leaving(old.iter().map(|old| (&id, old)), cx);
+        self.save_usage(leaving, None);
         // The new terminal takes focus itself; give it back unless the agent had it.
         if !had_focus {
             match focused {
@@ -336,6 +386,8 @@ impl Workspace {
             return;
         };
         let saved = old.tmux.is_some().then(|| old.saved());
+        let leaving = self.leaving([(&id, &old)], cx);
+        self.save_usage(leaving, None);
         let pane = self.new_pane(id, old.launch, saved, window, cx);
         if let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) {
             tab.panes.insert(id, pane);
@@ -345,7 +397,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Every pane with a program still running, with how many it runs.
     pub(super) fn live_panes<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Pane, usize)> {
         self.all_tabs()
             .filter_map(Tab::panes)
@@ -354,8 +405,6 @@ impl Workspace {
             .filter(|(_, n)| *n > 0)
     }
 
-    /// Each running agent with how many panes run it, then token use: the active tab's, the
-    /// share of context its focused pane fills, and all tabs' together.
     pub(super) fn status_usage(&self, cx: &Context<Self>) -> Div {
         let counts = Agent::ALL.into_iter().filter_map(|agent| {
             let n: usize = self
@@ -376,42 +425,47 @@ impl Workspace {
                     .child(n.to_string())
                     .tooltip(move |window, cx| Tooltip::new(agent.label()).build(window, cx))
             }))
-            .child(
+            .child({
+                let summary = self.usage_summary();
                 div()
                     .id("token-usage")
                     .text_color(cx.theme().muted_foreground)
-                    .child(self.usage_label())
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Tokens in this tab · context used · tokens in all tabs")
+                    .child(usage_label(&summary, cx.global::<Appearance>().usage))
+                    .tooltip(move |window, cx| {
+                        let summary = summary.clone();
+                        Tooltip::element(move |_, cx| usage_tooltip(&summary, cx))
+                            .py_1()
                             .build(window, cx)
-                    }),
-            )
+                    })
+            })
     }
 
-    /// `45k · 23% · Σ 210k`; "—" for what no log tells, and only the sum with no tab shown.
-    pub(super) fn usage_label(&self) -> String {
-        let tokens = |panes: &HashMap<PaneId, Pane>| {
+    fn usage_summary(&self) -> UsageSummary {
+        let total = |panes: &HashMap<PaneId, Pane>| {
             panes
                 .values()
-                .filter_map(|pane| pane.usage.map(|u| u.tokens))
+                .filter_map(|pane| Some(pane.usage.as_ref()?.total))
                 .reduce(|a, b| a + b)
         };
-        let all = self.all_tabs().filter_map(Tab::panes);
-        let Some(total) = all
-            .filter_map(|tab| tokens(&tab.panes))
-            .reduce(|a, b| a + b)
-        else {
-            return "— tok".into();
-        };
-        let Some(tab) = self.active_tab() else {
-            return format!("Σ {}", usage::short(total));
-        };
-        let tab = tab.panes();
-        let here = tab.and_then(|tab| tokens(&tab.panes));
-        let context = tab.and_then(|tab| tab.panes.get(&tab.focused)?.usage?.context);
-        let here = here.map_or_else(|| "—".into(), usage::short);
-        let context = context.map_or_else(String::new, |c| format!(" · {:.0}%", c * 100.0));
-        format!("{here}{context} · Σ {}", usage::short(total))
+        let tabs = || self.all_tabs().filter_map(Tab::panes);
+        let mut unpriced: Vec<String> = tabs()
+            .flat_map(|tab| tab.panes.values())
+            .filter_map(|pane| pane.usage.as_ref())
+            .flat_map(|usage| usage.unpriced.iter().cloned())
+            .collect();
+        unpriced.sort();
+        unpriced.dedup();
+        let shown = self.active_tab().map(Tab::panes);
+        let tab = shown.flatten();
+        UsageSummary {
+            shown: shown.is_some(),
+            tab: tab.and_then(|tab| total(&tab.panes)),
+            context: tab.and_then(|tab| tab.panes.get(&tab.focused)?.usage.as_ref()?.context),
+            all: tabs()
+                .filter_map(|tab| total(&tab.panes))
+                .reduce(|a, b| a + b),
+            unpriced,
+        }
     }
 
     /// Tells the sidebar what runs in each worktree, how many tabs it has, and whether a
@@ -435,23 +489,190 @@ impl Workspace {
                     agents,
                     tabs: set.tabs.len(),
                     waiting,
+                    asleep: 0,
                 };
                 (key.clone(), status)
             })
+            .chain(self.pending.iter().map(|(key, set)| {
+                let status = WorktreeStatus {
+                    asleep: set.tabs.len(),
+                    ..WorktreeStatus::default()
+                };
+                (key.clone(), status)
+            }))
             .collect();
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_status(status, cx));
     }
 }
 
+/// Each pane's requests to write; a newer read of a pane replaces the older.
+#[derive(Clone, Default)]
+struct UsageSummary {
+    /// Whether a tab is shown; its usage stays `None` until a log is found.
+    shown: bool,
+    tab: Option<Total>,
+    /// The share of context the shown tab's focused pane fills.
+    context: Option<f32>,
+    all: Option<Total>,
+    /// The models in any tab without a price, sorted.
+    unpriced: Vec<String>,
+}
+
+fn usage_label(summary: &UsageSummary, counts: UsageLabel) -> String {
+    let value = |total: &Total| match counts {
+        UsageLabel::Tokens => usage::short(total.tokens.total()),
+        UsageLabel::Cost => total.cost.to_string(),
+    };
+    let Some(all) = &summary.all else {
+        return match counts {
+            UsageLabel::Tokens => "— tok",
+            UsageLabel::Cost => "—",
+        }
+        .into();
+    };
+    let all = value(all);
+    if !summary.shown {
+        return format!("Σ {all}");
+    }
+    let here = summary.tab.as_ref().map_or_else(|| "—".into(), value);
+    let context = summary
+        .context
+        .map_or_else(String::new, |c| format!(" · {:.0}%", c * 100.0));
+    format!("{here}{context} · Σ {all}")
+}
+
+fn usage_tooltip(summary: &UsageSummary, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let mono = theme.mono_font_family.clone();
+    let cell = move |text: String| {
+        div()
+            .w(rems(4.))
+            .text_right()
+            .font_family(mono.clone())
+            .child(text)
+    };
+    let label = move |text: &'static str| div().flex_1().text_color(muted).child(text);
+    let columns: Vec<_> = summary
+        .shown
+        .then_some(summary.tab)
+        .into_iter()
+        .chain([summary.all])
+        .collect();
+    let line = |text: &'static str, value: &dyn Fn(&Total) -> String| {
+        h_flex().child(label(text)).children(
+            columns
+                .iter()
+                .map(|total| cell(total.as_ref().map_or_else(|| "—".into(), value))),
+        )
+    };
+    let kind = |text, kind: fn(&Tokens) -> u64| line(text, &|t| usage::short(kind(&t.tokens)));
+    let heading = if summary.shown {
+        h_flex().justify_end().text_color(muted).children(
+            ["This tab", "All tabs"].map(|title| div().w(rems(4.)).text_right().child(title)),
+        )
+    } else {
+        h_flex().child("All tabs")
+    };
+    let footer = price_note(
+        &summary.unpriced,
+        summary.all.is_some_and(|all| all.cost.priced),
+    );
+    v_flex()
+        .w(rems(if summary.shown || !summary.unpriced.is_empty() {
+            13.
+        } else {
+            9.
+        }))
+        .gap_1()
+        .text_xs()
+        .line_height(rems(1.))
+        .child(heading)
+        .child(kind("Input", |t| t.input))
+        .child(kind("Output", |t| t.output))
+        .child(kind("Cache read", |t| t.cache_read))
+        .child(kind("Cache write", |t| t.cache_write))
+        .child(div().my_1().h_px().bg(theme.border))
+        .child(line("Cost", &|t| t.cost.to_string()))
+        .when(summary.shown, |table| {
+            let context = summary
+                .context
+                .map_or_else(|| "—".into(), |c| format!("{:.0}%", c * 100.0));
+            table.child(
+                h_flex()
+                    .child(label("Context used"))
+                    .child(cell(context))
+                    .child(div().w(rems(4.))),
+            )
+        })
+        .child(div().text_color(muted).child(footer))
+}
+
+fn price_note(unpriced: &[String], priced: bool) -> String {
+    let (models, verb) = match unpriced {
+        [] => return "Costs at API prices.".into(),
+        [model] => (model.clone(), "has"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "have"),
+    };
+    if priced {
+        format!("~ leaves out {models}, which {verb} no price.")
+    } else {
+        format!("{models} {verb} no price.")
+    }
+}
+
+pub(super) type Unsaved = HashMap<PaneId, (history::Source, Vec<Request>)>;
+
+/// A pane that leaves: where its usage goes, and its log to read once more.
+pub(super) type Leaving = (PaneId, history::Source, Arc<Mutex<Tracker>>);
+
+/// Requests to write, the panes leaving, and who waits for them.
+pub(super) type UsageWrite = (Unsaved, Vec<Leaving>, Option<mpsc::Sender<()>>);
+
+/// Writes the usage history in the order sent, on a thread of its own: writes never hold up
+/// the main thread, never land out of order, and quit can wait for them.
+pub(super) fn usage_writer() -> mpsc::Sender<UsageWrite> {
+    let (writer, writes) = mpsc::channel::<UsageWrite>();
+    std::thread::spawn(move || {
+        let Some(dir) = history::dir() else {
+            return;
+        };
+        let mut batch = Unsaved::new();
+        for (unsaved, leaving, done) in writes {
+            batch.extend(unsaved);
+            for (id, source, tracker) in leaving {
+                if let Ok(mut tracker) = tracker.lock() {
+                    batch.insert(id, (source, tracker.usage().requests));
+                }
+            }
+            write_usage(&dir, &mut batch);
+            if let Some(done) = done {
+                done.send(()).ok();
+            }
+        }
+    });
+    writer
+}
+
+/// Writes `batch` to `dir` and empties it; a failed write keeps it for the next.
+fn write_usage(dir: &Path, batch: &mut Unsaved) {
+    if batch.is_empty() {
+        return;
+    }
+    match history::save(dir, batch.values()) {
+        Ok(()) => batch.clear(),
+        Err(err) => eprintln!("quay: can't save usage: {err}"),
+    }
+}
+
 /// Every agent exits 0 when the user ends it (Ctrl+C, Ctrl+D, `/exit`), and non-zero when it
 /// can't start (127 not installed, 1 for an unknown `--resume`), which keeps its error. `None`
-/// is a signal, or a team whose tmux died. A shell that exits never respawns.
+/// is a signal, or a team whose tmux died.
 fn ends_as_shell(agent: Agent, code: Option<i32>) -> bool {
     agent != Agent::Shell && code == Some(0)
 }
 
-/// A shell where `launch` ran, on the same host.
 fn shell_launch(launch: &Launch) -> Launch {
     Launch {
         location: launch.location.clone(),
@@ -464,7 +685,91 @@ fn shell_launch(launch: &Launch) -> Launch {
 #[cfg(test)]
 mod tests {
     // Not a glob: gpui_kit's `test` macro would shadow the std one.
-    use super::{Agent, Host, Launch, Location, ends_as_shell, shell_launch};
+    use chrono::NaiveDate;
+
+    use super::{
+        Agent, Host, Launch, Location, Request, Total, Unsaved, UsageLabel, UsageSummary,
+        ends_as_shell, history, price_note, shell_launch, usage_label, write_usage,
+    };
+    use crate::usage::Tokens;
+
+    fn total(input: u64, usd: Option<f64>) -> Option<Total> {
+        Some(Total {
+            tokens: Tokens {
+                input,
+                ..Tokens::default()
+            },
+            cost: usd.into(),
+        })
+    }
+
+    fn summary() -> UsageSummary {
+        UsageSummary {
+            shown: true,
+            tab: total(45_000, Some(1.84)),
+            context: Some(0.23),
+            all: total(210_000, Some(12.4)),
+            unpriced: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn usage_label_should_count_tokens_or_cost() {
+        let summary = summary();
+        assert_eq!(
+            [UsageLabel::Tokens, UsageLabel::Cost].map(|counts| usage_label(&summary, counts)),
+            ["45k · 23% · Σ 210k", "$1.84 · 23% · Σ $12.40"]
+        );
+    }
+
+    #[test]
+    fn usage_label_should_mark_a_partial_cost() {
+        let partial = |t: Option<Total>| Some(t.unwrap() + total(10, None).unwrap());
+        let summary = summary();
+        let summary = UsageSummary {
+            tab: partial(summary.tab),
+            all: partial(summary.all),
+            ..summary
+        };
+        assert_eq!(
+            usage_label(&summary, UsageLabel::Cost),
+            "~$1.84 · 23% · Σ ~$12.40"
+        );
+    }
+
+    #[test]
+    fn price_note_should_list_the_models_without_a_price() {
+        let models = |n: usize| ["m1", "m2", "m3"].map(String::from)[..n].to_vec();
+        assert_eq!(
+            [(0, true), (1, true), (2, true), (3, false)]
+                .map(|(n, priced)| price_note(&models(n), priced)),
+            [
+                "Costs at API prices.",
+                "~ leaves out m1, which has no price.",
+                "~ leaves out m1 and m2, which have no price.",
+                "m1, m2 and m3 have no price.",
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_label_should_dash_what_no_log_tells() {
+        let label = |summary: &UsageSummary| {
+            [UsageLabel::Tokens, UsageLabel::Cost].map(|counts| usage_label(summary, counts))
+        };
+        let no_tab = UsageSummary {
+            shown: false,
+            ..summary()
+        };
+        assert_eq!(label(&no_tab), ["Σ 210k", "Σ $12.40"]);
+        let no_log = UsageSummary {
+            tab: None,
+            context: None,
+            ..summary()
+        };
+        assert_eq!(label(&no_log), ["— · Σ 210k", "— · Σ $12.40"]);
+        assert_eq!(label(&UsageSummary::default()), ["— tok", "—"]);
+    }
 
     fn agent_at(host: Host) -> Launch {
         Launch {
@@ -520,5 +825,40 @@ mod tests {
     #[test]
     fn ends_as_shell_should_never_respawn_a_shell() {
         assert!(!ends_as_shell(Agent::Shell, Some(0)));
+    }
+
+    #[test]
+    fn a_failed_usage_write_should_be_retried_with_the_newest_read() {
+        let read = |input| {
+            let source = history::Source {
+                agent: Agent::Codex,
+                host: Host::Local,
+                project: "Quay".into(),
+                worktree: "/repo/wt".into(),
+                team: None,
+            };
+            let request = Request {
+                session: "s".into(),
+                model: "gpt-6.1-sol".into(),
+                at: "2026-12-03T10:00:00Z".into(),
+                tokens: Tokens {
+                    input,
+                    ..Tokens::default()
+                },
+            };
+            (source, vec![request])
+        };
+        let dir = std::env::temp_dir().join(format!("quay-usage-retry-{}", std::process::id()));
+        std::fs::write(&dir, "").unwrap();
+        let mut batch = Unsaved::from([(0, read(1))]);
+        write_usage(&dir, &mut batch);
+        assert_eq!(batch.len(), 1);
+        std::fs::remove_file(&dir).unwrap();
+        batch.extend([(0, read(2))]);
+        write_usage(&dir, &mut batch);
+        let records = history::load(&dir, NaiveDate::MIN..=NaiveDate::MAX);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(batch.is_empty());
+        assert_eq!(records[0].days[0].tokens.input, 2);
     }
 }

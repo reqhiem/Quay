@@ -1,4 +1,3 @@
-/// Back/forward through the tabs that have been active, like a browser's history.
 const CAP: usize = 50;
 
 #[derive(Debug)]
@@ -61,7 +60,6 @@ impl<T: Copy + PartialEq> History<T> {
             if p != place && kept.last() != Some(&p) {
                 kept.push(p);
             }
-            // The current place falls back to the nearest kept one before it.
             if i <= self.at && !kept.is_empty() {
                 at = kept.len() - 1;
             }
@@ -85,7 +83,7 @@ mod tests {
     fn back_and_forward_roundtrip_without_recording() {
         let mut h = visited(&[1, 2, 3]);
         assert_eq!(h.back(), Some(2));
-        h.visit(2); // what navigating does: no new entry
+        h.visit(2);
         assert_eq!(h.back(), Some(1));
         assert_eq!(h.back(), None);
         assert!(!h.can_go_back() && h.can_go_forward());
@@ -109,23 +107,21 @@ mod tests {
 
     #[test]
     fn closing_drops_the_tab_and_back_never_lands_on_current() {
-        // A, B, A, then close B: [A, A] must merge so Back has nowhere to go.
         let mut h = visited(&[1, 2, 1]);
         h.remove(2);
         assert!(!h.can_go_back() && !h.can_go_forward());
 
-        // Closing the current tab falls back to the previous entry.
         let mut h = visited(&[1, 2, 3]);
         h.remove(3);
         assert!(!h.can_go_forward());
-        assert_eq!(h.back(), Some(1)); // current fell back to 2
+        assert_eq!(h.back(), Some(1));
     }
 
     #[test]
     fn closing_a_forward_tab_keeps_position() {
         let mut h = visited(&[1, 2, 3, 4]);
         h.back();
-        h.back(); // at 2
+        h.back();
         h.remove(3);
         assert_eq!(h.forward(), Some(4));
         assert_eq!(h.back(), Some(2));
