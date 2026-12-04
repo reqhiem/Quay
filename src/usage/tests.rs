@@ -46,22 +46,28 @@ fn claude_should_keep_each_kind_and_the_1h_cache_write() {
     );
 }
 
-#[test]
-fn refresh_should_return_none_while_no_new_row_is_complete() {
-    let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("log.jsonl");
-    let mut tracker = Tracker {
+fn claude_tracker(file: PathBuf) -> Tracker {
+    Tracker {
         find: Find::Claude {
             id: session_id(),
             follows_clear: false,
             listed: None,
         },
         started: SystemTime::now(),
-        file: Some(path.clone()),
+        file: Some(file),
         offset: 0,
+        subagents: Vec::new(),
+        subagents_listed: None,
         log: Log::Claude(Claude::default()),
-    };
+    }
+}
+
+#[test]
+fn refresh_should_return_none_while_no_new_row_is_complete() {
+    let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("log.jsonl");
+    let mut tracker = claude_tracker(path.clone());
     let mut refresh = |body: String| {
         fs::write(&path, body).unwrap();
         tracker.refresh().map(|usage| usage.tokens)
@@ -76,6 +82,51 @@ fn refresh_should_return_none_while_no_new_row_is_complete() {
     ];
     fs::remove_dir_all(dir).unwrap();
     assert_eq!(read, [Some(1_015), None, None, Some(1_015 + 1_025)]);
+}
+
+#[test]
+fn refresh_should_count_subagents_once_and_pick_up_new_ones() {
+    let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
+    let id = session_id();
+    let subagents = dir.join(&id).join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    let main = dir.join(format!("{id}.jsonl"));
+    let side = |request: &str, input: u64| {
+        claude_row(request, input, 1).replace(r#""isSidechain":false"#, r#""isSidechain":true"#)
+            + "\n"
+    };
+    fs::write(
+        &main,
+        claude_row("main", 99_000, 1) + "\n" + &side("both", 10),
+    )
+    .unwrap();
+    let agent_a = subagents.join("agent-a.jsonl");
+    fs::write(&agent_a, side("both", 10) + &side("a", 20)).unwrap();
+    fs::write(subagents.join("agent-a.meta.json"), "{}\n").unwrap();
+    let mut tracker = claude_tracker(main);
+    let first = tracker.refresh().unwrap();
+    let idle = tracker.refresh().map(|usage| usage.tokens);
+    fs::write(
+        &agent_a,
+        side("both", 10) + &side("a", 20) + &side("a2", 30),
+    )
+    .unwrap();
+    let grown = tracker.refresh().map(|usage| usage.tokens);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(subagents.join("agent-b.jsonl"), side("b", 40)).unwrap();
+    let added = tracker.refresh().map(|usage| usage.tokens);
+    fs::remove_dir_all(dir).unwrap();
+    let first_tokens = 100_001 + 1_011 + 1_021;
+    assert_eq!(
+        (first.tokens, first.context, idle, grown, added),
+        (
+            first_tokens,
+            Some(0.1),
+            None,
+            Some(first_tokens + 1_031),
+            Some(first_tokens + 1_031 + 1_041)
+        )
+    );
 }
 
 #[test]

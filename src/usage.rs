@@ -76,6 +76,10 @@ pub struct Tracker {
     file: Option<PathBuf>,
     /// Where the next unread line starts.
     offset: u64,
+    /// Claude Code's subagent logs of the session, each with its offset, and the mtime of
+    /// their folder when last listed.
+    subagents: Vec<(PathBuf, u64)>,
+    subagents_listed: Option<SystemTime>,
     log: Log,
 }
 
@@ -128,6 +132,8 @@ impl Tracker {
             started: SystemTime::now(),
             file: None,
             offset: 0,
+            subagents: Vec::new(),
+            subagents_listed: None,
             log,
         })
     }
@@ -148,6 +154,8 @@ impl Tracker {
             started: SystemTime::now(),
             file: claude_log(id),
             offset: 0,
+            subagents: Vec::new(),
+            subagents_listed: None,
             log: Log::Claude(Claude::default()),
         })
     }
@@ -187,33 +195,46 @@ impl Tracker {
         if let Some(file) = self.locate() {
             self.file = Some(file);
             self.offset = 0;
+            self.subagents.clear();
+            self.subagents_listed = None;
             self.log.next_session();
             changed = true;
         }
         let file = self.file.as_ref()?;
-        let read = (|| {
-            let mut f = File::open(file)?;
-            let len = f.metadata()?.len();
-            // Rewritten in place: read it again.
-            if len < self.offset {
-                self.offset = 0;
-                self.log.rewind();
-                changed = true;
-            }
-            let mut buf = Vec::new();
-            f.seek(SeekFrom::Start(self.offset))?;
-            f.take(len - self.offset).read_to_end(&mut buf)?;
-            std::io::Result::Ok(buf)
-        })();
-        if let Ok(buf) = read {
-            let done = complete(&buf);
-            String::from_utf8_lossy(done)
-                .lines()
-                .for_each(|line| self.log.feed(line));
-            self.offset += done.len() as u64;
-            changed |= !done.is_empty();
+        changed |= read(file, &mut self.offset, &mut self.log);
+        self.list_subagents();
+        for (path, offset) in &mut self.subagents {
+            changed |= read(path, offset, &mut self.log);
         }
         changed.then(|| self.log.usage())
+    }
+
+    /// Follows the `agent-*.jsonl` files that turned up in `<session>/subagents/`.
+    fn list_subagents(&mut self) {
+        let Some(dir) = self
+            .file
+            .as_ref()
+            .map(|f| f.with_extension("").join("subagents"))
+        else {
+            return;
+        };
+        let Some(mtime) = modified(&dir) else {
+            return;
+        };
+        if self.subagents_listed.replace(mtime) == Some(mtime) {
+            return;
+        }
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("agent-")
+                && name.ends_with(".jsonl")
+                && !self.subagents.iter().any(|(p, _)| *p == path)
+            {
+                self.subagents.push((path, 0));
+            }
+        }
     }
 
     /// A log to switch to, if the session moved on to a new one.
@@ -391,6 +412,35 @@ fn is_rollout_of(path: &Path, cwd: &[PathBuf]) -> Option<bool> {
                 .as_str()
                 .is_some_and(|c| cwd.iter().any(|w| w == Path::new(c))),
     )
+}
+
+/// Feeds `log` the complete lines `path` gained past `offset`; whether there were any or it
+/// started over.
+fn read(path: &Path, offset: &mut u64, log: &mut Log) -> bool {
+    let mut rewound = false;
+    let read = (|| {
+        let mut f = File::open(path)?;
+        let len = f.metadata()?.len();
+        // Rewritten in place: read it again.
+        if len < *offset {
+            *offset = 0;
+            log.rewind();
+            rewound = true;
+        }
+        let mut buf = Vec::new();
+        f.seek(SeekFrom::Start(*offset))?;
+        f.take(len - *offset).read_to_end(&mut buf)?;
+        std::io::Result::Ok(buf)
+    })();
+    let Ok(buf) = read else {
+        return rewound;
+    };
+    let done = complete(&buf);
+    String::from_utf8_lossy(done)
+        .lines()
+        .for_each(|line| log.feed(line));
+    *offset += done.len() as u64;
+    rewound || !done.is_empty()
 }
 
 /// `buf` up to and including its last newline: a line still being written waits.
