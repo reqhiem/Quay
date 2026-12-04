@@ -68,7 +68,10 @@ pub fn dir() -> Option<PathBuf> {
 /// shortcut: a session Claude Code forks copies the requests it had; a pane keeps them in the
 /// first session, but a restart that resumes only the fork counts them again there. Dedupe by
 /// request id if that shows up in Quay's own logs.
-pub fn save(dir: &Path, panes: &[(Source, Vec<Request>)]) -> io::Result<()> {
+pub fn save<'a>(
+    dir: &Path,
+    panes: impl IntoIterator<Item = &'a (Source, Vec<Request>)>,
+) -> io::Result<()> {
     let _write = lock();
     let since = project::load_from(&dir.join(CLEARED));
     let mut months: BTreeMap<NaiveDate, Vec<Record>> = BTreeMap::new();

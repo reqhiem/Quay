@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
@@ -87,7 +87,7 @@ mod tabs;
 mod title_bar;
 
 use layout::Layout;
-use pane::Pane;
+use pane::{Pane, Unsaved, UsageWrite};
 pub(crate) use pane_view::agent_tile;
 pub(crate) use pane_view::{HEADER_HEIGHT, header_bar};
 use saved::{SavedLayout, SavedPane, SavedSet, SavedTab};
@@ -118,8 +118,9 @@ pub struct Workspace {
     quota_window: Option<AnyWindowHandle>,
     /// The last tab drag's ghost; see [`Workspace::dragged`].
     dragging: Option<WeakEntity<title_bar::TabGhost>>,
-    /// Each pane's requests as last read, until written to the usage history.
-    unsaved: HashMap<PaneId, (history::Source, Vec<Request>)>,
+    /// Each pane's requests as last read, until sent to `usage_writer`.
+    unsaved: Unsaved,
+    usage_writer: mpsc::Sender<UsageWrite>,
     _usage: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -182,7 +183,9 @@ impl Workspace {
         });
         let quit = cx.on_app_quit(|this, cx| {
             this.save_tabs(cx);
-            this.save_usage();
+            let (done, written) = mpsc::channel();
+            this.save_usage(Some(done));
+            written.recv().ok();
             async {}
         });
         let mut this = Self {
@@ -204,7 +207,8 @@ impl Workspace {
             quota: cx.new(QuotaSummary::new),
             quota_window: None,
             dragging: None,
-            unsaved: HashMap::new(),
+            unsaved: Unsaved::new(),
+            usage_writer: pane::usage_writer(),
             _usage: Self::watch_usage(cx),
             _subscriptions: vec![
                 refresh, select, sleep, disconnect, open, diff, file_op, quit, answered,

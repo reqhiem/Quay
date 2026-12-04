@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::*;
 use crate::agent::Session;
 
@@ -232,7 +234,7 @@ impl Workspace {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let Ok(trackers) = this.update(cx, |this, _| {
                     if written.elapsed() >= Duration::from_secs(30) {
-                        this.save_usage();
+                        this.save_usage(None);
                         written = Instant::now();
                     }
                     this.all_tabs()
@@ -288,17 +290,10 @@ impl Workspace {
         })
     }
 
-    /// Writes the usage read since the last write.
-    pub(super) fn save_usage(&mut self) {
-        if self.unsaved.is_empty() {
-            return;
-        }
-        let panes: Vec<_> = self.unsaved.drain().map(|(_, pane)| pane).collect();
-        if let Some(dir) = history::dir()
-            && let Err(err) = history::save(&dir, &panes)
-        {
-            eprintln!("quay: can't save usage: {err}");
-        }
+    /// Sends the usage read since the last write to the writer; `done` hears once it's written.
+    pub(super) fn save_usage(&mut self, done: Option<mpsc::Sender<()>>) {
+        let unsaved = std::mem::take(&mut self.unsaved);
+        self.usage_writer.send((unsaved, done)).ok();
     }
 
     /// An agent the user ended becomes a shell in the same place; anything else keeps the
@@ -338,7 +333,7 @@ impl Workspace {
             // Splits are always shells, so the agent that named the tab is gone.
             tab.agent = Agent::Shell;
         }
-        self.save_usage();
+        self.save_usage(None);
         // The new terminal takes focus itself; give it back unless the agent had it.
         if !had_focus {
             match focused {
@@ -361,7 +356,7 @@ impl Workspace {
         else {
             return;
         };
-        self.save_usage();
+        self.save_usage(None);
         let saved = old.tmux.is_some().then(|| old.saved());
         let pane = self.new_pane(id, old.launch, saved, window, cx);
         if let Some(tab) = self.active_tab_mut().and_then(Tab::panes_mut) {
@@ -479,6 +474,43 @@ impl Workspace {
     }
 }
 
+/// Each pane's requests to write; a newer read of a pane replaces the older.
+pub(super) type Unsaved = HashMap<PaneId, (history::Source, Vec<Request>)>;
+
+/// Requests to write, and who waits for them.
+pub(super) type UsageWrite = (Unsaved, Option<mpsc::Sender<()>>);
+
+/// Writes the usage history in the order sent, on a thread of its own: writes never hold up
+/// the main thread, never land out of order, and quit can wait for them.
+pub(super) fn usage_writer() -> mpsc::Sender<UsageWrite> {
+    let (writer, writes) = mpsc::channel::<UsageWrite>();
+    std::thread::spawn(move || {
+        let Some(dir) = history::dir() else {
+            return;
+        };
+        let mut batch = Unsaved::new();
+        for (unsaved, done) in writes {
+            batch.extend(unsaved);
+            write_usage(&dir, &mut batch);
+            if let Some(done) = done {
+                done.send(()).ok();
+            }
+        }
+    });
+    writer
+}
+
+/// Writes `batch` to `dir` and empties it; a failed write keeps it for the next.
+fn write_usage(dir: &Path, batch: &mut Unsaved) {
+    if batch.is_empty() {
+        return;
+    }
+    match history::save(dir, batch.values()) {
+        Ok(()) => batch.clear(),
+        Err(err) => eprintln!("quay: can't save usage: {err}"),
+    }
+}
+
 /// Where `launch` runs, for the usage history; `lead` is the session its tracker follows.
 fn usage_source(
     launch: &Launch,
@@ -517,7 +549,13 @@ fn shell_launch(launch: &Launch) -> Launch {
 #[cfg(test)]
 mod tests {
     // Not a glob: gpui_kit's `test` macro would shadow the std one.
-    use super::{Agent, Host, Launch, Location, ends_as_shell, shell_launch};
+    use chrono::NaiveDate;
+
+    use super::{
+        Agent, Host, Launch, Location, Request, Unsaved, ends_as_shell, history, shell_launch,
+        write_usage,
+    };
+    use crate::usage::Tokens;
 
     fn agent_at(host: Host) -> Launch {
         Launch {
@@ -573,5 +611,40 @@ mod tests {
     #[test]
     fn ends_as_shell_should_never_respawn_a_shell() {
         assert!(!ends_as_shell(Agent::Shell, Some(0)));
+    }
+
+    #[test]
+    fn a_failed_usage_write_should_be_retried_with_the_newest_read() {
+        let read = |input| {
+            let source = history::Source {
+                agent: Agent::Codex,
+                host: Host::Local,
+                project: "Quay".into(),
+                worktree: "/repo/wt".into(),
+                team: None,
+            };
+            let request = Request {
+                session: "s".into(),
+                model: "gpt-6.1-sol".into(),
+                at: "2026-12-03T10:00:00Z".into(),
+                tokens: Tokens {
+                    input,
+                    ..Tokens::default()
+                },
+            };
+            (source, vec![request])
+        };
+        let dir = std::env::temp_dir().join(format!("quay-usage-retry-{}", std::process::id()));
+        std::fs::write(&dir, "").unwrap();
+        let mut batch = Unsaved::from([(0, read(1))]);
+        write_usage(&dir, &mut batch);
+        assert_eq!(batch.len(), 1);
+        std::fs::remove_file(&dir).unwrap();
+        batch.extend([(0, read(2))]);
+        write_usage(&dir, &mut batch);
+        let records = history::load(&dir, NaiveDate::MIN..=NaiveDate::MAX);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(batch.is_empty());
+        assert_eq!(records[0].days[0].tokens.input, 2);
     }
 }
