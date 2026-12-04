@@ -631,6 +631,7 @@ mod log;
 use log::{Claude, Codex, Log};
 pub mod history;
 pub mod price;
+pub mod stats;
 
 #[cfg(test)]
 mod tests;
