@@ -37,6 +37,8 @@ enum By {
 pub(super) struct UsageStats {
     /// The whole history; `None` until first read.
     records: Option<Vec<Record>>,
+    /// Bumped by Clear, so a read that started before it can't bring the history back.
+    generation: u64,
     /// The sections list, which takes focus once Clear removes the button that had it.
     nav: FocusHandle,
     today: NaiveDate,
@@ -70,6 +72,7 @@ impl UsageStats {
         ];
         Self {
             records: None,
+            generation: 0,
             nav,
             today: Local::now().date_naive(),
             range: Range::Month,
@@ -91,6 +94,9 @@ impl UsageStats {
         cx.spawn(async move |this, cx| {
             let mut seen = None;
             loop {
+                let Ok(generation) = this.read_with(cx, |this, _| this.generation) else {
+                    break;
+                };
                 let (key, records) = cx
                     .background_spawn(async move {
                         let dir = history::dir();
@@ -106,16 +112,17 @@ impl UsageStats {
                         (key, records)
                     })
                     .await;
-                seen = Some(key);
-                let alive = this.update(cx, |this, cx| {
-                    if let Some(records) = records {
+                let Ok(fresh) = this.update(cx, |this, cx| {
+                    let fresh = this.generation == generation;
+                    if fresh && let Some(records) = records {
                         this.today = key.1;
                         this.set_records(records, cx);
                     }
-                });
-                if alive.is_err() {
+                    fresh
+                }) else {
                     break;
-                }
+                };
+                seen = fresh.then_some(key);
                 cx.background_executor().timer(Duration::from_secs(2)).await;
             }
         })
@@ -207,6 +214,7 @@ impl UsageStats {
                 .await;
             this.update_in(cx, |this, window, cx| match cleared {
                 Ok(()) => {
+                    this.generation += 1;
                     this.set_records(Vec::new(), cx);
                     window.focus(&this.nav, cx);
                 }
