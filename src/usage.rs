@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::Agent;
@@ -36,7 +37,8 @@ pub struct Request {
     pub tokens: Tokens,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tokens {
     /// Input neither read from nor written to the cache.
     pub input: u64,
@@ -227,6 +229,13 @@ impl Tracker {
             changed |= read(path, offset, &mut self.log, false);
         }
         changed.then(|| self.log.usage())
+    }
+
+    /// Reads what the agent logged since the last call, and gives all its usage even when that
+    /// changed nothing.
+    pub fn usage(&mut self) -> Usage {
+        self.refresh();
+        self.log.usage()
     }
 
     /// Follows the logs whose first user row names the lead's team, in its folder and in its
@@ -605,6 +614,7 @@ fn complete(buf: &[u8]) -> &[u8] {
 }
 mod log;
 use log::{Claude, Codex, Log};
+pub mod history;
 pub mod price;
 
 #[cfg(test)]

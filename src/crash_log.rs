@@ -18,7 +18,7 @@ const MAX_LEN: u64 = 1 << 20;
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// `$XDG_STATE_HOME/quay`, defaulting to `~/.local/state/quay`; relative or empty values are ignored.
-fn state_dir(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+pub(crate) fn state_dir(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     let absolute = |dir: &OsString| Path::new(dir).is_absolute();
     let state = xdg.filter(absolute).map(PathBuf::from).or_else(|| {
         home.filter(absolute)

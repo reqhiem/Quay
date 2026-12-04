@@ -5843,6 +5843,7 @@ dependencies = [
  "alacritty_terminal",
  "ashpd",
  "async-channel",
+ "chrono",
  "futures-util",
  "gpui-kit",
  "hayro",

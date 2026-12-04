@@ -1,8 +1,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -32,7 +32,7 @@ use crate::quota::QuotaSummary;
 use crate::sidebar::{Disconnect, ProjectsSidebar, SleepFolder, WorktreeSelected, WorktreeStatus};
 use crate::teams::{self, Status, TeamsView};
 use crate::terminal::{TerminalEvent, TerminalView};
-use crate::usage::{self, Tracker, Usage};
+use crate::usage::{self, Request, Tracker, Usage, history};
 
 actions!(
     workspace,
@@ -87,7 +87,7 @@ mod tabs;
 mod title_bar;
 
 use layout::Layout;
-use pane::Pane;
+use pane::{Pane, Unsaved, UsageWrite};
 pub(crate) use pane_view::agent_tile;
 pub(crate) use pane_view::{HEADER_HEIGHT, header_bar};
 use saved::{SavedLayout, SavedPane, SavedSet, SavedTab};
@@ -118,6 +118,9 @@ pub struct Workspace {
     quota_window: Option<AnyWindowHandle>,
     /// The last tab drag's ghost; see [`Workspace::dragged`].
     dragging: Option<WeakEntity<title_bar::TabGhost>>,
+    /// Each pane's requests as last read, until sent to `usage_writer`.
+    unsaved: Unsaved,
+    usage_writer: mpsc::Sender<UsageWrite>,
     _usage: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -180,6 +183,14 @@ impl Workspace {
         });
         let quit = cx.on_app_quit(|this, cx| {
             this.save_tabs(cx);
+            let live = this
+                .all_tabs()
+                .filter_map(Tab::panes)
+                .flat_map(|tab| &tab.panes);
+            let leaving = this.leaving(live, cx);
+            let (done, written) = mpsc::channel();
+            this.save_usage(leaving, Some(done));
+            written.recv_timeout(Duration::from_secs(5)).ok();
             async {}
         });
         let mut this = Self {
@@ -201,6 +212,8 @@ impl Workspace {
             quota: cx.new(QuotaSummary::new),
             quota_window: None,
             dragging: None,
+            unsaved: Unsaved::new(),
+            usage_writer: pane::usage_writer(),
             _usage: Self::watch_usage(cx),
             _subscriptions: vec![
                 refresh, select, sleep, disconnect, open, diff, file_op, quit, answered,

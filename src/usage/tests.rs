@@ -46,6 +46,30 @@ fn claude_should_keep_each_kind_and_the_1h_cache_write() {
     );
 }
 
+#[test]
+fn claude_should_keep_a_copied_request_in_its_first_session() {
+    let mut log = Log::Claude(Claude::default());
+    let row = |session: &str, at: &str, output: u64| {
+        format!(
+            r#"{{"type":"assistant","sessionId":"{session}","timestamp":"{at}","requestId":"r","message":{{"model":"claude-opus-5-5","usage":{{"input_tokens":1,"output_tokens":{output}}}}}}}"#
+        )
+    };
+    let rows = [
+        row("a", "2026-12-03T10:00:00Z", 1),
+        row("a", "2026-12-03T10:00:01Z", 2),
+        row("b", "2026-12-03T11:00:00Z", 3),
+    ];
+    let request = &feed(&mut log, &rows).requests[0];
+    assert_eq!(
+        (
+            request.session.as_str(),
+            request.at.as_str(),
+            request.tokens.output
+        ),
+        ("a", "2026-12-03T10:00:00Z", 3)
+    );
+}
+
 /// A team lead's tracker, following `file`.
 fn claude_tracker(file: PathBuf) -> Tracker {
     Tracker {
