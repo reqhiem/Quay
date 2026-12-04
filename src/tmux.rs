@@ -248,6 +248,10 @@ impl Shared {
                 Some(Event::Output(pane, bytes)) => self.output(pane, &bytes),
                 Some(Event::LayoutChange(layout)) => self.layout(layout),
                 Some(Event::Pause(pane)) => self.paused(pane),
+                Some(Event::Begin) => {
+                    let ask = self.commands.lock().asked.front().copied();
+                    parser.screen = matches!(ask, Some(Ask::Capture(_) | Ask::Recover(_)));
+                }
                 Some(Event::Continue(pane)) => {
                     if let Some(pane) = self.state.lock().panes.get_mut(&pane) {
                         pane.paused = false;

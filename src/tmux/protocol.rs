@@ -9,6 +9,8 @@ pub enum Event {
     /// tmux stopped sending a pane's output; what the pane writes meanwhile is dropped.
     Pause(PaneId),
     Continue(PaneId),
+    /// This client's command began replying.
+    Begin,
     /// `ours` when this client sent the command.
     Reply {
         ours: bool,
@@ -24,16 +26,20 @@ pub enum Event {
 pub struct Parser {
     /// The open reply: its `%begin` arguments, whether it is ours, and its lines so far.
     reply: Option<(Vec<u8>, bool, Vec<Vec<u8>>)>,
+    /// The open reply is captured screen text, in which no line is a notification.
+    pub screen: bool,
 }
 
 impl Parser {
     pub fn line(&mut self, line: &[u8]) -> Option<Event> {
         // `refresh-client -A` reports these inside its own reply.
-        if let Some(rest) = line.strip_prefix(b"%pause ") {
-            return Some(Event::Pause(pane_id(rest)?.0));
-        }
-        if let Some(rest) = line.strip_prefix(b"%continue ") {
-            return Some(Event::Continue(pane_id(rest)?.0));
+        if !self.screen {
+            if let Some(rest) = line.strip_prefix(b"%pause ") {
+                return Some(Event::Pause(pane_id(rest)?.0));
+            }
+            if let Some(rest) = line.strip_prefix(b"%continue ") {
+                return Some(Event::Continue(pane_id(rest)?.0));
+            }
         }
         if let Some((args, _, lines)) = &mut self.reply {
             // Only the %end or %error repeating %begin's arguments closes it, so captured screen
@@ -47,6 +53,7 @@ impl Parser {
                 && rest == args.as_slice()
             {
                 let (_, ours, lines) = self.reply.take()?;
+                self.screen = false;
                 return Some(Event::Reply { ours, ok, lines });
             }
             lines.push(line.to_vec());
@@ -57,7 +64,7 @@ impl Parser {
             let flags = args.rsplit(|&b| b == b' ').next().and_then(number);
             let ours = flags.is_some_and(|(flags, _)| flags & 1 == 1);
             self.reply = Some((args.to_vec(), ours, Vec::new()));
-            return None;
+            return ours.then_some(Event::Begin);
         }
         if let Some(rest) = line.strip_prefix(b"%output ") {
             let (pane, data) = pane_id(rest)?;
