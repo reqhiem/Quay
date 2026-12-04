@@ -3,7 +3,7 @@
 //! Unknown commands are ignored.
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -66,17 +66,30 @@ pub fn socket_path() -> PathBuf {
 /// Becomes the primary by returning the listener, or sends `line` to the running primary
 /// and returns `None`. A socket nobody listens on is left over from a crash and is replaced.
 pub fn claim(path: &Path, line: &str) -> io::Result<Option<UnixListener>> {
+    let uid = rustix::process::getuid().as_raw();
+    let foreign =
+        |path: &Path| io::Error::other(format!("{} belongs to another user", path.display()));
+    // Two starts after a crash would each replace the stale socket, the second the first's.
+    let lock_path = path.with_extension("lock");
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&lock_path)?;
+    if lock.metadata()?.uid() != uid {
+        return Err(foreign(&lock_path));
+    }
+    lock.lock()?;
     match UnixListener::bind(path) {
         Ok(listener) => return Ok(Some(listener)),
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
         Err(e) => return Err(e),
     }
     // In a shared /tmp another user may have bound it first, to be sent our activation token.
-    if std::fs::symlink_metadata(path)?.uid() != rustix::process::getuid().as_raw() {
-        return Err(io::Error::other(format!(
-            "{} belongs to another user",
-            path.display()
-        )));
+    if std::fs::symlink_metadata(path)?.uid() != uid {
+        return Err(foreign(path));
     }
     match UnixStream::connect(path) {
         Ok(mut stream) => {
@@ -139,6 +152,26 @@ mod tests {
         });
         assert!(replaced);
         std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    #[test]
+    fn racing_starts_after_a_crash_make_one_primary() {
+        let path = socket("race");
+        drop(UnixListener::bind(&path).unwrap());
+        let starts: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || claim(&path, "focus\n"))
+            })
+            .collect();
+        let claims: Vec<_> = starts
+            .into_iter()
+            .map(|start| start.join().unwrap().unwrap())
+            .collect();
+        assert!(claims.iter().filter(|claim| claim.is_some()).count() <= 1);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(path.with_extension("lock"));
     }
 
     #[test]
@@ -158,6 +191,7 @@ mod tests {
             })
         ));
         std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(path.with_extension("lock"));
     }
 
     #[test]
