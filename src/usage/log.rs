@@ -58,7 +58,8 @@ impl Log {
 #[derive(Default)]
 pub(super) struct Claude {
     /// Where each request is in `requests`. A request logs a row per content block, each with
-    /// its usage; the last row wins. Kept across sessions, so a resumed one isn't counted twice.
+    /// its usage; the last row's tokens win. Kept across sessions, so a resumed one isn't counted
+    /// twice.
     ids: HashMap<String, usize>,
     requests: Vec<Request>,
     /// The last main-thread call's prompt size, and its model.
@@ -112,7 +113,10 @@ impl Claude {
         if i == next {
             self.requests.push(request);
         } else {
-            self.requests[i] = request;
+            // A forked session's copy of a request stays in the session that first logged it.
+            let first = &mut self.requests[i];
+            first.model = request.model;
+            first.tokens = request.tokens;
         }
     }
 }
