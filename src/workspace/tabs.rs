@@ -123,6 +123,30 @@ pub(super) enum Place {
 }
 
 impl TabSet {
+    fn saved(&self, worktree: &Location, cx: &App) -> SavedSet {
+        let kept = |tab: &&Tab| !matches!(tab, Tab::Diff(_));
+        SavedSet {
+            worktree: worktree.clone(),
+            // Diff tabs aren't kept, so the active one counts only the tabs that are.
+            active: self.tabs[..self.active.min(self.tabs.len())]
+                .iter()
+                .filter(kept)
+                .count()
+                .min(self.tabs.iter().filter(kept).count().saturating_sub(1)),
+            tabs: self
+                .tabs
+                .iter()
+                .filter_map(|tab| match tab {
+                    Tab::Panes(tab) => Some(tab.saved(cx)),
+                    Tab::File(tab) => Some(SavedTab::File {
+                        file: tab.view.read(cx).file().clone(),
+                    }),
+                    Tab::Diff(_) => None,
+                })
+                .collect(),
+        }
+    }
+
     pub(super) fn active(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
@@ -799,32 +823,7 @@ impl Workspace {
         let live = self
             .sets
             .iter()
-            .map(|(key, set)| SavedSet {
-                worktree: key.clone(),
-                // Diff tabs aren't kept, so the active one counts only the tabs that are.
-                active: set.tabs[..set.active.min(set.tabs.len())]
-                    .iter()
-                    .filter(|tab| !matches!(tab, Tab::Diff(_)))
-                    .count()
-                    .min(
-                        set.tabs
-                            .iter()
-                            .filter(|tab| !matches!(tab, Tab::Diff(_)))
-                            .count()
-                            .saturating_sub(1),
-                    ),
-                tabs: set
-                    .tabs
-                    .iter()
-                    .filter_map(|tab| match tab {
-                        Tab::Panes(tab) => Some(tab.saved(cx)),
-                        Tab::File(tab) => Some(SavedTab::File {
-                            file: tab.view.read(cx).file().clone(),
-                        }),
-                        Tab::Diff(_) => None,
-                    })
-                    .collect(),
-            })
+            .map(|(key, set)| set.saved(key, cx))
             .collect();
         let sets = saved::merge(live, self.pending.values());
         if sets != self.written {

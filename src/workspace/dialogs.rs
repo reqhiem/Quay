@@ -82,39 +82,11 @@ impl Workspace {
     /// Save all and Discard buttons close the window themselves.
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_tabs(cx);
-        let dirty: Vec<_> = self
-            .all_tabs()
-            .filter_map(|tab| match tab {
-                Tab::File(tab) if tab.view.read(cx).is_dirty() => Some(tab.view.clone()),
-                _ => None,
-            })
-            .collect();
+        let dirty = dirty(self.all_tabs(), cx);
         if dirty.is_empty() {
             return true;
         }
-        let mut lines: Vec<SharedString> = dirty
-            .iter()
-            .map(|view| view.read(cx).relative_path().into())
-            .collect();
-        let title = match dirty.as_slice() {
-            [view] => format!("Save changes to \"{}\"?", view.read(cx).name()),
-            views => format!("Save changes to {} files?", views.len()),
-        };
-        lines.push("Your changes will be lost if you don't save them.".into());
-        let discard = Rc::new(|window: &mut Window, _: &mut App| window.remove_window());
-        let save_all = Rc::new(move |window: &mut Window, cx: &mut App| {
-            for view in &dirty {
-                if let Err(e) = view.update(cx, |view, cx| view.write(false, cx)) {
-                    // Keep the window, and the files' changes, when one couldn't be written.
-                    let name = view.read(cx).relative_path();
-                    let message = format!("Couldn't save {name}: {e}");
-                    return window.push_notification(Notification::error(message), cx);
-                }
-            }
-            window.remove_window()
-        });
-        let choices: Vec<Choice> = vec![("Discard", true, discard), ("Save all", false, save_all)];
-        confirm(window, cx, title.into(), lines, choices);
+        save_all_then(dirty, window, cx, |window, _| window.remove_window());
         false
     }
 
@@ -178,4 +150,46 @@ impl Workspace {
                 )
         });
     }
+}
+
+/// The file tabs among `tabs` with unsaved changes.
+pub(super) fn dirty<'a>(tabs: impl Iterator<Item = &'a Tab>, cx: &App) -> Vec<Entity<FileView>> {
+    tabs.filter_map(|tab| match tab {
+        Tab::File(tab) if tab.view.read(cx).is_dirty() => Some(tab.view.clone()),
+        _ => None,
+    })
+    .collect()
+}
+
+/// Asks to save `dirty` before `then` runs, which Discard runs without saving. A file that can't
+/// be written keeps its changes, and `then` doesn't run.
+pub(super) fn save_all_then(
+    dirty: Vec<Entity<FileView>>,
+    window: &mut Window,
+    cx: &mut App,
+    then: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let then = Rc::new(then);
+    let mut lines: Vec<SharedString> = dirty
+        .iter()
+        .map(|view| view.read(cx).relative_path().into())
+        .collect();
+    let title = match dirty.as_slice() {
+        [view] => format!("Save changes to \"{}\"?", view.read(cx).name()),
+        views => format!("Save changes to {} files?", views.len()),
+    };
+    lines.push("Your changes will be lost if you don't save them.".into());
+    let discard = Rc::clone(&then);
+    let save_all = Rc::new(move |window: &mut Window, cx: &mut App| {
+        for view in &dirty {
+            if let Err(e) = view.update(cx, |view, cx| view.write(false, cx)) {
+                let name = view.read(cx).relative_path();
+                let message = format!("Couldn't save {name}: {e}");
+                return window.push_notification(Notification::error(message), cx);
+            }
+        }
+        then(window, cx)
+    });
+    let choices: Vec<Choice> = vec![("Discard", true, discard), ("Save all", false, save_all)];
+    confirm(window, cx, title.into(), lines, choices);
 }
