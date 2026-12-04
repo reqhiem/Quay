@@ -592,7 +592,11 @@ fn usage_tooltip(summary: &UsageSummary, cx: &App) -> impl IntoElement + use<> {
         }
     };
     v_flex()
-        .w(rems(if summary.shown { 13. } else { 9. }))
+        .w(rems(if summary.shown || !summary.unpriced.is_empty() {
+            13.
+        } else {
+            9.
+        }))
         .gap_1()
         .text_xs()
         .line_height(rems(1.))
