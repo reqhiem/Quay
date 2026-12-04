@@ -7,7 +7,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
@@ -212,7 +212,7 @@ impl Tracker {
     /// Follows the `agent-*.jsonl` files that turned up under `<session>/subagents/`, at any
     /// depth: workflows' agents log in `workflows/wf_<id>/`.
     fn list_subagents(&mut self) {
-        let Some(file) = &self.file else {
+        let (Some(file), Log::Claude(_)) = (&self.file, &self.log) else {
             return;
         };
         if !self.subagent_dirs.is_empty()
@@ -224,12 +224,22 @@ impl Tracker {
             return;
         }
         self.subagent_dirs.clear();
+        let now = SystemTime::now();
+        let mut settled = true;
         let mut dirs = vec![file.with_extension("").join("subagents")];
         while let Some(dir) = dirs.pop() {
             let Some(mtime) = modified(&dir) else {
                 continue;
             };
-            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                settled = false;
+                continue;
+            };
+            // A file created in the same timestamp tick as `mtime` leaves it unchanged.
+            settled &= now
+                .duration_since(mtime)
+                .is_ok_and(|age| age >= Duration::from_secs(2));
+            for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
@@ -243,6 +253,9 @@ impl Tracker {
                 }
             }
             self.subagent_dirs.push((dir, mtime));
+        }
+        if !settled {
+            self.subagent_dirs.clear();
         }
     }
 
@@ -426,6 +439,9 @@ fn is_rollout_of(path: &Path, cwd: &[PathBuf]) -> Option<bool> {
 /// Feeds `log` the complete lines `path` gained past `offset`; whether there were any or it
 /// started over.
 fn read(path: &Path, offset: &mut u64, log: &mut Log) -> bool {
+    if fs::metadata(path).is_ok_and(|m| m.len() == *offset) {
+        return false;
+    }
     let mut rewound = false;
     let read = (|| {
         let mut f = File::open(path)?;

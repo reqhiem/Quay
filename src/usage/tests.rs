@@ -153,6 +153,31 @@ fn refresh_should_follow_workflow_agents() {
 }
 
 #[test]
+fn refresh_should_list_a_fresh_folder_again_though_its_mtime_holds() {
+    let dir = std::env::temp_dir().join(format!("quay-usage-{}", session_id()));
+    let id = session_id();
+    let subagents = dir.join(&id).join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    let main = dir.join(format!("{id}.jsonl"));
+    fs::write(&main, claude_row("main", 99_000, 1) + "\n").unwrap();
+    fs::write(subagents.join("agent-a.jsonl"), side("a", 10)).unwrap();
+    let mut tracker = claude_tracker(main);
+    let first = tracker.refresh().map(|usage| usage.tokens);
+    let listed = fs::metadata(&subagents).unwrap().modified().unwrap();
+    fs::write(subagents.join("agent-b.jsonl"), side("b", 20)).unwrap();
+    File::open(&subagents)
+        .unwrap()
+        .set_modified(listed)
+        .unwrap();
+    let added = tracker.refresh().map(|usage| usage.tokens);
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(
+        (first, added),
+        (Some(100_001 + 1_011), Some(100_001 + 1_011 + 1_021))
+    );
+}
+
+#[test]
 fn claude_context_should_be_the_last_prompt_over_the_window() {
     let mut log = Log::Claude(Claude::default());
     let usage = feed(
