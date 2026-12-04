@@ -22,7 +22,30 @@ fn claude_should_count_each_request_once() {
         claude_row("req_2", 20, 9),
     ];
     let usage = feed(&mut log, &rows);
-    assert_eq!((usage.tokens, usage.requests.len()), (1015 + 1029, 2));
+    assert_eq!(
+        (usage.total.tokens.total(), usage.requests.len()),
+        (1015 + 1029, 2)
+    );
+}
+
+#[test]
+fn usage_should_list_named_models_without_a_price_and_skip_empty_requests() {
+    let row = |request: &str, model: &str, input: u64| {
+        format!(
+            r#"{{"type":"assistant","isSidechain":false,"requestId":"{request}","message":{{"model":"{model}","usage":{{"input_tokens":{input},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}}}}"#
+        )
+    };
+    let mut log = Log::Claude(Claude::default());
+    let rows = [
+        row("a", "claude-opus-5-5", 10),
+        row("b", "mystery", 10),
+        row("c", "mystery", 10),
+        row("d", "empty", 0),
+        row("e", " ", 10),
+    ];
+    let usage = feed(&mut log, &rows);
+    assert_eq!(usage.unpriced, ["mystery"]);
+    assert_eq!(usage.total.cost.to_string(), "~<$0.01");
 }
 
 #[test]
@@ -96,7 +119,7 @@ fn refresh_should_return_none_while_no_new_row_is_complete() {
     let mut tracker = claude_tracker(path.clone());
     let mut refresh = |body: String| {
         fs::write(&path, body).unwrap();
-        tracker.refresh().map(|usage| usage.tokens)
+        tracker.refresh().map(|usage| usage.total.tokens.total())
     };
     let a = claude_row("a", 10, 5) + "\n";
     let b = claude_row("b", 20, 5) + "\n";
@@ -166,17 +189,17 @@ fn refresh_should_count_teammates_of_the_leads_and_worktree_folders_only() {
     fs::create_dir_all(&worktree).unwrap();
     let two = worktree.join(format!("{two}.jsonl"));
     fs::write(&two, &setting).unwrap();
-    let unjudged = tracker.refresh().map(|usage| usage.tokens);
+    let unjudged = tracker.refresh().map(|usage| usage.total.tokens.total());
     fs::write(
         &two,
         setting + &user_row(&team) + &claude_row("two", 50, 1) + "\n",
     )
     .unwrap();
-    let joined = tracker.refresh().map(|usage| usage.tokens);
+    let joined = tracker.refresh().map(|usage| usage.total.tokens.total());
     fs::remove_dir_all(projects).unwrap();
     let first_tokens = 100_001 + 1_011 + 1_021;
     assert_eq!(
-        (first.tokens, first.context, unjudged, joined),
+        (first.total.tokens.total(), first.context, unjudged, joined),
         (first_tokens, Some(0.1), None, Some(first_tokens + 1_051))
     );
 }
@@ -200,10 +223,10 @@ fn refresh_should_check_an_unjudged_log_again_only_once_it_grows() {
     tracker.refresh();
     fs::remove_file(gone).unwrap();
     fs::write(&one, &user).unwrap();
-    let same_size = tracker.refresh().map(|usage| usage.tokens);
+    let same_size = tracker.refresh().map(|usage| usage.total.tokens.total());
     let pending = tracker.team.pending.len();
     fs::write(&one, user + &claude_row("one", 10, 1) + "\n").unwrap();
-    let grown = tracker.refresh().map(|usage| usage.tokens);
+    let grown = tracker.refresh().map(|usage| usage.total.tokens.total());
     fs::remove_dir_all(projects).unwrap();
     assert_eq!(
         (same_size, pending, grown),
@@ -228,20 +251,26 @@ fn refresh_should_count_subagents_once_and_pick_up_new_ones() {
     fs::write(subagents.join("agent-a.meta.json"), "{}\n").unwrap();
     let mut tracker = claude_tracker(main);
     let first = tracker.refresh().unwrap();
-    let idle = tracker.refresh().map(|usage| usage.tokens);
+    let idle = tracker.refresh().map(|usage| usage.total.tokens.total());
     fs::write(
         &agent_a,
         side("both", 10) + &side("a", 20) + &side("a2", 30),
     )
     .unwrap();
-    let grown = tracker.refresh().map(|usage| usage.tokens);
+    let grown = tracker.refresh().map(|usage| usage.total.tokens.total());
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(subagents.join("agent-b.jsonl"), side("b", 40)).unwrap();
-    let added = tracker.refresh().map(|usage| usage.tokens);
+    let added = tracker.refresh().map(|usage| usage.total.tokens.total());
     fs::remove_dir_all(dir).unwrap();
     let first_tokens = 100_001 + 1_011 + 1_021;
     assert_eq!(
-        (first.tokens, first.context, idle, grown, added),
+        (
+            first.total.tokens.total(),
+            first.context,
+            idle,
+            grown,
+            added
+        ),
         (
             first_tokens,
             Some(0.1),
@@ -264,10 +293,10 @@ fn refresh_should_follow_workflow_agents() {
     fs::write(workflow.join("agent-w1.meta.json"), "{}\n").unwrap();
     fs::write(workflow.join("journal.jsonl"), side("journal", 50)).unwrap();
     let mut tracker = claude_tracker(main);
-    let first = tracker.refresh().map(|usage| usage.tokens);
+    let first = tracker.refresh().map(|usage| usage.total.tokens.total());
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(workflow.join("agent-w2.jsonl"), side("w2", 20)).unwrap();
-    let added = tracker.refresh().map(|usage| usage.tokens);
+    let added = tracker.refresh().map(|usage| usage.total.tokens.total());
     fs::remove_dir_all(dir).unwrap();
     assert_eq!(
         (first, added),
@@ -285,14 +314,14 @@ fn refresh_should_list_a_fresh_folder_again_though_its_mtime_holds() {
     fs::write(&main, claude_row("main", 99_000, 1) + "\n").unwrap();
     fs::write(subagents.join("agent-a.jsonl"), side("a", 10)).unwrap();
     let mut tracker = claude_tracker(main);
-    let first = tracker.refresh().map(|usage| usage.tokens);
+    let first = tracker.refresh().map(|usage| usage.total.tokens.total());
     let listed = fs::metadata(&subagents).unwrap().modified().unwrap();
     fs::write(subagents.join("agent-b.jsonl"), side("b", 20)).unwrap();
     File::open(&subagents)
         .unwrap()
         .set_modified(listed)
         .unwrap();
-    let added = tracker.refresh().map(|usage| usage.tokens);
+    let added = tracker.refresh().map(|usage| usage.total.tokens.total());
     fs::remove_dir_all(dir).unwrap();
     assert_eq!(
         (first, added),
@@ -323,7 +352,7 @@ fn claude_should_skip_sidechains_for_context_and_other_rows() {
     ];
     let usage = feed(&mut log, &rows);
     assert_eq!(usage.context, Some(0.1));
-    assert_eq!(usage.tokens, 100_001 + 501_001);
+    assert_eq!(usage.total.tokens.total(), 100_001 + 501_001);
 }
 
 /// A request whose main model calls the advisor `advisors` times, each call followed by another
@@ -371,7 +400,7 @@ fn claude_should_count_each_advisor_call_once() {
     let mut log = Log::Claude(Claude::default());
     let usage = feed(&mut log, &[advisor_row(2), advisor_row(2)]);
     assert_eq!(
-        (usage.requests.len(), usage.tokens),
+        (usage.requests.len(), usage.total.tokens.total()),
         (3, 6 + 301_500 + 30 + 2 * 120_900)
     );
 }
@@ -437,7 +466,11 @@ fn codex_should_add_up_last_token_usage_and_skip_repeats() {
     ];
     let usage = feed(&mut log, &rows);
     assert_eq!(
-        (usage.tokens, usage.requests.len(), usage.context),
+        (
+            usage.total.tokens.total(),
+            usage.requests.len(),
+            usage.context
+        ),
         (50_500, 2, Some(0.25))
     );
 }
@@ -447,7 +480,13 @@ fn codex_should_add_up_earlier_sessions() {
     let mut log = Log::Codex(Codex::default());
     feed(&mut log, &[codex_count(300, 0, 100, 400)]);
     log.next_session();
-    assert_eq!(feed(&mut log, &[codex_count(300, 0, 100, 400)]).tokens, 800);
+    assert_eq!(
+        feed(&mut log, &[codex_count(300, 0, 100, 400)])
+            .total
+            .tokens
+            .total(),
+        800
+    );
 }
 
 #[test]
@@ -458,7 +497,7 @@ fn codex_should_count_a_rewritten_log_once() {
     let rows = [codex_count(500, 0, 100, 600)];
     feed(&mut log, &rows);
     log.rewind();
-    assert_eq!(feed(&mut log, &rows).tokens, 1_000);
+    assert_eq!(feed(&mut log, &rows).total.tokens.total(), 1_000);
 }
 
 #[test]
@@ -466,7 +505,10 @@ fn codex_should_count_events_without_totals() {
     let mut log = Log::Codex(Codex::default());
     let row =
         codex_count(300, 0, 100, 400).replace(r#""total_token_usage":{"total_tokens":400},"#, "");
-    assert_eq!(feed(&mut log, &[row.clone(), row]).tokens, 800);
+    assert_eq!(
+        feed(&mut log, &[row.clone(), row]).total.tokens.total(),
+        800
+    );
 }
 
 #[test]

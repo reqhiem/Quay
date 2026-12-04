@@ -13,9 +13,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{neighbour, row, segmented};
+use super::{neighbour, row, segmented, set};
 use crate::agent::Agent;
 use crate::editor::{Choice, confirm};
+use crate::settings::{Appearance, UsageLabel};
 use crate::usage as tokens;
 use crate::usage::history::{self, Record};
 use crate::usage::stats::{self, Range, Row, Session, Stats, Total};
@@ -49,22 +50,27 @@ pub(super) struct UsageStats {
     range_focus: FocusHandle,
     metric_focus: FocusHandle,
     by_focus: FocusHandle,
+    status_focus: FocusHandle,
     clear_focus: FocusHandle,
     scroll: ScrollHandle,
     _watch: Task<()>,
-    _reveal: [Subscription; 3],
+    _reveal: [Subscription; 4],
 }
 
 impl UsageStats {
     pub(super) fn new(nav: FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = |cx: &mut Context<Self>, ix| cx.focus_handle().tab_index(ix).tab_stop(true);
-        let (metric_focus, by_focus, clear_focus) = (focus(cx, 2), focus(cx, 3), focus(cx, 4));
+        let (metric_focus, by_focus) = (focus(cx, 2), focus(cx, 3));
+        let (status_focus, clear_focus) = (focus(cx, 4), focus(cx, 5));
         // Tab moves into the pane; scroll the control it lands on into view. Today has no chart.
         let chart = |this: &Self| usize::from(this.range != Range::Today);
         let _reveal = [
             cx.on_focus(&metric_focus, window, |this, _, cx| this.reveal(1, cx)),
             cx.on_focus(&by_focus, window, move |this, _, cx| {
                 this.reveal(1 + chart(this), cx)
+            }),
+            cx.on_focus(&status_focus, window, move |this, _, cx| {
+                this.reveal(4 + chart(this), cx)
             }),
             cx.on_focus(&clear_focus, window, move |this, _, cx| {
                 this.reveal(4 + chart(this), cx)
@@ -82,6 +88,7 @@ impl UsageStats {
             range_focus: focus(cx, 1),
             metric_focus,
             by_focus,
+            status_focus,
             clear_focus,
             scroll: ScrollHandle::new(),
             _watch: Self::watch(cx),
@@ -157,6 +164,14 @@ impl UsageStats {
         } else if self.by_focus.is_focused(window) {
             self.by = neighbour(&[By::Agent, By::Model, By::Project], self.by, forward);
             cx.notify();
+        } else if self.status_focus.is_focused(window) {
+            let current = *cx.global::<Appearance>();
+            let usage = neighbour(
+                &[UsageLabel::Tokens, UsageLabel::Cost],
+                current.usage,
+                forward,
+            );
+            set(Appearance { usage, ..current }, cx);
         }
     }
 
@@ -263,13 +278,13 @@ impl UsageStats {
     fn content(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let stats = &self.stats;
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
+        let (muted, border) = (theme.muted_foreground, theme.border);
         let this = cx.entity();
         let clear = Button::new("clear-history")
             .small()
             .label("Clear history…")
             .track_focus(&self.clear_focus)
-            .tab_index(4)
+            .tab_index(5)
             .on_click(move |_, window, cx| {
                 this.update(cx, |this, cx| this.confirm_clear(window, cx))
             });
@@ -300,9 +315,8 @@ impl UsageStats {
                 },
             ))
             .child(
-                v_flex()
-                    .gap_3()
-                    .child(div().text_sm().font_medium().child("Settings"))
+                self.settings(window, cx)
+                    .child(div().h_px().bg(border))
                     .child(row(
                         "History",
                         &format!("Saved on this computer{}.", self.since()),
@@ -311,6 +325,33 @@ impl UsageStats {
                     )),
             )
             .vertical_scrollbar(&self.scroll)
+    }
+
+    fn settings(&self, window: &Window, cx: &App) -> Div {
+        let current = *cx.global::<Appearance>();
+        let ring = window.last_input_was_keyboard() && self.status_focus.is_focused(window);
+        let status = segmented(
+            "usage-label",
+            Some(&self.status_focus),
+            &[
+                (UsageLabel::Tokens, "Tokens", None),
+                (UsageLabel::Cost, "Cost", None),
+            ],
+            current.usage,
+            ring,
+            cx,
+            move |usage, cx| set(Appearance { usage, ..current }, cx),
+        )
+        .w(rems(8.));
+        v_flex()
+            .gap_3()
+            .child(div().text_sm().font_medium().child("Settings"))
+            .child(row(
+                "Status bar",
+                "What the usage label counts.",
+                status,
+                cx,
+            ))
     }
 
     fn totals(&self, cx: &App) -> impl IntoElement {
@@ -742,7 +783,7 @@ fn loading(cx: &App) -> impl IntoElement {
         .child(Skeleton::new().h_40().rounded_md())
 }
 
-fn empty(cx: &App) -> impl IntoElement {
+fn empty(settings: Div, cx: &App) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
     v_flex()
         .items_center()
@@ -755,6 +796,7 @@ fn empty(cx: &App) -> impl IntoElement {
             "Quay saves the tokens of Claude Code and Codex tabs as they run. Totals, a \
                      daily chart and recent sessions show up here.",
         ))
+        .child(settings.w_full().mt_4())
 }
 
 impl Render for UsageStats {
@@ -768,6 +810,7 @@ impl Render for UsageStats {
             (&self.range_focus, !empty_history),
             (&self.metric_focus, content && self.range != Range::Today),
             (&self.by_focus, content),
+            (&self.status_focus, self.records.is_some()),
             (&self.clear_focus, content),
         ];
         if shown
@@ -780,7 +823,9 @@ impl Render for UsageStats {
         }
         let body = match &self.records {
             None => loading(cx).into_any_element(),
-            Some(records) if records.is_empty() => empty(cx).into_any_element(),
+            Some(records) if records.is_empty() => {
+                empty(self.settings(window, cx), cx).into_any_element()
+            }
             Some(_) => self.content(window, cx).into_any_element(),
         };
         v_flex()

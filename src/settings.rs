@@ -12,11 +12,13 @@ use crate::project;
 const FILE: &str = "settings.json";
 const THEME: &str = "theme";
 const SIZE: &str = "interface_size";
+const USAGE: &str = "usage_label";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Appearance {
     pub mode: ThemeMode,
     pub size: InterfaceSize,
+    pub usage: UsageLabel,
 }
 
 impl Default for Appearance {
@@ -24,6 +26,7 @@ impl Default for Appearance {
         Self {
             mode: ThemeMode::Dark,
             size: InterfaceSize::Medium,
+            usage: UsageLabel::Tokens,
         }
     }
 }
@@ -60,6 +63,14 @@ impl InterfaceSize {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageLabel {
+    #[default]
+    Tokens,
+    Cost,
+}
+
 pub fn load() -> Appearance {
     project::config_file(FILE).map_or_else(Appearance::default, |file| load_from(&file))
 }
@@ -79,6 +90,7 @@ fn load_from(file: &Path) -> Appearance {
     Appearance {
         mode: field(&map, THEME).unwrap_or(default.mode),
         size: field(&map, SIZE).unwrap_or(default.size),
+        usage: field(&map, USAGE).unwrap_or(default.usage),
     }
 }
 
@@ -91,6 +103,7 @@ fn save_to(file: &Path, appearance: Appearance) -> io::Result<()> {
     let mut map: Map<String, Value> = project::load_from(file);
     map.insert(THEME.into(), serde_json::to_value(appearance.mode)?);
     map.insert(SIZE.into(), serde_json::to_value(appearance.size)?);
+    map.insert(USAGE.into(), serde_json::to_value(appearance.usage)?);
     project::save_to(file, &map)
 }
 
@@ -107,16 +120,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             &file,
-            r#"{"quota_hotkey": "Super+U", "theme": "purple", "interface_size": "large"}"#,
+            r#"{"quota_hotkey": "Super+U", "theme": "purple", "interface_size": "large", "usage_label": "joules"}"#,
         )
         .unwrap();
         let loaded = load_from(&file);
         assert_eq!(loaded.mode, ThemeMode::Dark);
         assert_eq!(loaded.size, InterfaceSize::Large);
+        assert_eq!(loaded.usage, UsageLabel::Tokens);
 
         let light = Appearance {
             mode: ThemeMode::Light,
             size: InterfaceSize::Small,
+            usage: UsageLabel::Cost,
         };
         save_to(&file, light).unwrap();
         assert_eq!(load_from(&file), light);

@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::{Request, Tokens, Usage};
+use super::stats::Total;
+use super::{Request, Tokens, Usage, price};
 
 pub(super) enum Log {
     Claude(Claude),
@@ -47,8 +48,24 @@ impl Log {
             ),
             Log::Codex(log) => (&log.requests, log.context),
         };
+        let mut total = Total::default();
+        let mut unpriced = Vec::new();
+        // An empty request would make a priced sum partial.
+        for r in requests.iter().filter(|r| r.tokens.total() > 0) {
+            let cost = price::cost(&r.model, &r.tokens);
+            if cost.is_none() && !r.model.trim().is_empty() && !unpriced.contains(&r.model) {
+                unpriced.push(r.model.clone());
+            }
+            total = total
+                + Total {
+                    tokens: r.tokens,
+                    cost: cost.into(),
+                };
+        }
+        unpriced.sort();
         Usage {
-            tokens: requests.iter().map(|r| r.tokens.total()).sum(),
+            total,
+            unpriced,
             context,
             requests: requests.clone(),
         }

@@ -15,11 +15,13 @@ use serde_json::Value;
 use crate::agent::Agent;
 use crate::new_tab::Launch;
 use crate::project::Host;
+use stats::Total;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
-    /// Every token sent and received, cache reads included.
-    pub tokens: u64,
+    pub total: Total,
+    /// The models of requests without a price, sorted.
+    pub unpriced: Vec<String>,
     /// The share of the model's context window the last request filled.
     pub context: Option<f32>,
     /// Each counted request, in the order first logged.

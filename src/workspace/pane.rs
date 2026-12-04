@@ -2,6 +2,9 @@ use std::path::Path;
 
 use super::*;
 use crate::agent::Session;
+use crate::settings::{Appearance, UsageLabel};
+use crate::usage::Tokens;
+use crate::usage::stats::Total;
 
 pub(super) enum PaneView {
     Terminal(Entity<TerminalView>),
@@ -422,41 +425,47 @@ impl Workspace {
                     .child(n.to_string())
                     .tooltip(move |window, cx| Tooltip::new(agent.label()).build(window, cx))
             }))
-            .child(
+            .child({
+                let summary = self.usage_summary();
                 div()
                     .id("token-usage")
                     .text_color(cx.theme().muted_foreground)
-                    .child(self.usage_label())
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Tokens in this tab · context used · tokens in all tabs")
+                    .child(usage_label(&summary, cx.global::<Appearance>().usage))
+                    .tooltip(move |window, cx| {
+                        let summary = summary.clone();
+                        Tooltip::element(move |_, cx| usage_tooltip(&summary, cx))
+                            .py_1()
                             .build(window, cx)
-                    }),
-            )
+                    })
+            })
     }
 
-    pub(super) fn usage_label(&self) -> String {
-        let tokens = |panes: &HashMap<PaneId, Pane>| {
+    fn usage_summary(&self) -> UsageSummary {
+        let total = |panes: &HashMap<PaneId, Pane>| {
             panes
                 .values()
-                .filter_map(|pane| pane.usage.as_ref().map(|u| u.tokens))
+                .filter_map(|pane| Some(pane.usage.as_ref()?.total))
                 .reduce(|a, b| a + b)
         };
-        let all = self.all_tabs().filter_map(Tab::panes);
-        let Some(total) = all
-            .filter_map(|tab| tokens(&tab.panes))
-            .reduce(|a, b| a + b)
-        else {
-            return "— tok".into();
-        };
-        let Some(tab) = self.active_tab() else {
-            return format!("Σ {}", usage::short(total));
-        };
-        let tab = tab.panes();
-        let here = tab.and_then(|tab| tokens(&tab.panes));
-        let context = tab.and_then(|tab| tab.panes.get(&tab.focused)?.usage.as_ref()?.context);
-        let here = here.map_or_else(|| "—".into(), usage::short);
-        let context = context.map_or_else(String::new, |c| format!(" · {:.0}%", c * 100.0));
-        format!("{here}{context} · Σ {}", usage::short(total))
+        let tabs = || self.all_tabs().filter_map(Tab::panes);
+        let mut unpriced: Vec<String> = tabs()
+            .flat_map(|tab| tab.panes.values())
+            .filter_map(|pane| pane.usage.as_ref())
+            .flat_map(|usage| usage.unpriced.iter().cloned())
+            .collect();
+        unpriced.sort();
+        unpriced.dedup();
+        let shown = self.active_tab().map(Tab::panes);
+        let tab = shown.flatten();
+        UsageSummary {
+            shown: shown.is_some(),
+            tab: tab.and_then(|tab| total(&tab.panes)),
+            context: tab.and_then(|tab| tab.panes.get(&tab.focused)?.usage.as_ref()?.context),
+            all: tabs()
+                .filter_map(|tab| total(&tab.panes))
+                .reduce(|a, b| a + b),
+            unpriced,
+        }
     }
 
     /// Tells the sidebar what runs in each worktree, how many tabs it has, and whether a
@@ -498,6 +507,121 @@ impl Workspace {
 }
 
 /// Each pane's requests to write; a newer read of a pane replaces the older.
+#[derive(Clone, Default)]
+struct UsageSummary {
+    /// Whether a tab is shown; its usage stays `None` until a log is found.
+    shown: bool,
+    tab: Option<Total>,
+    /// The share of context the shown tab's focused pane fills.
+    context: Option<f32>,
+    all: Option<Total>,
+    /// The models in any tab without a price, sorted.
+    unpriced: Vec<String>,
+}
+
+fn usage_label(summary: &UsageSummary, counts: UsageLabel) -> String {
+    let value = |total: &Total| match counts {
+        UsageLabel::Tokens => usage::short(total.tokens.total()),
+        UsageLabel::Cost => total.cost.to_string(),
+    };
+    let Some(all) = &summary.all else {
+        return match counts {
+            UsageLabel::Tokens => "— tok",
+            UsageLabel::Cost => "—",
+        }
+        .into();
+    };
+    let all = value(all);
+    if !summary.shown {
+        return format!("Σ {all}");
+    }
+    let here = summary.tab.as_ref().map_or_else(|| "—".into(), value);
+    let context = summary
+        .context
+        .map_or_else(String::new, |c| format!(" · {:.0}%", c * 100.0));
+    format!("{here}{context} · Σ {all}")
+}
+
+fn usage_tooltip(summary: &UsageSummary, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let mono = theme.mono_font_family.clone();
+    let cell = move |text: String| {
+        div()
+            .w(rems(4.))
+            .text_right()
+            .font_family(mono.clone())
+            .child(text)
+    };
+    let label = move |text: &'static str| div().flex_1().text_color(muted).child(text);
+    let columns: Vec<_> = summary
+        .shown
+        .then_some(summary.tab)
+        .into_iter()
+        .chain([summary.all])
+        .collect();
+    let line = |text: &'static str, value: &dyn Fn(&Total) -> String| {
+        h_flex().child(label(text)).children(
+            columns
+                .iter()
+                .map(|total| cell(total.as_ref().map_or_else(|| "—".into(), value))),
+        )
+    };
+    let kind = |text, kind: fn(&Tokens) -> u64| line(text, &|t| usage::short(kind(&t.tokens)));
+    let heading = if summary.shown {
+        h_flex().justify_end().text_color(muted).children(
+            ["This tab", "All tabs"].map(|title| div().w(rems(4.)).text_right().child(title)),
+        )
+    } else {
+        h_flex().child("All tabs")
+    };
+    let footer = price_note(
+        &summary.unpriced,
+        summary.all.is_some_and(|all| all.cost.priced),
+    );
+    v_flex()
+        .w(rems(if summary.shown || !summary.unpriced.is_empty() {
+            13.
+        } else {
+            9.
+        }))
+        .gap_1()
+        .text_xs()
+        .line_height(rems(1.))
+        .child(heading)
+        .child(kind("Input", |t| t.input))
+        .child(kind("Output", |t| t.output))
+        .child(kind("Cache read", |t| t.cache_read))
+        .child(kind("Cache write", |t| t.cache_write))
+        .child(div().my_1().h_px().bg(theme.border))
+        .child(line("Cost", &|t| t.cost.to_string()))
+        .when(summary.shown, |table| {
+            let context = summary
+                .context
+                .map_or_else(|| "—".into(), |c| format!("{:.0}%", c * 100.0));
+            table.child(
+                h_flex()
+                    .child(label("Context used"))
+                    .child(cell(context))
+                    .child(div().w(rems(4.))),
+            )
+        })
+        .child(div().text_color(muted).child(footer))
+}
+
+fn price_note(unpriced: &[String], priced: bool) -> String {
+    let (models, verb) = match unpriced {
+        [] => return "Costs at API prices.".into(),
+        [model] => (model.clone(), "has"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "have"),
+    };
+    if priced {
+        format!("~ leaves out {models}, which {verb} no price.")
+    } else {
+        format!("{models} {verb} no price.")
+    }
+}
+
 pub(super) type Unsaved = HashMap<PaneId, (history::Source, Vec<Request>)>;
 
 /// A pane that leaves: where its usage goes, and its log to read once more.
@@ -564,10 +688,88 @@ mod tests {
     use chrono::NaiveDate;
 
     use super::{
-        Agent, Host, Launch, Location, Request, Unsaved, ends_as_shell, history, shell_launch,
-        write_usage,
+        Agent, Host, Launch, Location, Request, Total, Unsaved, UsageLabel, UsageSummary,
+        ends_as_shell, history, price_note, shell_launch, usage_label, write_usage,
     };
     use crate::usage::Tokens;
+
+    fn total(input: u64, usd: Option<f64>) -> Option<Total> {
+        Some(Total {
+            tokens: Tokens {
+                input,
+                ..Tokens::default()
+            },
+            cost: usd.into(),
+        })
+    }
+
+    fn summary() -> UsageSummary {
+        UsageSummary {
+            shown: true,
+            tab: total(45_000, Some(1.84)),
+            context: Some(0.23),
+            all: total(210_000, Some(12.4)),
+            unpriced: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn usage_label_should_count_tokens_or_cost() {
+        let summary = summary();
+        assert_eq!(
+            [UsageLabel::Tokens, UsageLabel::Cost].map(|counts| usage_label(&summary, counts)),
+            ["45k · 23% · Σ 210k", "$1.84 · 23% · Σ $12.40"]
+        );
+    }
+
+    #[test]
+    fn usage_label_should_mark_a_partial_cost() {
+        let partial = |t: Option<Total>| Some(t.unwrap() + total(10, None).unwrap());
+        let summary = summary();
+        let summary = UsageSummary {
+            tab: partial(summary.tab),
+            all: partial(summary.all),
+            ..summary
+        };
+        assert_eq!(
+            usage_label(&summary, UsageLabel::Cost),
+            "~$1.84 · 23% · Σ ~$12.40"
+        );
+    }
+
+    #[test]
+    fn price_note_should_list_the_models_without_a_price() {
+        let models = |n: usize| ["m1", "m2", "m3"].map(String::from)[..n].to_vec();
+        assert_eq!(
+            [(0, true), (1, true), (2, true), (3, false)]
+                .map(|(n, priced)| price_note(&models(n), priced)),
+            [
+                "Costs at API prices.",
+                "~ leaves out m1, which has no price.",
+                "~ leaves out m1 and m2, which have no price.",
+                "m1, m2 and m3 have no price.",
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_label_should_dash_what_no_log_tells() {
+        let label = |summary: &UsageSummary| {
+            [UsageLabel::Tokens, UsageLabel::Cost].map(|counts| usage_label(summary, counts))
+        };
+        let no_tab = UsageSummary {
+            shown: false,
+            ..summary()
+        };
+        assert_eq!(label(&no_tab), ["Σ 210k", "Σ $12.40"]);
+        let no_log = UsageSummary {
+            tab: None,
+            context: None,
+            ..summary()
+        };
+        assert_eq!(label(&no_log), ["— · Σ 210k", "— · Σ $12.40"]);
+        assert_eq!(label(&UsageSummary::default()), ["— tok", "—"]);
+    }
 
     fn agent_at(host: Host) -> Launch {
         Launch {
