@@ -25,7 +25,7 @@ pub struct Usage {
     pub requests: Vec<Request>,
 }
 
-/// A Claude request or a Codex model call.
+/// A Claude request's main-model calls, one of its advisor calls, or a Codex model call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     /// The session of the log it came from; a Claude subagent's is its parent's.
