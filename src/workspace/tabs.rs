@@ -123,6 +123,30 @@ pub(super) enum Place {
 }
 
 impl TabSet {
+    fn saved(&self, worktree: &Location, cx: &App) -> SavedSet {
+        let kept = |tab: &&Tab| !matches!(tab, Tab::Diff(_));
+        SavedSet {
+            worktree: worktree.clone(),
+            // Diff tabs aren't kept, so the active one counts only the tabs that are.
+            active: self.tabs[..self.active.min(self.tabs.len())]
+                .iter()
+                .filter(kept)
+                .count()
+                .min(self.tabs.iter().filter(kept).count().saturating_sub(1)),
+            tabs: self
+                .tabs
+                .iter()
+                .filter_map(|tab| match tab {
+                    Tab::Panes(tab) => Some(tab.saved(cx)),
+                    Tab::File(tab) => Some(SavedTab::File {
+                        file: tab.view.read(cx).file().clone(),
+                    }),
+                    Tab::Diff(_) => None,
+                })
+                .collect(),
+        }
+    }
+
     pub(super) fn active(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
@@ -716,6 +740,84 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Puts `worktree` to sleep once its unsaved files are saved or discarded and its teams may
+    /// end: its tabs end, and come back the next time it is selected.
+    pub(super) fn sleep(
+        &mut self,
+        worktree: Location,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(set) = self.sets.get(&worktree) else {
+            return;
+        };
+        let dirty = dialogs::dirty(set.tabs.iter(), cx);
+        let stop = format!("Sleeping {name} stops");
+        if dirty.is_empty() {
+            return self.sleep_teams(worktree, stop, window, cx);
+        }
+        let note = format!(
+            "Sleeping {name} closes them. Your changes will be lost if you don't save them."
+        );
+        let workspace = cx.weak_entity();
+        dialogs::save_all_then(dirty, note, window, cx, move |window, cx| {
+            workspace
+                .update(cx, |this, cx| {
+                    this.sleep_teams(worktree.clone(), stop.clone(), window, cx)
+                })
+                .ok();
+        });
+    }
+
+    /// `stop` begins the confirmation's sentence.
+    fn sleep_teams(
+        &mut self,
+        worktree: Location,
+        stop: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let teams = self
+            .sets
+            .get(&worktree)
+            .map_or_else(Vec::new, |set| dialogs::teams(set.tabs.iter(), cx));
+        let teammates: usize = teams.iter().sum();
+        let lead = match teams.len() {
+            1 => "The lead resumes",
+            _ => "The leads resume",
+        };
+        let body = format!(
+            "{stop} {}. {lead} without them when it wakes.",
+            dialogs::teammates_phrase(teammates)
+        );
+        self.end_teams_then(teams.len(), body, window, cx, move |this, _, cx| {
+            this.sleep_now(&worktree, cx)
+        });
+    }
+
+    /// Ends `worktree`'s tabs and keeps them in `pending`, which its next selection restores.
+    pub(super) fn sleep_now(&mut self, worktree: &Location, cx: &mut Context<Self>) {
+        let Some(set) = self.sets.remove(worktree) else {
+            return;
+        };
+        let saved = set.saved(worktree, cx);
+        if !saved.tabs.is_empty() {
+            self.pending.insert(worktree.clone(), saved);
+        }
+        set.tabs
+            .iter()
+            .filter_map(Tab::panes)
+            .flat_map(|tab| tab.panes.values())
+            .for_each(Pane::end);
+        if self.current.as_ref() == Some(worktree) {
+            self.sidebar.update(cx, |sidebar, cx| sidebar.deselect(cx));
+        }
+        self.sync_sidebar(cx);
+        self.save_tabs(cx);
+        cx.notify();
+    }
+
     pub(super) fn apply_ratios(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab().and_then(Tab::panes) else {
             return;
@@ -799,32 +901,7 @@ impl Workspace {
         let live = self
             .sets
             .iter()
-            .map(|(key, set)| SavedSet {
-                worktree: key.clone(),
-                // Diff tabs aren't kept, so the active one counts only the tabs that are.
-                active: set.tabs[..set.active.min(set.tabs.len())]
-                    .iter()
-                    .filter(|tab| !matches!(tab, Tab::Diff(_)))
-                    .count()
-                    .min(
-                        set.tabs
-                            .iter()
-                            .filter(|tab| !matches!(tab, Tab::Diff(_)))
-                            .count()
-                            .saturating_sub(1),
-                    ),
-                tabs: set
-                    .tabs
-                    .iter()
-                    .filter_map(|tab| match tab {
-                        Tab::Panes(tab) => Some(tab.saved(cx)),
-                        Tab::File(tab) => Some(SavedTab::File {
-                            file: tab.view.read(cx).file().clone(),
-                        }),
-                        Tab::Diff(_) => None,
-                    })
-                    .collect(),
-            })
+            .map(|(key, set)| set.saved(key, cx))
             .collect();
         let sets = saved::merge(live, self.pending.values());
         if sets != self.written {

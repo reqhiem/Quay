@@ -406,7 +406,7 @@ impl ProjectsSidebar {
         // while it holds tabs, or they would be unreachable.
         let own = state.selectable(
             self.selected.as_ref() == Some(loc),
-            self.status.get(loc).map_or(0, |s| s.tabs),
+            self.status.get(loc).map_or(0, |s| s.tabs + s.asleep),
         );
         let failed = match &state.worktrees {
             Load::Failed { error, ssh } => Some((error.clone(), *ssh)),
@@ -533,7 +533,7 @@ impl ProjectsSidebar {
         } else {
             IconName::Folder
         };
-        let tabs = self.status.get(&key).map_or(0, |s| s.tabs);
+        let (tabs, asleep) = self.status.get(&key).map_or((0, 0), |s| (s.tabs, s.asleep));
         let tip = SharedString::from(key.host.tooltip(state.target.as_deref()));
 
         let meta = match folder.meta {
@@ -552,9 +552,12 @@ impl ProjectsSidebar {
                         .text_color(muted)
                         .child(text),
                 )
-                .when(!unopened, |meta| {
+                .when(!unopened && asleep == 0, |meta| {
                     meta.child(Icon::new(IconName::Terminal).size_3p5().text_color(subtle))
                         .child(div().text_color(subtle).child(tabs.to_string()))
+                })
+                .when(!unopened && asleep > 0, |meta| {
+                    meta.child(asleep_count(&id, asleep, subtle))
                 }),
         };
 
@@ -568,6 +571,10 @@ impl ProjectsSidebar {
         let selected = self.selected.as_ref() == Some(&key);
         let select = folder.selectable.then(|| key.clone());
         let (click_key, menu_key, opened) = (key.clone(), key.clone(), loc.clone());
+        let sleep = (tabs > 0).then(|| SleepFolder {
+            worktree: key.clone(),
+            name: name.clone(),
+        });
         let sidebar = cx.entity().downgrade();
         let plain = matches!(&state.worktrees, Load::Loaded(list) if list.is_empty());
         let loading = matches!(state.worktrees, Load::Loading | Load::Unopened);
@@ -575,7 +582,10 @@ impl ProjectsSidebar {
             (loc.clone(), folder.remove_location, folder.remove_worktree);
         card(id.clone(), selected, cx)
             .role(Role::Button)
-            .aria_label(name.clone())
+            .aria_label(match asleep {
+                0 => name.clone(),
+                n => format!("{name}, {} asleep", tabs_phrase(n)),
+            })
             .when(editor.is_none(), |card| {
                 card.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.click_count() >= 2 {
@@ -663,6 +673,23 @@ impl ProjectsSidebar {
                         .disabled(loading),
                     );
                 }
+                if let Some(sleep) = &sleep {
+                    let (worktree, name) = (sleep.worktree.clone(), sleep.name.clone());
+                    menu = menu.separator().item(menu_item(
+                        "Sleep",
+                        IconName::Moon,
+                        &sidebar,
+                        move |_, _, cx| {
+                            cx.emit(SleepFolder {
+                                worktree: worktree.clone(),
+                                name: name.clone(),
+                            })
+                        },
+                    ));
+                }
+                if remove_location || remove_worktree.is_some() {
+                    menu = menu.separator();
+                }
                 if remove_location {
                     let location = location.clone();
                     menu = menu.item(menu_item(
@@ -749,6 +776,18 @@ fn host_tooltip(dest: &str, target: Option<&str>, status: Option<&HostStatus>, c
                     .child(words),
             )
         })
+}
+
+/// Saved tabs of a sleeping folder: a moon, not the terminal, so it reads as asleep.
+fn asleep_count(id: &str, asleep: usize, color: Rgba) -> Stateful<Div> {
+    let tip = SharedString::from(format!("{} asleep · click to wake", tabs_phrase(asleep)));
+    h_flex()
+        .id(ElementId::from(format!("asleep:{id}")))
+        .gap_1()
+        .text_color(color)
+        .child(Icon::new(IconName::Moon).size_3p5())
+        .child(asleep.to_string())
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
 }
 
 fn menu_item(
@@ -865,6 +904,7 @@ mod tests {
             agents,
             tabs: 1,
             waiting,
+            asleep: 0,
         };
         let statuses = [
             status(vec![Agent::Codex], true),
@@ -882,6 +922,7 @@ mod tests {
             agents: vec![Agent::Codex],
             tabs: 1,
             waiting: false,
+            asleep: 0,
         };
         assert_eq!(
             project_meta([status].iter()),

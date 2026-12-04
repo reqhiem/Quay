@@ -29,7 +29,7 @@ use crate::new_tab::{self, Launch};
 use crate::ports::{HostAnswered, PortsSummary};
 use crate::project::{self, Host, Location};
 use crate::quota::QuotaSummary;
-use crate::sidebar::{ProjectsSidebar, WorktreeSelected, WorktreeStatus};
+use crate::sidebar::{ProjectsSidebar, SleepFolder, WorktreeSelected, WorktreeStatus};
 use crate::teams::{self, Status, TeamsView};
 use crate::terminal::{TerminalEvent, TerminalView};
 use crate::usage::{self, Tracker, Usage};
@@ -137,6 +137,13 @@ impl Workspace {
                 this.switch_worktree(event.0.clone(), window, cx)
             },
         );
+        let sleep = cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event: &SleepFolder, window, cx| {
+                this.sleep(event.worktree.clone(), &event.name, window, cx)
+            },
+        );
         let open = cx.subscribe_in(&files, window, |this, _, event: &OpenFile, window, cx| {
             this.open_file(event.file.clone(), event.keep, window, cx)
         });
@@ -185,9 +192,11 @@ impl Workspace {
             quota_window: None,
             dragging: None,
             _usage: Self::watch_usage(cx),
-            _subscriptions: vec![refresh, select, open, diff, file_op, quit, answered],
+            _subscriptions: vec![refresh, select, sleep, open, diff, file_op, quit, answered],
         };
         this.sweep(&Host::Local);
+        // Worktrees asleep since the last run show so even when nothing is selected.
+        this.sync_sidebar(cx);
         window.focus(&this.focus, cx);
         this
     }

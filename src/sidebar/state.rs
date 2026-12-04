@@ -9,6 +9,12 @@ use crate::project::{Host, Location, Selection, Worktree};
 /// A location whose worktrees can't be listed is selectable as its own worktree.
 pub struct WorktreeSelected(pub Option<Location>);
 
+/// Asks the workspace to put a worktree to sleep; `name` is its card's, for the confirmations.
+pub struct SleepFolder {
+    pub worktree: Location,
+    pub name: String,
+}
+
 /// What runs in one worktree, as the workspace last reported it.
 #[derive(Clone, Default, PartialEq)]
 pub struct WorktreeStatus {
@@ -17,6 +23,8 @@ pub struct WorktreeStatus {
     pub tabs: usize,
     /// A program in a worktree that isn't shown waits for the user.
     pub waiting: bool,
+    /// Saved tabs that don't run: the worktree sleeps until it is selected.
+    pub asleep: usize,
 }
 
 /// The status of `location`'s listed worktrees and of the location itself.
@@ -89,6 +97,17 @@ pub(super) fn clicked_selection(
     listed: &Result<Vec<Worktree>, String>,
 ) -> Option<Option<Location>> {
     (opening == Some(location)).then(|| first_selection(location, listed))
+}
+
+/// Whether a finished listing picks the selection itself: only before the run's first selection,
+/// so it never wakes a folder put to sleep, and while no click or saved selection waits.
+pub(super) fn listing_selects(
+    chosen: bool,
+    selected: Option<&Location>,
+    opening: Option<&Location>,
+    waiting: bool,
+) -> bool {
+    !chosen && selected.is_none() && opening.is_none() && !waiting
 }
 
 /// Whether a location on ssh host `dest` has been opened, which connects to it.
