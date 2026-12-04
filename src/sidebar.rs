@@ -44,9 +44,9 @@ use avatar::Avatar;
 use host::{HostStatus, MAX_PROBES, TICK};
 use state::{
     Load, LocationState, ProjectState, clicked_selection, connected, due_hosts, host_key,
-    location_status, start_selection, tabs_phrase,
+    listing_selects, location_status, start_selection, tabs_phrase,
 };
-pub use state::{WorktreeSelected, WorktreeStatus};
+pub use state::{SleepFolder, WorktreeSelected, WorktreeStatus};
 
 use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
 use rename::{Rename, Renaming};
@@ -58,6 +58,9 @@ pub struct ProjectsSidebar {
     restore: Option<Selection>,
     /// The location a click opened, selected once listed unless another selection comes first.
     opening: Option<Location>,
+    /// Set by the run's first selection: from then on a listing never selects, so it can't wake
+    /// a folder put to sleep.
+    chosen: bool,
     /// The open "new worktree" form with the location it belongs to.
     creating: Option<(Location, Entity<NewWorktreeForm>)>,
     /// The open "add SSH location" form with the project it belongs to; `None` makes a new one.
@@ -73,6 +76,7 @@ pub struct ProjectsSidebar {
 }
 
 impl EventEmitter<WorktreeSelected> for ProjectsSidebar {}
+impl EventEmitter<SleepFolder> for ProjectsSidebar {}
 
 impl ProjectsSidebar {
     pub fn new(projects: Vec<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -95,6 +99,7 @@ impl ProjectsSidebar {
             selected: None,
             restore: crate::project::load_selection(),
             opening: None,
+            chosen: false,
             creating: None,
             adding_ssh: None,
             renaming: None,
@@ -253,6 +258,7 @@ impl ProjectsSidebar {
     fn select(&mut self, selected: Option<Location>, cx: &mut Context<Self>) {
         // Any pick, even of the current worktree, beats a location still being opened.
         self.opening = None;
+        self.chosen |= selected.is_some();
         if self.selected != selected {
             self.renaming = None;
             self.restore = None;
@@ -277,6 +283,11 @@ impl ProjectsSidebar {
             cx.emit(WorktreeSelected(selected));
             cx.notify();
         }
+    }
+
+    /// Leaves nothing selected: the selected worktree went to sleep.
+    pub fn deselect(&mut self, cx: &mut Context<Self>) {
+        self.select(None, cx);
     }
 
     /// Where `location` is now: a removal shifts the positions of those after it.
@@ -356,7 +367,14 @@ impl ProjectsSidebar {
                     if picked.is_some() && listed {
                         this.select(picked, cx);
                     }
-                } else if this.selected.is_none() && this.opening.is_none() && !waiting && listed {
+                } else if listed
+                    && listing_selects(
+                        this.chosen,
+                        this.selected.as_ref(),
+                        this.opening.as_ref(),
+                        waiting,
+                    )
+                {
                     let first = start_selection(this.restore.as_ref(), &location, &result);
                     this.select(first, cx);
                 }

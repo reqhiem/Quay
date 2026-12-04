@@ -435,9 +435,17 @@ impl Workspace {
                     agents,
                     tabs: set.tabs.len(),
                     waiting,
+                    asleep: 0,
                 };
                 (key.clone(), status)
             })
+            .chain(self.pending.iter().map(|(key, set)| {
+                let status = WorktreeStatus {
+                    asleep: set.tabs.len(),
+                    ..WorktreeStatus::default()
+                };
+                (key.clone(), status)
+            }))
             .collect();
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_status(status, cx));

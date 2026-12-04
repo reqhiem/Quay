@@ -3,7 +3,7 @@ use super::host::{self, HostStatus, INTERVAL, Shown};
 use super::state::first_selection;
 use super::{
     Host, Load, Location, LocationState, ProjectState, Selection, Worktree, WorktreeStatus,
-    clicked_selection, connected, due_hosts, location_status, start_selection,
+    clicked_selection, connected, due_hosts, listing_selects, location_status, start_selection,
 };
 use crate::theme::palette;
 use crate::worktree::{SshError, SshFailure};
@@ -585,4 +585,10 @@ fn describe_should_say_only_not_connected_for_a_host_never_opened() {
         host::describe(None, "box", Instant::now()),
         ("Not connected · box".into(), None, None)
     );
+}
+
+#[test]
+fn a_listing_should_not_select_after_the_runs_first_selection() {
+    // The selected folder went to sleep: a retry or a host coming back must not wake another.
+    assert!(!listing_selects(true, None, None, false));
 }

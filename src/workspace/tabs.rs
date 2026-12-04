@@ -740,6 +740,67 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Puts `worktree` to sleep once its unsaved files are saved or discarded and its teams may
+    /// end: its tabs end, and come back the next time it is selected.
+    pub(super) fn sleep(
+        &mut self,
+        worktree: Location,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(set) = self.sets.get(&worktree) else {
+            return;
+        };
+        let dirty = dialogs::dirty(set.tabs.iter(), cx);
+        if dirty.is_empty() {
+            return self.sleep_teams(worktree, window, cx);
+        }
+        let workspace = cx.weak_entity();
+        dialogs::save_all_then(dirty, window, cx, move |window, cx| {
+            workspace
+                .update(cx, |this, cx| {
+                    this.sleep_teams(worktree.clone(), window, cx)
+                })
+                .ok();
+        });
+    }
+
+    fn sleep_teams(&mut self, worktree: Location, window: &mut Window, cx: &mut Context<Self>) {
+        let teammates = self.sets.get(&worktree).map_or(0, |set| {
+            set.tabs
+                .iter()
+                .filter_map(Tab::panes)
+                .flat_map(|tab| tab.panes.values())
+                .map(|pane| pane.teammates(cx))
+                .sum()
+        });
+        self.end_team_then(teammates, window, cx, move |this, _, cx| {
+            this.sleep_now(&worktree, cx)
+        });
+    }
+
+    /// Ends `worktree`'s tabs and keeps them in `pending`, which its next selection restores.
+    pub(super) fn sleep_now(&mut self, worktree: &Location, cx: &mut Context<Self>) {
+        let Some(set) = self.sets.remove(worktree) else {
+            return;
+        };
+        let saved = set.saved(worktree, cx);
+        if !saved.tabs.is_empty() {
+            self.pending.insert(worktree.clone(), saved);
+        }
+        set.tabs
+            .iter()
+            .filter_map(Tab::panes)
+            .flat_map(|tab| tab.panes.values())
+            .for_each(Pane::end);
+        if self.current.as_ref() == Some(worktree) {
+            self.sidebar.update(cx, |sidebar, cx| sidebar.deselect(cx));
+        }
+        self.sync_sidebar(cx);
+        self.save_tabs(cx);
+        cx.notify();
+    }
+
     pub(super) fn apply_ratios(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab().and_then(Tab::panes) else {
             return;
