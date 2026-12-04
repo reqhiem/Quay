@@ -135,6 +135,22 @@ fn write_atomic_should_keep_permissions_and_symlinks() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn write_atomic_should_not_follow_a_planted_temp_file() {
+    let dir = std::env::temp_dir().join(format!("quay-plant-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.env");
+    std::fs::write(&file, "old").unwrap();
+    let victim = dir.join("victim");
+    std::fs::write(&victim, "secret").unwrap();
+    std::os::unix::fs::symlink(&victim, dir.join(".a.env.quay-save")).unwrap();
+
+    write_atomic(&file, b"new").unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "secret");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui_kit::test]
 fn write_should_not_create_a_local_file_for_a_read_only_one(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
