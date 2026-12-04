@@ -70,22 +70,26 @@ pub(crate) fn without_inherited_env(cmd: &mut std::process::Command) -> &mut std
     cmd
 }
 
+/// Arguments for `/usr/bin/env` to run `program`: tty::Options can only add variables, so
+/// `env -u` removes them in the child.
+pub(super) fn env_args(program: &str, args: &[&str]) -> Vec<String> {
+    INHERITED
+        .iter()
+        .flat_map(|var| ["-u", var])
+        .chain([program])
+        .chain(args.iter().copied())
+        .map(String::from)
+        .collect()
+}
+
 pub(super) fn spawn(
     program: &str,
     args: &[&str],
     cwd: &Path,
     size: WindowSize,
 ) -> io::Result<(Pty, File)> {
-    // tty::Options can only add variables, so `env -u` removes them in the child.
-    let argv = INHERITED
-        .iter()
-        .flat_map(|var| ["-u", var])
-        .chain([program])
-        .chain(args.iter().copied())
-        .map(String::from)
-        .collect();
     let options = Options {
-        shell: Some(Shell::new("/usr/bin/env".into(), argv)),
+        shell: Some(Shell::new("/usr/bin/env".into(), env_args(program, args))),
         working_directory: Some(cwd.to_owned()),
         env: HashMap::from([
             ("TERM".into(), "xterm-256color".into()),

@@ -21,9 +21,10 @@ use gpui_kit::{
 };
 
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
+use super::pty::env_args;
 use super::{
-    Emulator, TerminalEvent, TerminalView, drag, key_bytes, links, paste_bytes, spawn, window_size,
-    writer,
+    Emulator, INHERITED, TerminalEvent, TerminalView, drag, key_bytes, links, paste_bytes, spawn,
+    window_size, writer,
 };
 
 fn screen_text(emulator: &Emulator) -> String {
@@ -31,14 +32,23 @@ fn screen_text(emulator: &Emulator) -> String {
 }
 
 #[test]
-fn pty_output_reaches_the_grid_without_session_env() {
+fn spawn_should_strip_every_inherited_variable() {
+    let mut env = std::process::Command::new("/usr/bin/env");
+    env.args(env_args("/usr/bin/env", &[]));
+    for var in INHERITED {
+        env.env(var, "leak");
+    }
+    let out = env.output().unwrap();
+    assert!(out.status.success());
+    let listed = String::from_utf8_lossy(&out.stdout);
+    assert!(!listed.contains("leak"), "{listed}");
+}
+
+#[test]
+fn pty_output_reaches_the_grid() {
     let (pty, mut reader) = spawn(
         "/bin/sh",
-        &[
-            "-c",
-            "printf 'hi%s' \"${TMUX+leak}${TMUX_PANE+leak}${CLAUDECODE+leak}\
-             ${CLAUDE_CODE_CHILD_SESSION+leak}${CLAUDE_CODE_ENTRYPOINT+leak}\"",
-        ],
+        &["-c", "printf hi"],
         Path::new("/"),
         window_size(20, 3, size(px(8.), px(16.))),
     )
@@ -53,10 +63,6 @@ fn pty_output_reaches_the_grid_without_session_env() {
     emulator.feed(&output);
     let text = screen_text(&emulator);
     assert!(text.starts_with("hi"), "grid: {text:?}");
-    assert!(
-        !text.contains("leak"),
-        "session variables leaked into the child: {text:?}"
-    );
 }
 
 #[test]
