@@ -5,8 +5,6 @@ use super::*;
 use crate::path_drop::{DraggedPath, path_text};
 
 impl Workspace {
-    /// The branch as the sidebar last loaded it; the directory name until then, or for a
-    /// location that isn't a git checkout.
     pub(super) fn worktree_name(&self, worktree: &Location, cx: &App) -> String {
         let path = &worktree.path;
         match self.sidebar.read(cx).worktree(worktree) {
@@ -22,7 +20,6 @@ impl Workspace {
         }
     }
 
-    /// Agent, status, worktree and the pane's actions; splits only on the focused pane.
     pub(super) fn pane_header(
         &self,
         id: PaneId,
@@ -96,8 +93,7 @@ impl Workspace {
             )
     }
 
-    /// Figma's error callout for an exited pane; Enter-to-restart is a button here because
-    /// the dead terminal still takes the keys.
+    /// Figma's Enter-to-restart is a button here because the dead terminal still takes the keys.
     pub(super) fn exit_callout(&self, id: PaneId, code: Option<i32>, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let message = match code {
@@ -238,7 +234,6 @@ impl Workspace {
 
 pub(crate) const HEADER_HEIGHT: Rems = rems(1.875);
 
-/// The start of every pane header, a team's panes included: agent, status dot and name.
 pub(crate) fn header_bar(
     agent: Agent,
     name: impl IntoElement,
@@ -271,7 +266,6 @@ pub(crate) fn header_bar(
         .child(name)
 }
 
-/// The agent's 12px glyph on a 16px tile.
 pub(crate) fn agent_tile(agent: Agent, cx: &App) -> Div {
     h_flex()
         .size_4()

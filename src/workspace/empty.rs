@@ -1,7 +1,6 @@
 use super::*;
 
 impl Workspace {
-    /// Figma 09: the selected worktree has no tabs yet.
     pub(super) fn no_tabs(&self, worktree: &Location, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let host = match &worktree.host {
@@ -34,7 +33,6 @@ impl Workspace {
             )
     }
 
-    /// Figma 05: the first launch, before any project.
     pub(super) fn no_projects(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         centred().child(
@@ -89,7 +87,6 @@ impl Workspace {
         )
     }
 
-    /// Figma 10: projects exist, but no worktree is selected.
     pub(super) fn no_selection(&self, cx: &Context<Self>) -> Div {
         centred()
             .text_sm()

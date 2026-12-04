@@ -153,7 +153,6 @@ pub(super) fn merge<'a>(
     live
 }
 
-/// The tmux sessions of the teams saved on `host`.
 pub(super) fn teams(sets: &[SavedSet], host: &Host) -> Vec<String> {
     sets.iter()
         .filter(|set| set.worktree.host == *host)

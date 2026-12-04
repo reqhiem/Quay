@@ -1,7 +1,7 @@
 use super::*;
 
 impl Workspace {
-    /// Asks whether to save a file tab's changes before closing it; Enter never discards.
+    /// Enter never discards.
     pub(super) fn save_then_close(
         &mut self,
         view: Entity<FileView>,
@@ -91,8 +91,7 @@ impl Workspace {
         false
     }
 
-    /// Runs `close` at once when no teammates run, otherwise once the user confirms that
-    /// ending the team stops them. Closing a team's pane ends its tmux session.
+    /// Closing a team's pane ends its tmux session.
     pub(super) fn end_team_then(
         &mut self,
         teammates: usize,
