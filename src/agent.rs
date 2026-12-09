@@ -308,12 +308,72 @@ pub fn not_found(out: &str) -> Option<Vec<&'static str>> {
     )
 }
 
+/// `title` without the status glyph Claude Code puts in front: a star when idle, a spinner while
+/// it works. Any one non-ASCII symbol and its space counts, as the set isn't fixed; ASCII
+/// punctuation is part of the name.
+pub(crate) fn strip_glyph(title: &str) -> &str {
+    let mut chars = title.chars();
+    let glyph = chars
+        .next()
+        .is_some_and(|c| !c.is_ascii() && !c.is_alphanumeric());
+    let rest = chars.as_str();
+    if glyph && (rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        rest.trim_start()
+    } else {
+        title
+    }
+}
+
+/// The name an agent gave its session through its terminal title, as one line; `None` while it
+/// has none, or only Claude Code's default.
+pub(crate) fn session_title(title: &str) -> Option<String> {
+    let line = title.lines().next().unwrap_or_default();
+    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    named(strip_glyph(line.trim()).trim()).map(str::to_owned)
+}
+
+/// `name` unless it is empty or only Claude Code's default title.
+pub(crate) fn named(name: &str) -> Option<&str> {
+    (!name.is_empty() && name != "Claude Code").then_some(name)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
     use super::*;
+
+    #[test]
+    fn session_title_should_strip_only_claudes_status_glyph() {
+        assert_eq!(session_title("✳ my-session").as_deref(), Some("my-session"));
+        assert_eq!(session_title("⠂ my-session").as_deref(), Some("my-session"));
+        assert_eq!(session_title("#12 fix").as_deref(), Some("#12 fix"));
+        assert_eq!(session_title("✳ #12 fix").as_deref(), Some("#12 fix"));
+        assert_eq!(
+            session_title("user@host: ~/w").as_deref(),
+            Some("user@host: ~/w")
+        );
+    }
+
+    #[test]
+    fn named_should_not_strip_a_second_glyph() {
+        assert_eq!(named("🚀 launch"), Some("🚀 launch"));
+        assert_eq!(session_title("✳ 🚀 launch").as_deref(), Some("🚀 launch"));
+    }
+
+    #[test]
+    fn session_title_should_fall_back_without_a_name() {
+        for title in ["", "  ", "✳", "✳ ", "Claude Code", "✳ Claude Code", "\x07"] {
+            assert_eq!(session_title(title), None, "{title:?}");
+        }
+    }
+
+    #[test]
+    fn session_title_should_keep_the_first_line_without_control_characters() {
+        assert_eq!(session_title("✳ one\ntwo").as_deref(), Some("one"));
+        assert_eq!(session_title("a\x1b[31mb").as_deref(), Some("a[31mb"));
+    }
 
     fn at(host: Host) -> Location {
         Location {

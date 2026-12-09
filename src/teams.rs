@@ -13,13 +13,13 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::agent::{Agent, Session};
+use crate::agent::{Agent, Session, named};
 use crate::new_tab::Launch;
 use crate::path_drop::{self, DraggedPath, path_text};
 use crate::project::{self, Host, Location};
 use crate::terminal::{PADDING, TerminalEvent, TerminalView, cell_size, without_inherited_env};
 use crate::tmux::{Change, ControlClient, Layout, PaneId, PaneInfo};
-use crate::workspace::{HEADER_HEIGHT, header_bar};
+use crate::workspace::{HEADER_HEIGHT, header_bar, header_title};
 use crate::worktree::{self, quote};
 
 /// Claude rearranges panes as it spawns teammates: wait for it to settle before imposing ours.
@@ -467,8 +467,11 @@ impl TeamsView {
         let info = self.info.iter().find(|i| i.id == pane.id);
         let lead = self.info.first().is_none_or(|i| i.id == pane.id);
         let name = match info {
-            // Claude's own name for the lead.
-            _ if lead => "team-lead".to_owned(),
+            // Claude's own name for the lead until the session has one.
+            _ if lead => info
+                .and_then(|i| named(&i.name))
+                .unwrap_or("team-lead")
+                .to_owned(),
             Some(info) => info.name.clone(),
             None => String::new(),
         };
@@ -476,7 +479,7 @@ impl TeamsView {
         let focused = team_focused && self.focused == Some(pane.id);
         let status = self.status(pane, window, cx);
         let (dot, id) = (status.dot(cx), pane.id);
-        let name = div().min_w_0().truncate().child(name);
+        let name = header_title(("pane-title", id), name);
         header_bar(Agent::ClaudeCode, name, dot, focused, cx)
             .when_some(status.word(), |row, word| {
                 row.child(

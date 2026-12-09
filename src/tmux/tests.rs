@@ -5,6 +5,7 @@ fn pane_name_should_prefer_the_agent_name_over_the_title() {
     let command = "claude --agent-id a@t --agent-name helper --agent-color blue";
     assert_eq!(pane_name("✳ general-purpose", command), "helper");
     assert_eq!(pane_name("✳ general-purpose", "sh"), "general-purpose");
+    assert_eq!(pane_name("✳ #12 fix", "sh"), "#12 fix");
 }
 
 #[test]
