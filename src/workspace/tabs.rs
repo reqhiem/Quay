@@ -412,6 +412,13 @@ impl Workspace {
             let after: Vec<PaneId> = mates.iter().copied().filter(|m| *m != id).collect();
             tab.relay_team(lead, &mates, &after, cx);
         }
+        // Gone from tmux, so nothing to kill, and its id may be another pane's on a server
+        // started again.
+        if let Some(pane) =
+            (self.all_tabs_mut().filter_map(Tab::panes_mut)).find_map(|tab| tab.panes.get_mut(&id))
+        {
+            pane.mate = None;
+        }
         self.close_pane_now(id, window, cx);
         if !had_focus && let Some(focused) = focused {
             window.focus(&focused, cx);

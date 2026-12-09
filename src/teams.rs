@@ -358,9 +358,11 @@ impl TeamsView {
         }
         let lead = self.lead.as_ref().map(|(id, _)| *id);
         let listed = |id: &PaneId| info.iter().any(|i| i.id == *id);
+        // A tmux server started again numbers its panes afresh: a restored teammate can hold
+        // the new lead's id.
         let (kept, gone) = std::mem::take(&mut self.mates)
             .into_iter()
-            .partition(|(id, _)| listed(id));
+            .partition(|(id, _)| listed(id) && Some(*id) != lead);
         self.mates = kept;
         for (id, _) in gone {
             // Claude Code kills a teammate's pane as soon as it ends itself.
