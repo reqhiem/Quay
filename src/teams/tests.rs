@@ -483,8 +483,10 @@ fn a_restored_teammate_with_the_new_leads_id_leaves() {
         return;
     };
     // The server's own session holds %0, so the team's lead is %1.
-    let command = server.client("exec sleep 30");
+    let command = server.client("echo lead-marker; exec sleep 30");
     let state: Rc<Cell<(Option<PaneId>, bool)>> = Rc::default();
+    let shown: Rc<RefCell<String>> = Rc::default();
+    let shown_in = Rc::clone(&shown);
     let state_in = Rc::clone(&state);
     let mut since = None;
     let mut ticks = 0;
@@ -494,10 +496,18 @@ fn a_restored_teammate_with_the_new_leads_id_leaves() {
         let lead = team.lead.as_ref().map(|(id, _)| *id);
         let twice = team.mates.iter().any(|(id, _)| Some(*id) == lead);
         state_in.set((lead, twice));
+        if let Some((_, view)) = &team.lead {
+            *shown_in.borrow_mut() = view.read(cx).text();
+        }
         lead.is_some() && ticks > *since.get_or_insert(ticks) + 20
     });
     assert_eq!(state.get(), (Some(1), false));
     assert_eq!(seen, [Seen::Mate(TeamEvent::Left(1))]);
+    assert!(
+        shown.borrow().contains("lead-marker"),
+        "{:?}",
+        shown.borrow()
+    );
 }
 
 #[test]
