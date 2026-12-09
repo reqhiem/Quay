@@ -553,7 +553,7 @@ fn text_pasted_into_the_lead_reaches_the_lead_only() {
     assert!(!mate.contains("src/a.rs"), "{mate:?}");
 }
 
-fn assert_dead_teammate_keeps_its_output(script: &str) {
+fn assert_dead_teammate_keeps_its_output(script: &str, resize: bool) {
     let _app = crate::terminal::tests::one_app_at_a_time();
     let Some(server) = Server::new("dead") else {
         eprintln!("tmux not installed; skipping");
@@ -587,8 +587,15 @@ fn assert_dead_teammate_keeps_its_output(script: &str) {
             .as_ref()
             .is_some_and(|(_, t)| t.contains("boom"));
         // Once it shows, let any late output or repaint arrive.
-        let since = since.get_or_insert(ticks);
-        (boom && ticks > *since + 10) || ticks > *since + 200
+        let since = *since.get_or_insert(ticks);
+        // As a sibling closing does.
+        if resize && ticks == since + 5 {
+            let _ = tmux(
+                &name,
+                &["resize-window", "-t", &format!("%{dead}"), "-y", "30"],
+            );
+        }
+        (boom && ticks > since + 40) || ticks > since + 200
     });
     let Some((id, text)) = shown.take() else {
         assert!(unreaped.get(), "teammate never died");
@@ -605,12 +612,17 @@ fn assert_dead_teammate_keeps_its_output(script: &str) {
 
 #[test]
 fn dead_teammate_keeps_what_it_printed_after_a_pause() {
-    assert_dead_teammate_keeps_its_output("echo boom; sleep 0.3; exit 3");
+    assert_dead_teammate_keeps_its_output("echo boom; sleep 0.3; exit 3", false);
 }
 
 #[test]
 fn dead_teammate_keeps_what_it_printed_when_it_exits_at_once() {
-    assert_dead_teammate_keeps_its_output("echo boom; exit 3");
+    assert_dead_teammate_keeps_its_output("echo boom; exit 3", false);
+}
+
+#[test]
+fn dead_teammate_keeps_what_it_printed_once_resized() {
+    assert_dead_teammate_keeps_its_output("echo boom; sleep 0.3; exit 3", true);
 }
 
 /// A bell the lead rings long after everything settled still reaches the team's observers, as

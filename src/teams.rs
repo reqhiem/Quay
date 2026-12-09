@@ -388,8 +388,9 @@ impl TeamsView {
                     view.set_size(cols, rows, cx)
                 });
                 // The program redraws for its new size before Quay hears of it, into the old
-                // grid: one that only grew taller keeps the wreck.
-                if resized {
+                // grid: one that only grew taller keeps the wreck. A dead pane has no program,
+                // and tmux's screen adds its "Pane is dead" line.
+                if resized && !pane.dead {
                     client.redraw(pane.id);
                 }
             }
