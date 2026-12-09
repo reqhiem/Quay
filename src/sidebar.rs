@@ -207,8 +207,9 @@ impl ProjectsSidebar {
                 aliases: p.aliases.clone(),
             })
             .collect();
+        let ticket = crate::project::save_ticket();
         cx.background_spawn(async move {
-            if let Err(err) = crate::project::save(&projects) {
+            if let Err(err) = crate::project::save(ticket, &projects) {
                 eprintln!("quay: can't save projects: {err}");
             }
         })

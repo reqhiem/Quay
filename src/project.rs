@@ -1,7 +1,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -258,10 +259,34 @@ pub fn load() -> Vec<Project> {
     config_file("projects.json").map_or_else(Vec::new, |file| load_from(&file))
 }
 
-pub fn save(projects: &[Project]) -> io::Result<()> {
+static ISSUED: AtomicU64 = AtomicU64::new(0);
+static WRITTEN: Mutex<u64> = Mutex::new(0);
+
+/// Numbers a save in call order; saves run on background threads and can finish out of order.
+pub fn save_ticket() -> u64 {
+    ISSUED.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Saves run one at a time, and one numbered before a save already written is dropped, so the
+/// file holds the newest list and its temp file is never shared.
+pub fn save(ticket: u64, projects: &[Project]) -> io::Result<()> {
     let file =
         config_file("projects.json").ok_or_else(|| io::Error::other("no config directory"))?;
-    save_to(&file, projects)
+    save_newest(&WRITTEN, &file, ticket, projects)
+}
+
+fn save_newest<T: Serialize + ?Sized>(
+    written: &Mutex<u64>,
+    file: &Path,
+    ticket: u64,
+    value: &T,
+) -> io::Result<()> {
+    let mut newest = written.lock().unwrap_or_else(PoisonError::into_inner);
+    if ticket < *newest {
+        return Ok(());
+    }
+    *newest = ticket;
+    save_to(file, value)
 }
 
 /// The selected worktree and the location that lists it, kept across restarts.
@@ -334,6 +359,39 @@ mod tests {
         std::fs::write(&file, "not json").unwrap();
         assert!(load_from::<Vec<Project>>(&file).is_empty());
         assert!(!file.exists() && file.with_extension("json.bak").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_newest_should_keep_the_newest_list_when_saves_finish_out_of_order() {
+        let dir = std::env::temp_dir().join(format!("quay-newest-{}", std::process::id()));
+        let file = dir.join("quay/projects.json");
+        let written = Mutex::new(0);
+        let list = |name: &str| vec![Project::local(format!("/srv/{name}").into())];
+        save_newest(&written, &file, 2, &list("new")).unwrap();
+        save_newest(&written, &file, 1, &list("old")).unwrap();
+        let loaded: Vec<Project> = load_from(&file);
+        assert_eq!(loaded[0].name, "new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_newest_should_never_leave_a_torn_file_when_saves_overlap() {
+        let dir = std::env::temp_dir().join(format!("quay-overlap-{}", std::process::id()));
+        let file = dir.join("quay/projects.json");
+        let written = Mutex::new(0);
+        let big: Vec<Project> = (0..400)
+            .map(|i| Project::local(format!("/srv/project-{i}").into()))
+            .collect();
+        std::thread::scope(|scope| {
+            for ticket in 1..=8 {
+                let (written, file, big) = (&written, &file, &big);
+                scope.spawn(move || save_newest(written, file, ticket, big).unwrap());
+            }
+        });
+        let loaded: Vec<Project> = load_from(&file);
+        assert_eq!(loaded.len(), 400);
+        assert!(!file.with_extension("json.bak").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
