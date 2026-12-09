@@ -396,14 +396,7 @@ impl TeamsView {
             }
         }
         self.info = info;
-        let unreaped = |i: &&PaneInfo| i.dead && i.exit.is_none();
-        (self.unreaped).retain(|id, _| self.info.iter().filter(unreaped).any(|i| i.id == *id));
-        let now = Instant::now();
-        let mut new = false;
-        for pane in self.info.iter().filter(unreaped) {
-            new |= self.unreaped.insert(pane.id, now).is_none();
-        }
-        if new {
+        if note_unreaped(&mut self.unreaped, &self.info, Instant::now()) {
             self._look = Some(cx.spawn(async |this, cx| {
                 cx.background_executor().timer(UNREAPED_GRACE).await;
                 let _ = this.update(cx, |this, cx| this.tell_exits(cx));
@@ -433,6 +426,18 @@ impl TeamsView {
             cx.emit(TerminalEvent::Exited(code));
         }
     }
+}
+
+/// Keeps when tmux first listed each pane dead with no status, while it still does; whether any
+/// is new. Listings come about every second while any pane changes.
+fn note_unreaped(unreaped: &mut HashMap<PaneId, Instant>, info: &[PaneInfo], now: Instant) -> bool {
+    let unreaped_now = |i: &&PaneInfo| i.dead && i.exit.is_none();
+    unreaped.retain(|id, _| info.iter().filter(unreaped_now).any(|i| i.id == *id));
+    let before = unreaped.len();
+    for pane in info.iter().filter(unreaped_now) {
+        unreaped.entry(pane.id).or_insert(now);
+    }
+    unreaped.len() > before
 }
 
 /// How a pane exited, if it has: `pane` is how tmux lists it, `None` once it no longer does.

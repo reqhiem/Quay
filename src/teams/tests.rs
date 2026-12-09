@@ -1,16 +1,17 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{App, AppContext as _, Entity, WindowOptions, WindowingRequest};
 
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
 use super::{
-    Status, TeamEvent, TeamsView, UNREAPED_GRACE, end, end_if_lead_exited, pane_exit, prefix,
-    stale, sweep,
+    Status, TeamEvent, TeamsView, UNREAPED_GRACE, end, end_if_lead_exited, note_unreaped,
+    pane_exit, prefix, stale, sweep,
 };
 use crate::path_drop::path_text;
 use crate::project::Host;
@@ -49,6 +50,17 @@ fn pane_exit_should_count_a_lead_dead_with_no_status_as_clean_after_the_grace() 
         [None, Some(Duration::ZERO), Some(UNREAPED_GRACE)].map(after),
         [None, None, Some(Some(0))]
     );
+}
+
+#[test]
+fn note_unreaped_should_keep_when_a_pane_was_first_listed_unreaped() {
+    let (mut unreaped, start) = (HashMap::new(), Instant::now());
+    let listing = [pane(true, None)];
+    let second = Duration::from_secs(1);
+    assert!(note_unreaped(&mut unreaped, &listing, start));
+    assert!(!note_unreaped(&mut unreaped, &listing, start + second));
+    assert!(!note_unreaped(&mut unreaped, &listing, start + 2 * second));
+    assert_eq!(unreaped[&0], start);
 }
 
 #[test]
