@@ -1,11 +1,13 @@
 use std::fmt::Write as _;
 
-use super::{Layout, PaneId, layout::number};
+use super::{Layout, PaneId, WindowId, layout::number};
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Output(PaneId, Vec<u8>),
-    LayoutChange(Layout),
+    LayoutChange(WindowId, Layout),
+    /// A window closed, and with it its last pane, which no layout change announces.
+    WindowClose,
     /// tmux stopped sending a pane's output; what the pane writes meanwhile is dropped.
     Pause(PaneId),
     Continue(PaneId),
@@ -77,8 +79,12 @@ impl Parser {
             return Some(Event::Output(pane, unescape(&rest[colon + 3..])));
         }
         if let Some(rest) = line.strip_prefix(b"%layout-change ") {
-            let rest = std::str::from_utf8(rest).ok()?;
-            return Some(Event::LayoutChange(Layout::parse(rest.split(' ').nth(1)?)?));
+            let mut words = std::str::from_utf8(rest).ok()?.split(' ');
+            let window = words.next()?.strip_prefix('@')?.parse().ok()?;
+            return Some(Event::LayoutChange(window, Layout::parse(words.next()?)?));
+        }
+        if line.starts_with(b"%window-close ") || line.starts_with(b"%unlinked-window-close ") {
+            return Some(Event::WindowClose);
         }
         if line.starts_with(b"%subscription-changed ") {
             return Some(Event::SubscriptionChanged);

@@ -87,6 +87,17 @@ fn extended_output_and_flow_notifications_parse() {
 }
 
 #[test]
+fn layout_changes_keep_their_window_and_window_closes_parse() {
+    let mut parser = Parser::default();
+    let change = parser.line(b"%layout-change @3 b25f,80x24,0,0,7 b25f,80x24,0,0,7 *");
+    let layout = Layout::parse("b25f,80x24,0,0,7").expect("parses");
+    assert_eq!(change, Some(Event::LayoutChange(3, layout)));
+    for line in [&b"%window-close @3"[..], b"%unlinked-window-close @4"] {
+        assert_eq!(parser.line(line), Some(Event::WindowClose));
+    }
+}
+
+#[test]
 fn layouts_round_trip_with_tmux_checksums() {
     let s = "d099,120x40,0,0{60x40,0,0,0,59x40,61,0[59x20,61,0,1,59x19,61,21{29x19,61,21,2,29x19,91,21,3}]}";
     let layout = Layout::parse(s).expect("parses");

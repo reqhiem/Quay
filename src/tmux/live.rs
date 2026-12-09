@@ -332,6 +332,27 @@ fn a_pane_that_exits_stays_with_its_exit_status() {
     assert_eq!(panes.len(), 3, "a dead pane closes on request");
 }
 
+#[test]
+fn a_pane_moved_to_its_own_window_stays_listed_and_keeps_its_output() {
+    let server = Server::new("moved");
+    let team = "sleep 1; p=$(tmux split-window -d -P -F '#{pane_id}' 'sleep 1; echo moved-out; \
+                exec sleep 30'); tmux break-pane -d -s $p; exec sleep 30";
+    let Some(client) = server.client(120, 40, &["sh", "-c", team]) else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let printed = |id: PaneId| {
+        let inbox = client.inbox(id);
+        let inbox = inbox.lock();
+        String::from_utf8_lossy(&inbox.bytes).contains("moved-out") && !inbox.closed
+    };
+    let (_, panes) = run(&client, &mut Vec::new(), |_, p| {
+        p.len() == 2 && printed(p[1].id)
+    });
+    assert_eq!(panes.len(), 2, "the moved pane is still listed");
+    assert!(printed(panes[1].id), "its output still arrives");
+}
+
 /// tmux can list a pane dead before it reaps the process. The pane hasn't exited until then,
 /// and the status reaches the client with nothing else happening in the session.
 #[test]

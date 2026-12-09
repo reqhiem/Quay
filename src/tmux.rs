@@ -10,6 +10,7 @@ use alacritty_terminal::sync::FairMutex;
 use crate::terminal::{INBOX_LIMIT, Inbox, without_inherited_env};
 
 pub type PaneId = u32;
+pub type WindowId = u32;
 
 mod layout;
 mod protocol;
@@ -22,7 +23,7 @@ pub use protocol::{Event, Parser, send_keys};
 #[derive(Clone, Copy)]
 enum Ask {
     Nothing,
-    Layout,
+    Windows,
     Panes,
     Capture(PaneId),
     Cursor(PaneId),
@@ -55,7 +56,7 @@ pub enum Change {
 const BEFORE_3_5: &str = "#{<:#{version},3.5}";
 
 /// tmux starts a pane's title as the host name, which isn't one Claude set.
-const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{@quay_state} #{?#{==:#{pane_title},#{host}},,#{pane_title}}\t#{pane_start_command}'";
+const LIST_PANES: &str = "list-panes -s -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{@quay_state} #{?#{==:#{pane_title},#{host}},,#{pane_title}}\t#{pane_start_command}'";
 
 /// The `--agent-name` Claude Code started it with, else its title minus Claude's status glyph.
 fn pane_name(title: &str, command: &str) -> String {
@@ -157,7 +158,10 @@ impl ControlClient {
             "refresh-client -B 'panes:%*:#{pane_title}#{pane_dead}#{pane_dead_status}#{pane_dead_signal}#{@quay_state}'",
         );
         // The first pane may never see a %layout-change, and pane ids are server-wide.
-        shared.ask("display-message -p '#{window_layout}'", Ask::Layout);
+        shared.ask(
+            "list-windows -F '#{window_id} #{window_layout}'",
+            Ask::Windows,
+        );
         Ok(Self(shared))
     }
 
@@ -245,7 +249,8 @@ impl Shared {
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
             match parser.line(&line) {
                 Some(Event::Output(pane, bytes)) => self.output(pane, &bytes),
-                Some(Event::LayoutChange(layout)) => self.layout(layout),
+                Some(Event::LayoutChange(_, layout)) => self.layout(layout),
+                Some(Event::WindowClose) => self.ask(LIST_PANES, Ask::Panes),
                 Some(Event::Pause(pane)) => self.paused(pane),
                 Some(Event::Begin) => {
                     let ask = self.commands.lock().asked.front().copied();
@@ -321,18 +326,9 @@ impl Shared {
     }
 
     fn layout(&self, layout: Layout) {
-        let ids: Vec<PaneId> = layout.panes().iter().map(|(id, _)| *id).collect();
         let mut state = self.state.lock();
-        // A pane gone from the layout has exited.
-        state.panes.retain(|id, pane| {
-            let alive = ids.contains(id);
-            if !alive {
-                pane.inbox.lock().close();
-            }
-            alive
-        });
-        for id in &ids {
-            state.panes.entry(*id).or_default();
+        for (id, _) in layout.panes() {
+            state.panes.entry(id).or_default();
         }
         self.change(&mut state, Change::Layout(layout));
         drop(state);
@@ -343,8 +339,12 @@ impl Shared {
         let text = |line: &[u8]| String::from_utf8_lossy(line).into_owned();
         match ask {
             Ask::Nothing => {}
-            Ask::Layout => {
-                if let Some(layout) = lines.first().and_then(|l| Layout::parse(&text(l))) {
+            Ask::Windows => {
+                let layouts = lines.iter().filter_map(|line| {
+                    let line = text(line);
+                    Layout::parse(line.split_once(' ')?.1)
+                });
+                for layout in layouts {
                     // Control mode sends an attached session's screens no output.
                     let ids: Vec<PaneId> = layout.panes().iter().map(|(id, _)| *id).collect();
                     self.layout(layout);
@@ -380,6 +380,15 @@ impl Shared {
                     })
                     .unzip();
                 let mut state = self.state.lock();
+                // A pane tmux no longer lists has gone: a layout change only says which window
+                // holds it.
+                state.panes.retain(|id, pane| {
+                    let listed = panes.iter().any(|p| p.id == *id);
+                    if !listed {
+                        pane.inbox.lock().close();
+                    }
+                    listed
+                });
                 for info in &panes {
                     if let Some(pane) = state.panes.get_mut(&info.id) {
                         pane.asks = info.asks;
