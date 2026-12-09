@@ -584,7 +584,7 @@ fn ctrl_and_cmd_click_on_link_take_precedence_over_mouse_mode() {
                             sent_sink.borrow_mut().push(bytes.to_vec());
                         })),
                         None,
-                        false,
+                        None,
                         cx,
                     )
                 })
@@ -696,7 +696,7 @@ fn esc_ends_a_drag_and_its_press_reaches_no_program(cx: &mut TestAppContext) {
             emulator.feed(b"\x1b[?1002h\x1b[?1006h");
             let write = move |bytes: &[u8]| sink.borrow_mut().extend_from_slice(bytes);
             let term = cx.new(|cx| {
-                TerminalView::with(emulator, None, Some(Box::new(write)), None, false, cx)
+                TerminalView::with(emulator, None, Some(Box::new(write)), None, None, cx)
             });
             let focus = term.read(cx).focus.clone();
             window.focus(&focus, cx);
