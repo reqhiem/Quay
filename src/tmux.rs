@@ -35,6 +35,7 @@ pub struct PaneInfo {
     pub name: String,
     /// A Claude Code hook said the pane waits on the user, who hasn't typed in it since.
     pub asks: bool,
+    pub dead: bool,
     /// `Some` once tmux knows how the program ended: its exit code, or `None` for a signal.
     pub exit: Option<Option<i32>>,
 }
@@ -372,6 +373,7 @@ impl Shared {
                             id,
                             name: pane_name(title, command),
                             asks,
+                            dead,
                             exit: (dead && (status.is_some() || signaled)).then_some(status),
                         };
                         Some((info, history < limit))

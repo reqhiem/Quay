@@ -10,10 +10,13 @@ use gpui_kit::{AppContext as _, Focusable as _, WindowOptions, WindowingRequest}
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
 use gpui_kit::{px, size};
 
-use super::{Metrics, Status, TeamsView, end, end_if_lead_exited, plan, prefix, stale, sweep};
+use super::{
+    Metrics, Status, TeamsView, UNREAPED_GRACE, end, end_if_lead_exited, plan, prefix, stale,
+    sweep, team_exit,
+};
 use crate::project::{Host, Location};
 use crate::terminal::TerminalEvent;
-use crate::tmux::{ControlClient, Layout, PaneId, Rect};
+use crate::tmux::{ControlClient, Layout, PaneId, PaneInfo, Rect};
 
 /// Whether every container's children tile it as tmux needs: side by side (or stacked) with
 /// 1-cell borders, each as tall (or wide) as the container.
@@ -51,6 +54,38 @@ fn status_should_say_exited_only_for_a_clean_exit() {
         Status::Failed,
         "a signal"
     );
+}
+
+fn pane(dead: bool, exit: Option<Option<i32>>) -> PaneInfo {
+    PaneInfo {
+        id: 0,
+        name: String::new(),
+        asks: false,
+        dead,
+        exit,
+    }
+}
+
+#[test]
+fn team_exit_should_count_a_lead_dead_with_no_status_as_clean_after_the_grace() {
+    let unreaped = [pane(true, None)];
+    let after = |t| team_exit(&unreaped, t);
+    assert_eq!(
+        [None, Some(Duration::ZERO), Some(UNREAPED_GRACE)].map(after),
+        [None, None, Some(Some(0))]
+    );
+}
+
+#[test]
+fn team_exit_should_take_a_status_that_comes_late_over_the_grace() {
+    let failed = [pane(true, Some(Some(3)))];
+    assert_eq!(team_exit(&failed, Some(UNREAPED_GRACE)), Some(Some(3)));
+}
+
+#[test]
+fn team_exit_should_wait_for_a_teammate_dead_with_no_status() {
+    let team = [pane(true, Some(Some(0))), pane(true, None)];
+    assert_eq!(team_exit(&team, Some(UNREAPED_GRACE)), None);
 }
 
 #[test]
@@ -543,11 +578,9 @@ fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
         return;
     };
     let command = server.client("sleep 1; exit 3");
-    type Exit = (Option<i32>, usize);
+    type Exit = (Option<i32>, usize, bool);
     let seen: Rc<Cell<Option<Exit>>> = Rc::default();
     let log = Rc::clone(&seen);
-    let unreaped: Rc<Cell<bool>> = Rc::default();
-    let unreaped_in = Rc::clone(&unreaped);
     let name = server.name.clone();
     gpui_kit::application()
         .with_windowing(WindowingRequest::Headless)
@@ -558,7 +591,8 @@ fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
             })
             .expect("headless window");
             cx.subscribe(&team, move |team, TerminalEvent::Exited(code), cx| {
-                log.set(Some((*code, team.read(cx).live_panes())));
+                let unreaped = has_unreaped_pane(&name);
+                log.set(Some((*code, team.read(cx).live_panes(), unreaped)));
                 cx.quit();
             })
             .detach();
@@ -568,18 +602,18 @@ fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
                 cx.background_executor()
                     .timer(Duration::from_secs(15))
                     .await;
-                unreaped_in.set(has_unreaped_pane(&name));
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
-    let exit = if unreaped.get() {
-        eprintln!("tmux hasn't reaped the dead lead; the team hasn't exited");
-        None
+    let (code, live, unreaped) = seen.get().expect("the team exited");
+    let code_seen = if unreaped {
+        eprintln!("tmux hasn't reaped the dead lead; it left cleanly after the grace");
+        Some(0)
     } else {
-        Some((Some(3), 0))
+        Some(3)
     };
-    assert_eq!(seen.get(), exit);
+    assert_eq!((code, live), (code_seen, 0));
 }
 
 /// Runs a team whose first client ends at once, as on a tmux server that dies under it, with
