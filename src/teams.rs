@@ -2,6 +2,7 @@
 //! in a grid on the right, then has tmux give each pane the cells that fit in it.
 
 use std::hash::{BuildHasher as _, RandomState};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +15,8 @@ use gpui_kit::*;
 
 use crate::agent::{Agent, Session};
 use crate::new_tab::Launch;
-use crate::project::{self, Host};
+use crate::path_drop::{self, DraggedPath, path_text};
+use crate::project::{self, Host, Location};
 use crate::terminal::{PADDING, TerminalEvent, TerminalView, cell_size, without_inherited_env};
 use crate::tmux::{Change, ControlClient, Layout, PaneId, PaneInfo};
 use crate::workspace::{HEADER_HEIGHT, header_bar};
@@ -152,7 +154,8 @@ pub struct TeamsView {
     /// [`TeamsView::rang`] as last notified.
     waiting: bool,
     ended: bool,
-    image_host: Option<Host>,
+    /// The tab's worktree: where pasted images go, and what dropped paths are relative to.
+    worktree: Option<Location>,
     settle: Option<Task<()>>,
     respawn: Option<Command>,
     started: Instant,
@@ -161,8 +164,8 @@ pub struct TeamsView {
 }
 
 impl TeamsView {
-    pub fn with_image_host(mut self, host: Host) -> Self {
-        self.image_host = Some(host);
+    pub fn with_worktree(mut self, worktree: Location) -> Self {
+        self.worktree = Some(worktree);
         self
     }
 
@@ -185,7 +188,7 @@ impl TeamsView {
             sent: None,
             waiting: false,
             ended: false,
-            image_host: None,
+            worktree: None,
             settle: None,
             respawn: None,
             started: Instant::now(),
@@ -268,6 +271,34 @@ impl TeamsView {
             .any(|pane| self.status(pane, window, cx) == Status::NeedsInput)
     }
 
+    /// Not a dead pane's, nor any once the team has ended.
+    fn takes_drops(&self, id: PaneId) -> bool {
+        !self.ended
+            && self
+                .info
+                .iter()
+                .find(|i| i.id == id)
+                .is_none_or(|i| i.exit.is_none())
+    }
+
+    fn drop_paths<'a>(
+        &self,
+        id: PaneId,
+        paths: impl IntoIterator<Item = &'a Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.panes.iter().find(|p| p.id == id);
+        let (Some(worktree), Some(pane)) = (&self.worktree, pane) else {
+            return;
+        };
+        let text = path_text(paths, &worktree.path);
+        if self.takes_drops(id) && !text.is_empty() {
+            window.focus(&pane.view.focus_handle(cx), cx);
+            pane.view.update(cx, |term, cx| term.paste_text(&text, cx));
+        }
+    }
+
     /// `true` once the session is gone.
     fn apply(&mut self, changes: Vec<Change>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         for change in changes {
@@ -327,7 +358,7 @@ impl TeamsView {
                     pane
                 }
                 None => {
-                    let host = self.image_host.clone();
+                    let host = self.worktree.as_ref().map(|w| w.host.clone());
                     let view = cx.new(|cx| {
                         TerminalView::tmux_pane(client.inbox(id), client.keys(id), cols, rows, cx)
                             .with_image_host(host)
@@ -532,6 +563,7 @@ impl Render for TeamsView {
         );
         let team_focused = self.focus.contains_focused(window, cx);
         let theme = cx.theme();
+        let primary = theme.primary;
         let view = cx.entity();
         // A stale pane list still shows every pane, in layout order.
         let order = self
@@ -541,6 +573,10 @@ impl Render for TeamsView {
         let panes = self.panes.iter().filter_map(|pane| {
             let rect = rects.get(order.iter().position(|id| *id == pane.id)?)?;
             let handle = pane.view.focus_handle(cx);
+            let (id, drops) = (pane.id, self.worktree.as_ref());
+            let drops = drops
+                .filter(|_| self.takes_drops(id))
+                .map(|w| w.host.clone());
             Some(
                 v_flex()
                     .absolute()
@@ -555,7 +591,35 @@ impl Render for TeamsView {
                         window.focus(&handle, cx)
                     })
                     .child(self.header(pane, team_focused, window, cx))
-                    .child(div().flex_1().min_h_0().child(pane.view.clone())),
+                    .child(div().flex_1().min_h_0().child(pane.view.clone()))
+                    // On top, so highlighting a pane doesn't shift the cells tmux was given.
+                    .when_some(drops, |pane, host| {
+                        pane.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .border_1()
+                                .border_color(transparent_black())
+                                .can_drop(move |dragged, _, _| path_drop::accepts(dragged, &host))
+                                .drag_over::<DraggedPath>(move |s, _, _, _| {
+                                    s.border_color(primary).bg(primary.opacity(0.16))
+                                })
+                                .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                                    s.border_color(primary).bg(primary.opacity(0.16))
+                                })
+                                .on_drop(cx.listener(
+                                    move |this, dragged: &DraggedPath, window, cx| {
+                                        this.drop_paths(id, [dragged.0.path.as_path()], window, cx)
+                                    },
+                                ))
+                                .on_drop(cx.listener(
+                                    move |this, dropped: &ExternalPaths, window, cx| {
+                                        let paths = dropped.paths().iter().map(PathBuf::as_path);
+                                        this.drop_paths(id, paths, window, cx)
+                                    },
+                                )),
+                        )
+                    }),
             )
         });
         div()
