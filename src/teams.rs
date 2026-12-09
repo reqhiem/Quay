@@ -309,7 +309,7 @@ impl TeamsView {
         for change in changes {
             match change {
                 Change::Panes(info) => self.set_panes(info, window, cx),
-                Change::Exit => {
+                Change::Exit(said) => {
                     self.leave_all(cx);
                     // tmux 3.4 segfaults on the next client after a Quay died with pane output
                     // pending; a reopened Quay's first team is that client.
@@ -321,6 +321,9 @@ impl TeamsView {
                             this.start(command, window, cx)
                         });
                         return true;
+                    }
+                    if self.lead.is_none() {
+                        self.error = self.error.take().or(said);
                     }
                     if !std::mem::replace(&mut self.ended, true) {
                         cx.emit(TerminalEvent::Exited(None));

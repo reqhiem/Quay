@@ -254,6 +254,25 @@ fn watch_adopting(
     seen.take()
 }
 
+/// tmux missing behind a shell, or over ssh, starts fine and only says why on stderr.
+#[test]
+fn a_team_that_never_started_shows_what_its_tmux_said() {
+    let _app = crate::terminal::tests::one_app_at_a_time();
+    let mut command = Command::new("sh");
+    command.args(["-c", "echo 'sh: 1: exec: tmux: not found' >&2; exit 127"]);
+    let error: Rc<RefCell<Option<String>>> = Rc::default();
+    let shown = Rc::clone(&error);
+    let seen = watch(command, move |team, seen, cx| {
+        *shown.borrow_mut() = team.read(cx).error.clone();
+        seen.contains(&Seen::Lead(None))
+    });
+    assert_eq!(seen, [Seen::Lead(None)]);
+    assert_eq!(
+        error.borrow().as_deref(),
+        Some("sh: 1: exec: tmux: not found")
+    );
+}
+
 #[test]
 fn team_breaks_each_teammate_out_to_a_window_of_its_own() {
     let _app = crate::terminal::tests::one_app_at_a_time();

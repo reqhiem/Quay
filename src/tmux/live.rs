@@ -463,7 +463,7 @@ fn the_next_client_attaches_to_the_session_or_starts_it() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !take_changes(&second)
         .iter()
-        .any(|c| matches!(c, Change::Exit))
+        .any(|c| matches!(c, Change::Exit(_)))
     {
         assert!(Instant::now() < deadline, "the session never ended");
         std::thread::sleep(Duration::from_millis(10));

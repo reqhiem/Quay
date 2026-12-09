@@ -4,6 +4,7 @@ use std::io::{self, BufRead, BufReader, Write as _};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::task::{Poll, Waker};
+use std::time::Duration;
 
 use alacritty_terminal::sync::FairMutex;
 
@@ -46,7 +47,8 @@ pub struct PaneInfo {
 pub enum Change {
     /// The panes in window order, the lead first, each alone in its window.
     Panes(Vec<PaneInfo>),
-    Exit,
+    /// With the last line tmux, or a shell or ssh before it, wrote to stderr.
+    Exit(Option<String>),
 }
 
 /// True on tmux older than 3.5, whose sessions end with their client: after a client dies with
@@ -126,10 +128,20 @@ impl ControlClient {
         let mut child = without_inherited_env(&mut command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()?;
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(mut stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
             return Err(io::Error::other("tmux has no pipes"));
         };
+        let (said, last_said) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Bytes, not `lines`: a line that isn't UTF-8 mustn't stop the draining.
+            let lines = BufReader::new(stderr).split(b'\n').map_while(Result::ok);
+            let lines = lines.map(|l| String::from_utf8_lossy(&l).trim().to_owned());
+            let _ = said.send(lines.filter(|l| !l.is_empty()).last());
+        });
         // Commands go out on their own thread: a write tmux doesn't read must not stall the UI.
         let (writer, lines) = mpsc::channel::<String>();
         std::thread::spawn(move || {
@@ -147,7 +159,7 @@ impl ControlClient {
             }),
         });
         let reader = Arc::clone(&shared);
-        std::thread::spawn(move || reader.read(stdout, child));
+        std::thread::spawn(move || reader.read(stdout, child, last_said));
         // A team outlives a Quay that quits or dies, for the next one to attach to. Not
         // `if-shell`: the command it picks replies on its own, out of step with `asked`.
         shared.send(&format!(
@@ -257,7 +269,12 @@ impl Shared {
         }
     }
 
-    fn read(self: Arc<Self>, stdout: ChildStdout, mut child: Child) {
+    fn read(
+        self: Arc<Self>,
+        stdout: ChildStdout,
+        mut child: Child,
+        last_said: mpsc::Receiver<Option<String>>,
+    ) {
         let mut parser = Parser::default();
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
             match parser.line(&line) {
@@ -288,11 +305,13 @@ impl Shared {
                 _ => {}
             }
         }
+        // Bounded: a process tmux started may hold stderr open past its exit.
+        let said = last_said.recv_timeout(Duration::from_millis(500));
         let mut state = self.state.lock();
         for pane in state.panes.values() {
             pane.inbox.lock().close();
         }
-        self.change(&mut state, Change::Exit);
+        self.change(&mut state, Change::Exit(said.ok().flatten()));
         drop(state);
         let _ = child.wait();
     }
