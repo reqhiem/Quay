@@ -137,7 +137,7 @@ pub fn ssh_error(e: &io::Error) -> Option<&SshError> {
 }
 
 /// What an ssh run says about the host: `None` when ssh ran the command, whatever it returned.
-fn ssh_failure(code: Option<i32>, stderr: &str) -> Option<SshFailure> {
+pub(crate) fn ssh_failure(code: Option<i32>, stderr: &str) -> Option<SshFailure> {
     // ssh exits 255 on its own errors; any other status is the remote command's.
     if code != Some(255) {
         return None;
