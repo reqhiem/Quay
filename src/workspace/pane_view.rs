@@ -2,7 +2,7 @@ use std::any::Any;
 
 use super::pane::PaneView;
 use super::*;
-use crate::path_drop::{DraggedPath, path_text};
+use crate::path_drop::{self, DraggedPath, path_text};
 
 impl Workspace {
     pub(super) fn worktree_name(&self, worktree: &Location, cx: &App) -> String {
@@ -149,15 +149,8 @@ impl Workspace {
                 };
                 let primary = cx.theme().primary;
                 let is_terminal = terminal.is_some();
-                let local = host == Host::Local;
-                let accepts = {
-                    let host = host.clone();
-                    move |dragged: &dyn Any, _: &mut Window, _: &mut App| match dragged
-                        .downcast_ref::<DraggedPath>()
-                    {
-                        Some(d) => d.0.host == host,
-                        None => local && dragged.is::<ExternalPaths>(),
-                    }
+                let accepts = move |dragged: &dyn Any, _: &mut Window, _: &mut App| {
+                    path_drop::accepts(dragged, &host)
                 };
                 // The terminal has no click handling of its own, so clicking a pane focuses it here,
                 // unless a team inside already focused the teammate under the click.

@@ -1,10 +1,11 @@
+use std::any::Any;
 use std::path::Path;
 
 use gpui_kit::component::{Icon, ThemeStyled as _, h_flex};
 use gpui_kit::*;
 
 use crate::files::{icon_color, icon_for};
-use crate::project::Location;
+use crate::project::{Host, Location};
 
 pub struct DraggedPath(pub Location);
 
@@ -26,6 +27,14 @@ pub fn drag_label(cx: &App) -> Div {
         .gap_1p5()
         .popover_style(cx)
         .text_size(rems(0.8125))
+}
+
+/// Whether a terminal on `host` takes `dragged`: files from its own host, or the OS's when local.
+pub fn accepts(dragged: &dyn Any, host: &Host) -> bool {
+    match dragged.downcast_ref::<DraggedPath>() {
+        Some(d) => d.0.host == *host,
+        None => *host == Host::Local && dragged.is::<ExternalPaths>(),
+    }
 }
 
 pub fn path_text<'a>(paths: impl IntoIterator<Item = &'a Path>, root: &Path) -> String {
@@ -52,7 +61,21 @@ fn quote(word: &str) -> String {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::path_text;
+    use gpui_kit::ExternalPaths;
+
+    use super::{DraggedPath, accepts, path_text};
+    use crate::project::{Host, Location};
+
+    fn dragged(host: Host) -> DraggedPath {
+        DraggedPath(Location {
+            host,
+            path: "/w/a".into(),
+        })
+    }
+
+    fn ssh(dest: &str) -> Host {
+        Host::Ssh(dest.into())
+    }
 
     fn text(paths: &[&str], root: &str) -> String {
         path_text(paths.iter().map(Path::new), Path::new(root))
@@ -125,5 +148,30 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let path = PathBuf::from(std::ffi::OsString::from_vec(b"/w/\xff".to_vec()));
         assert_eq!(path_text([path.as_path()], Path::new("/w")), "'\u{fffd}' ");
+    }
+
+    #[test]
+    fn files_panel_drag_is_accepted_on_its_own_host() {
+        assert!(accepts(&dragged(Host::Local), &Host::Local));
+        assert!(accepts(&dragged(ssh("box")), &ssh("box")));
+    }
+
+    #[test]
+    fn files_panel_drag_from_another_host_is_refused() {
+        assert!(!accepts(&dragged(Host::Local), &ssh("box")));
+        assert!(!accepts(&dragged(ssh("box")), &Host::Local));
+        assert!(!accepts(&dragged(ssh("box")), &ssh("other")));
+    }
+
+    #[test]
+    fn os_files_are_accepted_only_on_a_local_terminal() {
+        let os = ExternalPaths(["/tmp/a".into()].into_iter().collect());
+        assert!(accepts(&os, &Host::Local));
+        assert!(!accepts(&os, &ssh("box")));
+    }
+
+    #[test]
+    fn other_drags_are_refused() {
+        assert!(!accepts(&"text", &Host::Local));
     }
 }
