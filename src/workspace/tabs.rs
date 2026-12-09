@@ -355,7 +355,11 @@ impl Workspace {
     ) {
         let Some((launch, session)) = (self.all_tabs().filter_map(Tab::panes)).find_map(|tab| {
             let lead = tab.panes.get(&lead)?;
-            Some((lead.launch.clone(), lead.tmux.clone()?))
+            let launch = Launch {
+                agent: Agent::ClaudeCode,
+                ..lead.launch.clone()
+            };
+            Some((launch, lead.tmux.clone()?))
         }) else {
             return;
         };

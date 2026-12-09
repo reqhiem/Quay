@@ -237,8 +237,7 @@ impl Workspace {
     }
 
     /// Teammate `mate` of `team`'s, which runs tmux session `session`, as pane `id`: it exits and
-    /// leaves on the team's word, as its terminal has no program of its own. `launch` is its
-    /// lead's.
+    /// leaves on the team's word, as its terminal has no program of its own.
     #[expect(clippy::too_many_arguments, reason = "each is the teammate's own")]
     pub(super) fn mate_pane(
         &mut self,

@@ -5,6 +5,7 @@ use super::*;
 use crate::agent::session_title;
 use crate::path_drop::{self, DraggedPath, path_text};
 use crate::settings::{Appearance, UsageLabel};
+use crate::usage::stats::Total;
 
 impl Workspace {
     pub(super) fn worktree_name(&self, worktree: &Location, cx: &App) -> String {
@@ -58,7 +59,12 @@ impl Workspace {
             _ => pane_name(pane, cx),
         };
         let counts = cx.global::<Appearance>().usage;
-        let usage = |ctx_only| pane_usage(pane.usage.as_ref(), counts, ctx_only);
+        let total = pane.usage.as_ref().map(|u| &u.total);
+        // A team's total spans its sessions, and a context share belongs to one.
+        let context = (pane.usage.as_ref())
+            .and_then(|u| u.context)
+            .filter(|_| !matches!(pane.view, PaneView::Team(_)));
+        let usage = |ctx_only| pane_usage(total, context, counts, ctx_only);
         let host_label = host.label();
 
         let sans = theme.font_family.clone();
@@ -427,15 +433,20 @@ impl PaneState {
 
 /// "48.2k · ctx 31%" (the count follows the status bar's tokens-or-cost setting), or "—" where
 /// nothing reads the pane's usage; `ctx_only` drops the count where there is a share.
-pub(super) fn pane_usage(usage: Option<&Usage>, counts: UsageLabel, ctx_only: bool) -> String {
-    let Some(usage) = usage else {
+pub(super) fn pane_usage(
+    total: Option<&Total>,
+    context: Option<f32>,
+    counts: UsageLabel,
+    ctx_only: bool,
+) -> String {
+    let Some(total) = total else {
         return "—".into();
     };
     let count = match counts {
-        UsageLabel::Tokens => crate::usage::short(usage.total.tokens.total()),
-        UsageLabel::Cost => usage.total.cost.to_string(),
+        UsageLabel::Tokens => crate::usage::short(total.tokens.total()),
+        UsageLabel::Cost => total.cost.to_string(),
     };
-    match usage.context.map(|c| format!("ctx {:.0}%", c * 100.0)) {
+    match context.map(|c| format!("ctx {:.0}%", c * 100.0)) {
         Some(context) if ctx_only => context,
         Some(context) => format!("{count} · {context}"),
         None => count,
@@ -554,8 +565,7 @@ pub(crate) fn agent_tile(agent: Agent, cx: &App) -> Div {
 #[cfg(test)]
 mod tests {
     // Not a glob: gpui_kit's `test` macro would shadow the std one.
-    use super::{Agent, Fit, PaneState, UsageLabel, fit, pane_state, pane_usage};
-    use crate::usage::stats::Total;
+    use super::{Agent, Fit, PaneState, Total, UsageLabel, fit, pane_state, pane_usage};
     use crate::usage::{Tokens, Usage};
 
     fn usage(input: u64, usd: Option<f64>, context: Option<f32>) -> Usage {
@@ -587,6 +597,14 @@ mod tests {
     #[test]
     fn pane_usage_should_follow_the_setting_and_dash_what_nothing_reads() {
         let full = usage(48_200, Some(1.84), Some(0.31));
+        let pane_usage = |u: Option<&Usage>, counts, ctx_only| {
+            pane_usage(
+                u.map(|u| &u.total),
+                u.and_then(|u| u.context),
+                counts,
+                ctx_only,
+            )
+        };
         assert_eq!(pane_usage(None, UsageLabel::Tokens, false), "—");
         assert_eq!(
             pane_usage(Some(&full), UsageLabel::Tokens, false),
@@ -602,7 +620,10 @@ mod tests {
     #[test]
     fn pane_usage_should_keep_the_count_without_a_context_share() {
         let none = usage(900, None, None);
-        assert_eq!(pane_usage(Some(&none), UsageLabel::Tokens, true), "900");
+        assert_eq!(
+            pane_usage(Some(&none.total), None, UsageLabel::Tokens, true),
+            "900"
+        );
     }
 
     #[test]
