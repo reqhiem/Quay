@@ -219,10 +219,40 @@ fn parse_ssh_aliases(config: &str) -> Vec<String> {
     aliases
 }
 
+/// The hosts to pick from: `aliases` from the SSH config, then any other host a location uses.
+pub fn host_choices<'a>(
+    mut aliases: Vec<String>,
+    used: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    for dest in used {
+        if !aliases.iter().any(|alias| alias == dest) {
+            aliases.push(dest.to_owned());
+        }
+    }
+    aliases
+}
+
+/// Whether the project already has `location`'s folder: a saved `~/…` is the same folder as its
+/// absolute path under `home`, which is where the folder browser saves it.
+pub fn has_folder(existing: &[Location], location: &Location, home: &Path) -> bool {
+    let absolute = |path: &Path| match path.strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => path.to_owned(),
+    };
+    existing.iter().any(|saved| {
+        saved.host == location.host && absolute(&saved.path) == absolute(&location.path)
+    })
+}
+
+/// Whether `host` can be an ssh destination: no spaces, and not an option.
+pub fn valid_host(host: &str) -> bool {
+    !host.is_empty() && !host.contains(char::is_whitespace) && !host.starts_with('-')
+}
+
 /// The SSH location the form describes, or what to fix. `existing` are the project's locations.
 pub fn ssh_location(host: &str, path: &str, existing: &[Location]) -> Result<Location, String> {
     let (host, path) = (host.trim(), path.trim());
-    if host.is_empty() || host.contains(char::is_whitespace) || host.starts_with('-') {
+    if !valid_host(host) {
         return Err("Enter a host as user@host or an alias from your SSH config.".into());
     }
     // `~` and `~/…` are expanded on the host; `~user` is not.
@@ -538,6 +568,33 @@ mod tests {
     fn ssh_aliases_should_skip_patterns_and_hostname_lines() {
         let config = "Host *\n  User me\nhost box  dev # note\n\tHostName 1.2.3.4\nHost=eq !not ?x web*\nHost box\n";
         assert_eq!(parse_ssh_aliases(config), ["box", "dev", "eq"]);
+    }
+
+    #[test]
+    fn host_choices_should_list_aliases_then_used_hosts_once() {
+        let aliases = vec!["work".to_owned(), "box".to_owned()];
+        let chosen = host_choices(aliases, ["me@box", "box", "work", "me@box"]);
+        assert_eq!(chosen, ["work", "box", "me@box"]);
+        assert!(host_choices(Vec::new(), []).is_empty());
+    }
+
+    #[test]
+    fn has_folder_should_match_a_home_path_with_its_absolute_one() {
+        let ssh = |host: &str, path: &str| at(Host::Ssh(host.into()), path);
+        let home = Path::new("/home/me");
+        let saved = [ssh("box", "~/app"), ssh("box", "~"), ssh("other", "/srv/x")];
+        assert!(has_folder(&saved, &ssh("box", "/home/me/app"), home));
+        assert!(has_folder(&saved, &ssh("box", "~/app"), home));
+        assert!(has_folder(&saved, &ssh("box", "/home/me"), home));
+        assert!(has_folder(
+            &[ssh("box", "/home/me/app")],
+            &ssh("box", "~/app"),
+            home
+        ));
+        assert!(!has_folder(&saved, &ssh("box", "/home/me/app2"), home));
+        assert!(!has_folder(&saved, &ssh("other", "/home/me/app"), home));
+        assert!(!has_folder(&saved, &at(Host::Local, "/home/me/app"), home));
+        assert!(has_folder(&saved, &ssh("other", "/srv/x/"), home));
     }
 
     #[test]

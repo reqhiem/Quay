@@ -951,12 +951,9 @@ impl Render for ProjectsSidebar {
         for p in 0..self.projects.len() {
             let mut group = vec![self.project_card(p, cx)];
             if self.projects[p].expanded {
-                let mut cards: Vec<AnyElement> = (0..self.projects[p].locations.len())
+                let cards: Vec<AnyElement> = (0..self.projects[p].locations.len())
                     .flat_map(|l| self.location_cards(p, l, cx))
                     .collect();
-                if let Some((_, form)) = self.adding_ssh.as_ref().filter(|c| c.0 == Some(p)) {
-                    cards.push(form.clone().into_any_element());
-                }
                 group.push(
                     v_flex()
                         .w_full()
@@ -1012,9 +1009,6 @@ impl Render for ProjectsSidebar {
                     .child("No projects yet")
                     .into_any_element(),
             );
-        }
-        if let Some((_, form)) = self.adding_ssh.as_ref().filter(|c| c.0.is_none()) {
-            rows.push(form.clone().into_any_element());
         }
 
         v_flex()
