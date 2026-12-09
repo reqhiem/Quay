@@ -394,17 +394,16 @@ impl Workspace {
     /// still holds. Focus stays where the user is unless it was in the teammate.
     pub(super) fn mate_left(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let focused = window.focused(cx);
-        let mut had_focus = false;
-        let tab = (self.all_tabs_mut().filter_map(Tab::panes_mut))
-            .find(|tab| tab.panes.contains_key(&id));
-        if let Some(tab) = tab
-            && let Some(team) = tab.panes[&id].mate.as_ref().map(|m| m.team.clone())
+        let Some(tab) = (self.all_tabs_mut().filter_map(Tab::panes_mut))
+            .find(|tab| tab.panes.contains_key(&id))
+        else {
+            return;
+        };
+        let had_focus = (tab.panes[&id].view.focus_handle(cx)).contains_focused(window, cx);
+        // The lead is gone once its pane closed or Restart gave it a team of its own.
+        if let Some(team) = tab.panes[&id].mate.as_ref().map(|m| m.team.clone())
             && let Some((lead, mates)) = tab.team(&team)
         {
-            had_focus = tab.panes[&id]
-                .view
-                .focus_handle(cx)
-                .contains_focused(window, cx);
             // The new layout no longer holds the teammate to pick a neighbour by.
             if tab.focused == id {
                 tab.focused = lead;
@@ -414,9 +413,7 @@ impl Workspace {
         }
         // Gone from tmux, so nothing to kill, and its id may be another pane's on a server
         // started again.
-        if let Some(pane) =
-            (self.all_tabs_mut().filter_map(Tab::panes_mut)).find_map(|tab| tab.panes.get_mut(&id))
-        {
+        if let Some(pane) = tab.panes.get_mut(&id) {
             pane.mate = None;
         }
         self.close_pane_now(id, window, cx);
