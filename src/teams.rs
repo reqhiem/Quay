@@ -29,6 +29,10 @@ const SETTLE: Duration = Duration::from_millis(150);
 /// session id, already logged.
 const RESPAWN_WITHIN: Duration = Duration::from_secs(10);
 
+/// A lead that leaves with Claude's "Move to background" can stay dead and unreaped on tmux 3.4
+/// for minutes, and tmux tells nothing more until it reaps it.
+const UNREAPED_GRACE: Duration = Duration::from_secs(2);
+
 pub fn command(launch: &Launch, session: &str, claude: Option<Session>) -> Command {
     let argv =
         launch
@@ -154,6 +158,8 @@ pub struct TeamsView {
     /// [`TeamsView::rang`] as last notified.
     waiting: bool,
     ended: bool,
+    /// Since when the lead is listed dead with no status, and the timer that looks again.
+    unreaped: Option<(Instant, Task<()>)>,
     /// The tab's worktree: where pasted images go, and what dropped paths are relative to.
     worktree: Option<Location>,
     settle: Option<Task<()>>,
@@ -188,6 +194,7 @@ impl TeamsView {
             sent: None,
             waiting: false,
             ended: false,
+            unreaped: None,
             worktree: None,
             settle: None,
             respawn: None,
@@ -212,6 +219,7 @@ impl TeamsView {
         self.layout = None;
         self.declared = None;
         self.sent = None;
+        self.unreaped = None;
         match ControlClient::spawn(command) {
             Ok(client) => {
                 let client = Arc::new(client);
@@ -306,15 +314,20 @@ impl TeamsView {
                 Change::Layout(layout) => self.set_layout(layout, window, cx),
                 Change::Panes(info) => {
                     self.info = info;
-                    // Dead panes stay in the session: with none left running, the team has
-                    // exited as the lead did.
-                    let code = self.info.first().and_then(|lead| lead.exit).flatten();
-                    let all_dead =
-                        !self.info.is_empty() && self.info.iter().all(|i| i.exit.is_some());
-                    if all_dead && !self.ended {
-                        self.ended = true;
-                        cx.emit(TerminalEvent::Exited(code));
+                    let unreaped = self
+                        .info
+                        .first()
+                        .is_some_and(|l| l.dead && l.exit.is_none());
+                    if !unreaped {
+                        self.unreaped = None;
+                    } else if self.unreaped.is_none() {
+                        let look = cx.spawn(async |this, cx| {
+                            cx.background_executor().timer(UNREAPED_GRACE).await;
+                            let _ = this.update(cx, |this, cx| this.end_if_exited(cx));
+                        });
+                        self.unreaped = Some((Instant::now(), look));
                     }
+                    self.end_if_exited(cx);
                     self.settle(cx);
                 }
                 Change::Exit => {
@@ -340,6 +353,15 @@ impl TeamsView {
         self.waiting = self.rang(cx);
         cx.notify();
         false
+    }
+
+    fn end_if_exited(&mut self, cx: &mut Context<Self>) {
+        let unreaped_for = self.unreaped.as_ref().map(|(since, _)| since.elapsed());
+        if let Some(code) = team_exit(&self.info, unreaped_for)
+            && !std::mem::replace(&mut self.ended, true)
+        {
+            cx.emit(TerminalEvent::Exited(code));
+        }
     }
 
     fn set_layout(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
@@ -506,6 +528,15 @@ impl TeamsView {
                 )
             })
     }
+}
+
+/// How the team exited, as its lead did, once no pane runs: dead panes stay in the session. A
+/// lead dead with no status for [`UNREAPED_GRACE`] left cleanly; a teammate's status is awaited.
+fn team_exit(info: &[PaneInfo], lead_unreaped_for: Option<Duration>) -> Option<Option<i32>> {
+    let (lead, mates) = info.split_first()?;
+    let given_up = lead.dead && lead_unreaped_for.is_some_and(|t| t >= UNREAPED_GRACE);
+    let code = lead.exit.or(given_up.then_some(Some(0)))?;
+    mates.iter().all(|m| m.exit.is_some()).then_some(code)
 }
 
 #[derive(Debug, PartialEq)]
