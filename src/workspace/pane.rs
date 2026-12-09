@@ -152,15 +152,18 @@ impl Workspace {
         let view = match launch.agent {
             // ponytail: a remote team needs tmux 3.2+ on the host and isn't checked for it.
             Agent::ClaudeTeams => {
-                let host = launch.location.host.clone();
-                self.sweep(&host);
+                let worktree = Location {
+                    host: launch.location.host.clone(),
+                    path: launch.path.clone(),
+                };
+                self.sweep(&worktree.host);
                 let name = tmux.get_or_insert_with(teams::session_name);
                 let command = teams::command(&launch, name, session);
                 let again = teams::command(&launch, name, session);
                 PaneView::Team(cx.new(|cx| {
                     TeamsView::new(command, window, cx)
                         .with_respawn(again)
-                        .with_image_host(host)
+                        .with_worktree(worktree)
                 }))
             }
             _ => PaneView::Terminal(cx.new(|cx| {

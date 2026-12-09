@@ -1,16 +1,17 @@
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use gpui_kit::{AppContext as _, WindowOptions, WindowingRequest};
+use gpui_kit::{AppContext as _, Focusable as _, WindowOptions, WindowingRequest};
 
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
 use gpui_kit::{px, size};
 
 use super::{Metrics, Status, TeamsView, end, end_if_lead_exited, plan, prefix, stale, sweep};
-use crate::project::Host;
+use crate::project::{Host, Location};
 use crate::terminal::TerminalEvent;
 use crate::tmux::{ControlClient, Layout, PaneId, Rect};
 
@@ -312,6 +313,98 @@ fn team_follows_a_bell_and_an_exit() {
     };
     assert_eq!(*seen.borrow(), [(None, false), (None, true), (exit, false)]);
     assert!(told.get(), "the team notified once a teammate needed input");
+}
+
+#[test]
+fn dropped_path_is_pasted_into_the_teammate_it_lands_on_only() {
+    let _app = crate::terminal::tests::one_app_at_a_time();
+    let Some(server) = Server::new("drop") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let command = server
+        .client("sleep 1; tmux split-window 'exec cat'; tmux split-window 'exit 3'; exec cat");
+    // The teammate's and the lead's screens, whether the teammate took focus, and whether
+    // the dead pane takes drops, unless tmux hasn't reaped it.
+    type Seen = (String, String, bool, Option<bool>);
+    let seen: Rc<RefCell<Option<Seen>>> = Rc::default();
+    let shown = Rc::clone(&seen);
+    gpui_kit::application()
+        .with_windowing(WindowingRequest::Headless)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let worktree = Location {
+                host: Host::Local,
+                path: "/w".into(),
+            };
+            let (window, team) =
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| TeamsView::new(command, window, cx).with_worktree(worktree))
+                })
+                .expect("headless window");
+            let screen = {
+                let team = team.clone();
+                move |cx: &gpui_kit::App, id: PaneId| {
+                    let team = team.read(cx);
+                    let pane = team.panes.iter().find(|p| p.id == id)?;
+                    Some(pane.view.read(cx).text())
+                }
+            };
+            cx.spawn(async move |cx| {
+                let executor = cx.background_executor().clone();
+                let tick = || executor.timer(Duration::from_millis(50));
+                let mut ids = None;
+                for n in 0..400 {
+                    tick().await;
+                    ids = cx.update(|cx| {
+                        let team = team.read(cx);
+                        let ready = team.info.len() == 3 && team.panes.len() == 3;
+                        (ready && (team.info[2].exit.is_some() || n == 399))
+                            .then(|| (team.info[0].id, team.info[1].id, team.info[2].id))
+                    });
+                    if ids.is_some() {
+                        break;
+                    }
+                }
+                if let Some((lead, mate, dead)) = ids {
+                    let _ = cx.update_window(window, |_, window, cx| {
+                        team.update(cx, |team, cx| {
+                            team.drop_paths(mate, [Path::new("/w/src/a.rs")], window, cx)
+                        })
+                    });
+                    for _ in 0..100 {
+                        tick().await;
+                        if cx
+                            .update(|cx| screen(cx, mate))
+                            .is_some_and(|t| t.contains("src/a.rs"))
+                        {
+                            break;
+                        }
+                    }
+                    *shown.borrow_mut() = cx
+                        .update_window(window, |_, window, cx| {
+                            let team = team.read(cx);
+                            let pane = team.panes.iter().find(|p| p.id == mate)?;
+                            let focused = pane.view.focus_handle(cx).is_focused(window);
+                            let reaped = team.info[2].exit.is_some();
+                            let dead = reaped.then(|| team.takes_drops(dead));
+                            Some((screen(cx, mate)?, screen(cx, lead)?, focused, dead))
+                        })
+                        .ok()
+                        .flatten();
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    let (mate, lead, focused, dead) = seen.take().expect("team started");
+    assert!(mate.contains("src/a.rs "), "{mate:?}");
+    assert!(!lead.contains("src/a.rs"), "{lead:?}");
+    assert!(focused, "the teammate took focus");
+    match dead {
+        Some(takes) => assert!(!takes, "a dead teammate takes no drops"),
+        None => eprintln!("tmux hasn't reaped the dead teammate; not checking it"),
+    }
 }
 
 fn assert_dead_teammate_keeps_its_output(script: &str) {
