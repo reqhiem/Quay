@@ -14,9 +14,7 @@ pub type WindowId = u32;
 
 mod layout;
 mod protocol;
-#[cfg(test)]
-pub use layout::Rect;
-pub use layout::{Layout, lead_and_grid};
+pub use layout::Layout;
 pub use protocol::{Event, Parser, send_keys};
 
 /// Replies come back in the order the commands went out.
@@ -39,12 +37,13 @@ pub struct PaneInfo {
     pub dead: bool,
     /// `Some` once tmux knows how the program ended: its exit code, or `None` for a signal.
     pub exit: Option<Option<i32>>,
+    /// Columns and rows.
+    pub size: (u16, u16),
 }
 
 #[derive(Debug)]
 pub enum Change {
-    Layout(Layout),
-    /// The panes in window order, the lead first.
+    /// The panes in window order, the lead first, each alone in its window.
     Panes(Vec<PaneInfo>),
     Exit,
 }
@@ -56,7 +55,7 @@ pub enum Change {
 const BEFORE_3_5: &str = "#{<:#{version},3.5}";
 
 /// tmux starts a pane's title as the host name, which isn't one Claude set.
-const LIST_PANES: &str = "list-panes -s -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{@quay_state} #{?#{==:#{pane_title},#{host}},,#{pane_title}}\t#{pane_start_command}'";
+const LIST_PANES: &str = "list-panes -s -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{pane_width} #{pane_height} #{remain-on-exit} #{pane-border-status} #{@quay_state} #{?#{==:#{pane_title},#{host}},,#{pane_title}}\t#{pane_start_command}'";
 
 /// The `--agent-name` Claude Code started it with, else its title minus Claude's status glyph.
 fn pane_name(title: &str, command: &str) -> String {
@@ -93,6 +92,10 @@ impl Default for Pane {
 #[derive(Default)]
 struct State {
     panes: HashMap<PaneId, Pane>,
+    /// The pane each window keeps when another lands in it.
+    windows: HashMap<WindowId, PaneId>,
+    /// Panes sent to windows of their own that haven't shown up there yet.
+    breaking: Vec<PaneId>,
     changes: Vec<Change>,
     waker: Option<Waker>,
 }
@@ -152,10 +155,11 @@ impl ControlClient {
         // A pane that exits stays, dead, so its exit code can show; closing it is up to the user.
         shared.send("set-option -w remain-on-exit on");
         // A notification whenever a pane's title or hook state changes, it dies, or tmux learns
-        // how: under load that can come after it died. Per pane (`%*`): tmux 3.5 evaluates a
-        // `#{P:...}` loop in a session subscription to nothing.
+        // how: under load that can come after it died; and when Claude changes an option Quay
+        // sets back. Per pane (`%*`): tmux 3.5 evaluates a `#{P:...}` loop in a session
+        // subscription to nothing.
         shared.send(
-            "refresh-client -B 'panes:%*:#{pane_title}#{pane_dead}#{pane_dead_status}#{pane_dead_signal}#{@quay_state}'",
+            "refresh-client -B 'panes:%*:#{pane_title}#{pane_dead}#{pane_dead_status}#{pane_dead_signal}#{@quay_state}#{remain-on-exit}#{pane-border-status}'",
         );
         // The first pane may never see a %layout-change, and pane ids are server-wide.
         shared.ask(
@@ -186,17 +190,14 @@ impl ControlClient {
         }
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) {
-        self.0.send(&format!("refresh-client -C {cols}x{rows}"));
+    /// Sizes the pane's window, which holds only it, to `cols` x `rows`.
+    pub fn sizer(&self, pane: PaneId) -> impl Fn(u16, u16) + 'static {
+        let shared = Arc::clone(&self.0);
+        move |cols, rows| shared.send(&format!("resize-window -t %{pane} -x {cols} -y {rows}"))
     }
 
     pub fn kill_pane(&self, pane: PaneId) {
         self.0.send(&format!("kill-pane -t %{pane}"));
-    }
-
-    pub fn select_layout(&self, layout: &Layout) {
-        self.0
-            .send(&format!("select-layout '{}'", layout.to_tmux()));
     }
 
     pub async fn changes(&self) -> Vec<Change> {
@@ -249,7 +250,7 @@ impl Shared {
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
             match parser.line(&line) {
                 Some(Event::Output(pane, bytes)) => self.output(pane, &bytes),
-                Some(Event::LayoutChange(_, layout)) => self.layout(layout),
+                Some(Event::LayoutChange(window, layout)) => self.layout(window, &layout),
                 Some(Event::WindowClose) => self.ask(LIST_PANES, Ask::Panes),
                 Some(Event::Pause(pane)) => self.paused(pane),
                 Some(Event::Begin) => {
@@ -325,13 +326,23 @@ impl Shared {
         self.ask(&cursor, Ask::Cursor(id));
     }
 
-    fn layout(&self, layout: Layout) {
+    /// Claude Code splits each teammate from a pane of the lead's window and lays that window
+    /// out itself: every pane but the one a window had goes to a window of its own, so the
+    /// workspace sizes each.
+    fn layout(&self, window: WindowId, layout: &Layout) {
+        let ids: Vec<PaneId> = layout.panes().iter().map(|(id, _)| *id).collect();
         let mut state = self.state.lock();
-        for (id, _) in layout.panes() {
-            state.panes.entry(id).or_default();
+        for id in &ids {
+            state.panes.entry(*id).or_default();
         }
-        self.change(&mut state, Change::Layout(layout));
+        let State {
+            windows, breaking, ..
+        } = &mut *state;
+        let strays = strays(windows, breaking, window, &ids);
         drop(state);
+        for id in strays {
+            self.send(&format!("break-pane -d -s %{id}"));
+        }
         self.ask(LIST_PANES, Ask::Panes);
     }
 
@@ -342,12 +353,16 @@ impl Shared {
             Ask::Windows => {
                 let layouts = lines.iter().filter_map(|line| {
                     let line = text(line);
-                    Layout::parse(line.split_once(' ')?.1)
+                    let (window, layout) = line.split_once(' ')?;
+                    Some((
+                        window.strip_prefix('@')?.parse().ok()?,
+                        Layout::parse(layout)?,
+                    ))
                 });
-                for layout in layouts {
+                for (window, layout) in layouts {
                     // Control mode sends an attached session's screens no output.
                     let ids: Vec<PaneId> = layout.panes().iter().map(|(id, _)| *id).collect();
-                    self.layout(layout);
+                    self.layout(window, &layout);
                     ids.into_iter().for_each(|id| self.redraw(id));
                 }
             }
@@ -359,13 +374,23 @@ impl Shared {
                         let line = text(line);
                         // Status and signal stay empty until tmux reaps the pane's process,
                         // which can be after it lists the pane dead.
-                        let mut fields = line.splitn(8, ' ');
+                        let mut fields = line.splitn(12, ' ');
                         let id = fields.next()?.strip_prefix('%')?.parse().ok()?;
                         let dead = fields.next()? == "1";
                         let status = fields.next()?.parse().ok();
                         let signaled = !fields.next()?.is_empty();
                         let history: usize = fields.next()?.parse().ok()?;
                         let limit: usize = fields.next()?.parse().ok()?;
+                        let cols = fields.next()?.parse().ok()?;
+                        let rows = fields.next()?.parse().ok()?;
+                        // Claude Code starts each teammate with `failed`, which drops a clean
+                        // exit unseen, and gives the lead's window a border row.
+                        if fields.next()? != "on" {
+                            self.send(&format!("set-option -p -t %{id} remain-on-exit on"));
+                        }
+                        if fields.next()? != "off" {
+                            self.send(&format!("set-option -w -t %{id} pane-border-status off"));
+                        }
                         let asks = fields.next()? == "needs-input";
                         let (title, command) =
                             fields.next().unwrap_or_default().split_once('\t')?;
@@ -375,6 +400,7 @@ impl Shared {
                             asks,
                             dead,
                             exit: (dead && (status.is_some() || signaled)).then_some(status),
+                            size: (cols, rows),
                         };
                         Some((info, history < limit))
                     })
@@ -434,6 +460,29 @@ impl Shared {
             }
         }
     }
+}
+
+/// The panes of `window`'s new layout `ids` to break out: all but the one it kept, else its first,
+/// and but those already on their way out, which is where they are noted.
+fn strays(
+    windows: &mut HashMap<WindowId, PaneId>,
+    breaking: &mut Vec<PaneId>,
+    window: WindowId,
+    ids: &[PaneId],
+) -> Vec<PaneId> {
+    let had = windows.get(&window).filter(|id| ids.contains(id));
+    let Some(&kept) = had.or(ids.first()) else {
+        return Vec::new();
+    };
+    windows.insert(window, kept);
+    breaking.retain(|id| *id != kept);
+    let strays: Vec<PaneId> = ids
+        .iter()
+        .copied()
+        .filter(|id| *id != kept && !breaking.contains(id))
+        .collect();
+    breaking.extend(&strays);
+    strays
 }
 
 /// Bytes that redraw a dead pane, minus the blank rows and the "Pane is dead" line tmux adds

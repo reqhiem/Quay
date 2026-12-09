@@ -1,4 +1,3 @@
-use super::pane::PaneView;
 use super::pane_view::pane_name;
 use super::*;
 use crate::drag::landing;
@@ -472,15 +471,7 @@ impl PaneTab {
             || (self.agent, self.agent.label().to_owned()),
             |pane| (pane.launch.agent, pane_name(pane, cx)),
         );
-        let count = self
-            .panes
-            .values()
-            .map(|pane| match pane.view {
-                PaneView::Team(_) => pane.running(cx).max(1),
-                PaneView::Terminal(_) => 1,
-            })
-            .sum();
-        (agent, name, count)
+        (agent, name, self.panes.len())
     }
 }
 

@@ -1,8 +1,10 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
+use super::pane::PaneView;
 use super::*;
 use crate::drag::landing;
+use crate::tmux;
 
 pub(super) struct PaneTab {
     /// Stable across reordering and closes, unlike an index; keys the history.
@@ -32,18 +34,59 @@ impl PaneTab {
     }
 
     fn saved(&self, cx: &App) -> SavedTab {
+        // Teammates end with Quay: a restored team starts without them.
+        let mut mates = self.panes.iter().filter(|(_, p)| p.mate.is_some());
+        let layout = mates.try_fold(self.layout.clone(), |layout, (id, _)| layout.remove(*id));
+        let layout = layout.unwrap_or_else(|| self.layout.clone());
         SavedTab::Panes {
             agent: self.agent,
-            layout: SavedLayout::of(&self.layout, &|id| self.panes[&id].saved(), &|id| {
+            layout: SavedLayout::of(&layout, &|id| self.panes[&id].saved(), &|id| {
                 self.ratio(id, cx)
             }),
-            focused: self
-                .layout
+            focused: layout
                 .panes()
                 .iter()
                 .position(|id| *id == self.focused)
                 .unwrap_or(0),
         }
+    }
+
+    /// The lead pane of `team`, and its teammates' panes oldest first.
+    fn team(&self, team: &Entity<TeamsView>) -> Option<(PaneId, Vec<PaneId>)> {
+        let lead = self.panes.iter().find_map(|(id, pane)| match &pane.view {
+            PaneView::Team(t) if t == team => Some(*id),
+            _ => None,
+        })?;
+        let mut mates: Vec<PaneId> = (self.panes.iter())
+            .filter(|(_, p)| p.mate.as_ref().is_some_and(|m| m.team == *team))
+            .map(|(id, _)| *id)
+            .collect();
+        mates.sort_unstable();
+        Some((lead, mates))
+    }
+
+    /// Lays the team out as Quay first does with `after` as its teammates, if the layout is still
+    /// that with `before`.
+    /// ponytail: a divider the user dragged counts as untouched and is reset; compare ratios too
+    /// if that bothers anyone.
+    fn relay_team(
+        &mut self,
+        lead: PaneId,
+        before: &[PaneId],
+        after: &[PaneId],
+        cx: &mut App,
+    ) -> bool {
+        if !self.layout.same_shape(&layout::team(lead, before).0) {
+            return false;
+        }
+        let (layout, ratios) = layout::team(lead, after);
+        self.layout = layout;
+        // A split's id names another split once teammates change, so none keeps its state.
+        self.splits = (ratios.iter())
+            .map(|(id, _)| (*id, cx.new(|_| ResizableState::default())))
+            .collect();
+        *self.ratios.borrow_mut() = ratios.into_iter().collect();
+        true
     }
 
     pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -292,6 +335,76 @@ impl Workspace {
         self.sync_sidebar(cx);
         self.save_tabs(cx);
         cx.notify();
+    }
+
+    /// Puts teammate `mate` of the team led by pane `lead` in a pane of its own: where Quay
+    /// first lays a team out while its layout is still that, else beside the newest teammate.
+    pub(super) fn mate_joined(
+        &mut self,
+        lead: PaneId,
+        team: Entity<TeamsView>,
+        mate: tmux::PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(launch) = (self.all_tabs().filter_map(Tab::panes))
+            .find_map(|tab| Some(tab.panes.get(&lead)?.launch.clone()))
+        else {
+            return;
+        };
+        let id = self.next_pane_id();
+        let Some(pane) = self.mate_pane(id, launch, team.clone(), mate, window, cx) else {
+            return;
+        };
+        let Some(tab) = (self.all_tabs_mut().filter_map(Tab::panes_mut))
+            .find(|tab| tab.panes.contains_key(&lead))
+        else {
+            return;
+        };
+        let Some((lead, mates)) = tab.team(&team) else {
+            return;
+        };
+        let after = [mates.as_slice(), &[id]].concat();
+        if !tab.relay_team(lead, &mates, &after, cx) {
+            let (target, axis) = match mates.last() {
+                Some(newest) => (*newest, Axis::Vertical),
+                None => (lead, Axis::Horizontal),
+            };
+            tab.layout.split(target, id, axis);
+            tab.splits.insert(id, cx.new(|_| ResizableState::default()));
+        }
+        tab.panes.insert(id, pane);
+        self.sync_sidebar(cx);
+        self.save_tabs(cx);
+        cx.notify();
+    }
+
+    /// Closes teammate pane `id`, gone from tmux, laying the team out again if Quay's layout
+    /// still holds. Focus stays where the user is unless it was in the teammate.
+    pub(super) fn mate_left(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = window.focused(cx);
+        let mut had_focus = false;
+        let tab = (self.all_tabs_mut().filter_map(Tab::panes_mut))
+            .find(|tab| tab.panes.contains_key(&id));
+        if let Some(tab) = tab
+            && let Some(team) = tab.panes[&id].mate.as_ref().map(|m| m.team.clone())
+            && let Some((lead, mates)) = tab.team(&team)
+        {
+            had_focus = tab.panes[&id]
+                .view
+                .focus_handle(cx)
+                .contains_focused(window, cx);
+            // The new layout no longer holds the teammate to pick a neighbour by.
+            if tab.focused == id {
+                tab.focused = lead;
+            }
+            let after: Vec<PaneId> = mates.iter().copied().filter(|m| *m != id).collect();
+            tab.relay_team(lead, &mates, &after, cx);
+        }
+        self.close_pane_now(id, window, cx);
+        if !had_focus && let Some(focused) = focused {
+            window.focus(&focused, cx);
+        }
     }
 
     pub(super) fn active_tab_mut(&mut self) -> Option<&mut Tab> {
@@ -804,6 +917,9 @@ impl Workspace {
         let Some(tab) = self.active_tab().and_then(Tab::panes) else {
             return;
         };
+        // A split a closed pane took with it is never laid out.
+        let splits = tab.layout.splits();
+        tab.ratios.borrow_mut().retain(|id, _| splits.contains(id));
         let pending: Vec<_> = tab
             .ratios
             .borrow()

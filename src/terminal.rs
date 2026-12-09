@@ -52,9 +52,14 @@ pub struct TerminalView {
     opened_links: Vec<String>,
     /// The last cell a motion report went out for, so moving within a cell sends nothing.
     mouse_cell: Option<(usize, usize)>,
-    /// A tmux pane: tmux sizes it from the layout and answers terminal queries itself.
-    tmux: bool,
+    /// A tmux pane's: sizes its window to what fits, which tmux confirms with the pane's new
+    /// size. tmux answers terminal queries itself.
+    sizer: Option<Box<dyn Fn(u16, u16)>>,
+    /// The size last asked of `sizer`.
+    asked: (usize, usize),
     waiting: bool,
+    /// A Claude Code hook said the program waits on the user.
+    asks: bool,
     _reader: Option<Task<()>>,
     _keys: Subscription,
 }
@@ -92,7 +97,7 @@ impl TerminalView {
                 (None, None, None)
             }
         };
-        let view = Self::with(emulator, pty, writer, reader, false, cx);
+        let view = Self::with(emulator, pty, writer, reader, None, cx);
         window.focus(&view.focus, cx);
         view
     }
@@ -101,13 +106,14 @@ impl TerminalView {
     pub(crate) fn tmux_pane(
         inbox: Arc<FairMutex<Inbox>>,
         keys: impl Fn(&[u8]) + 'static,
-        cols: usize,
-        rows: usize,
+        sizer: impl Fn(u16, u16) + 'static,
+        (cols, rows): (u16, u16),
         cx: &mut Context<Self>,
     ) -> Self {
         let reader = Some(pump(inbox, cx));
-        let emulator = Emulator::new(cols, rows);
-        Self::with(emulator, None, Some(Box::new(keys)), reader, true, cx)
+        let emulator = Emulator::new(cols.into(), rows.into());
+        let sizer: Option<Box<dyn Fn(u16, u16)>> = Some(Box::new(sizer));
+        Self::with(emulator, None, Some(Box::new(keys)), reader, sizer, cx)
     }
 
     fn with(
@@ -115,7 +121,7 @@ impl TerminalView {
         pty: Option<Pty>,
         writer: Option<Sink>,
         reader: Option<Task<()>>,
-        tmux: bool,
+        sizer: Option<Box<dyn Fn(u16, u16)>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
@@ -150,8 +156,10 @@ impl TerminalView {
             image_host: None,
             #[cfg(test)]
             opened_links: Vec::new(),
-            tmux,
+            sizer,
+            asked: (0, 0),
             waiting: false,
+            asks: false,
             _reader: reader,
             _keys: keys,
         }
@@ -465,7 +473,7 @@ impl TerminalView {
 
     fn feed(&mut self, bytes: &[u8]) {
         let replies = self.emulator.feed(bytes);
-        if !replies.is_empty() && !self.tmux {
+        if !replies.is_empty() && self.sizer.is_none() {
             self.write(&replies);
         }
         self.waiting |= self.emulator.take_bell();
@@ -480,7 +488,13 @@ impl TerminalView {
     /// it when it waits for them. ponytail: output after the bell never clears it, as a TUI
     /// redraws constantly; only typing does.
     pub(crate) fn needs_input(&self) -> bool {
-        self.waiting
+        self.waiting || self.asks
+    }
+
+    pub(crate) fn set_asks(&mut self, asks: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.asks, asks) != asks {
+            cx.notify();
+        }
     }
 
     pub(crate) fn title(&self) -> Option<String> {
@@ -507,18 +521,36 @@ impl TerminalView {
     }
 
     pub(crate) fn set_size(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) {
-        self.resize(cols, rows, self.cell);
-        cx.notify();
+        if self.resize(cols, rows, self.cell) {
+            cx.notify();
+        }
     }
 
-    fn resize(&mut self, cols: usize, rows: usize, cell: Size<Pixels>) {
+    /// Whether the size changed.
+    fn resize(&mut self, cols: usize, rows: usize, cell: Size<Pixels>) -> bool {
         let term = &mut self.emulator.term;
         if (term.columns(), term.screen_lines()) == (cols, rows) {
-            return;
+            return false;
         }
         term.resize(TermSize::new(cols, rows));
         if let Some(pty) = &mut self.pty {
             pty.on_resize(window_size(cols, rows, cell));
+        }
+        true
+    }
+
+    /// Takes `cols` x `rows`, or asks tmux for them.
+    fn fit(&mut self, cols: usize, rows: usize, cell: Size<Pixels>) {
+        match &self.sizer {
+            None => {
+                self.resize(cols, rows, cell);
+            }
+            Some(sizer) if self.asked != (cols, rows) => {
+                self.asked = (cols, rows);
+                let clamp = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+                sizer(clamp(cols), clamp(rows));
+            }
+            Some(_) => {}
         }
     }
 }
@@ -633,7 +665,6 @@ impl Render for TerminalView {
         self.hovered_link = hovered.clone();
         let view = cx.entity();
         let focus = self.focus.clone();
-        let tmux = self.tmux;
 
         div()
             .id(("terminal", cx.entity_id()))
@@ -676,9 +707,7 @@ impl Render for TerminalView {
                         let focused = focus.is_focused(window);
                         let (frame, hollow) = view.update(cx, |view, _| {
                             view.origin = bounds.origin;
-                            if !tmux {
-                                view.resize(cols, rows, cell);
-                            }
+                            view.fit(cols, rows, cell);
                             view.emulator
                                 .frame(fg, bg, selected, focused, hovered.as_ref())
                         });
@@ -716,10 +745,6 @@ pub(crate) const PADDING: Size<Rems> = Size {
     width: rems(1.),
     height: rems(0.75),
 };
-
-pub(crate) fn cell_size(window: &Window, cx: &App) -> Size<Pixels> {
-    mono(window, cx).2
-}
 
 fn link_modifier(modifiers: &Modifiers) -> bool {
     (modifiers.control || modifiers.platform) && !modifiers.shift && !modifiers.alt

@@ -5,43 +5,17 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use gpui_kit::{AppContext as _, Focusable as _, WindowOptions, WindowingRequest};
+use gpui_kit::{App, AppContext as _, Entity, WindowOptions, WindowingRequest};
 
 // Not `super::*`: gpui_kit's glob brings its own `test` macro, which shadows `#[test]`.
-use gpui_kit::{px, size};
-
 use super::{
-    Metrics, Status, TeamsView, UNREAPED_GRACE, end, end_if_lead_exited, plan, prefix, stale,
-    sweep, team_exit,
+    Status, TeamEvent, TeamsView, UNREAPED_GRACE, end, end_if_lead_exited, pane_exit, prefix,
+    stale, sweep,
 };
-use crate::project::{Host, Location};
+use crate::path_drop::path_text;
+use crate::project::Host;
 use crate::terminal::TerminalEvent;
-use crate::tmux::{ControlClient, Layout, PaneId, PaneInfo, Rect};
-
-/// Whether every container's children tile it as tmux needs: side by side (or stacked) with
-/// 1-cell borders, each as tall (or wide) as the container.
-fn adds_up(layout: &Layout) -> bool {
-    let (rect, children, row) = match layout {
-        Layout::Pane(..) => return true,
-        Layout::Row(rect, children) => (rect, children, true),
-        Layout::Column(rect, children) => (rect, children, false),
-    };
-    let (mut at, end) = match row {
-        true => (rect.x, rect.x + rect.width + 1),
-        false => (rect.y, rect.y + rect.height + 1),
-    };
-    let tiled = children.iter().all(|child| {
-        let c = child.rect();
-        let (start, len, across) = match row {
-            true => (c.x, c.width, (c.y, c.height) == (rect.y, rect.height)),
-            false => (c.y, c.height, (c.x, c.width) == (rect.x, rect.width)),
-        };
-        let ok = start == at && across && adds_up(child);
-        at += len + 1;
-        ok
-    });
-    tiled && at == end
-}
+use crate::tmux::{ControlClient, PaneId, PaneInfo};
 
 #[test]
 fn status_should_say_exited_only_for_a_clean_exit() {
@@ -63,13 +37,14 @@ fn pane(dead: bool, exit: Option<Option<i32>>) -> PaneInfo {
         asks: false,
         dead,
         exit,
+        size: (80, 24),
     }
 }
 
 #[test]
-fn team_exit_should_count_a_lead_dead_with_no_status_as_clean_after_the_grace() {
-    let unreaped = [pane(true, None)];
-    let after = |t| team_exit(&unreaped, t);
+fn pane_exit_should_count_a_lead_dead_with_no_status_as_clean_after_the_grace() {
+    let unreaped = pane(true, None);
+    let after = |t| pane_exit(Some(&unreaped), t);
     assert_eq!(
         [None, Some(Duration::ZERO), Some(UNREAPED_GRACE)].map(after),
         [None, None, Some(Some(0))]
@@ -77,15 +52,18 @@ fn team_exit_should_count_a_lead_dead_with_no_status_as_clean_after_the_grace() 
 }
 
 #[test]
-fn team_exit_should_take_a_status_that_comes_late_over_the_grace() {
-    let failed = [pane(true, Some(Some(3)))];
-    assert_eq!(team_exit(&failed, Some(UNREAPED_GRACE)), Some(Some(3)));
+fn pane_exit_should_take_a_status_that_comes_late_over_the_grace() {
+    let failed = pane(true, Some(Some(3)));
+    assert_eq!(
+        pane_exit(Some(&failed), Some(UNREAPED_GRACE)),
+        Some(Some(3))
+    );
 }
 
 #[test]
-fn team_exit_should_wait_for_a_teammate_dead_with_no_status() {
-    let team = [pane(true, Some(Some(0))), pane(true, None)];
-    assert_eq!(team_exit(&team, Some(UNREAPED_GRACE)), None);
+fn pane_exit_should_end_a_lead_tmux_no_longer_lists_and_not_a_running_one() {
+    assert_eq!(pane_exit(None, None), Some(None));
+    assert_eq!(pane_exit(Some(&pane(false, None)), None), None);
 }
 
 #[test]
@@ -93,41 +71,6 @@ fn status_should_hide_a_bell_only_while_the_pane_is_focused() {
     assert_eq!(Status::of(None, true, true), Status::Running);
     assert_eq!(Status::of(None, false, true), Status::Running);
     assert_eq!(Status::of(Some(Some(3)), true, true), Status::Failed);
-}
-
-#[test]
-fn plan_should_fit_every_pane_in_its_rectangle_with_a_layout_tmux_takes() {
-    let metrics = Metrics {
-        size: size(px(1400.), px(900.)),
-        cell: size(px(7.3), px(17.)),
-        chrome: size(px(16.), px(42.)),
-    };
-    for n in 1..=7 {
-        let order: Vec<PaneId> = (10..10 + n).collect();
-        let (rects, layout) = plan(&order, metrics);
-        let layout = layout.expect("fits");
-        assert_eq!(Layout::parse(&layout.to_tmux()).as_ref(), Some(&layout));
-        assert!(adds_up(&layout), "{n} panes: {}", layout.to_tmux());
-        let panes = layout.panes();
-        assert_eq!(panes.iter().map(|(id, _)| *id).collect::<Vec<_>>(), order);
-        for ((_, cells), rect) in panes.iter().zip(&rects) {
-            let room = rect.size - metrics.chrome;
-            assert!(
-                metrics.cell.width * f32::from(cells.width) <= room.width
-                    && metrics.cell.height * f32::from(cells.height) <= room.height,
-                "{n} panes: {cells:?} in {rect:?}"
-            );
-            assert!(rect.right() <= px(1400.) && rect.bottom() <= px(900.));
-        }
-    }
-    let (rects, layout) = plan(&[1, 2, 3, 4], metrics);
-    // The lead keeps every column that fits; the grid loses only what the shared rows cost.
-    let lead = layout.expect("fits").panes()[0].1;
-    assert_eq!(
-        lead.width,
-        ((rects[0].size.width - px(16.)) / px(7.3)) as u16
-    );
-    assert_eq!(rects[0].size.width, px(560.));
 }
 
 fn tmux(server: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
@@ -219,18 +162,49 @@ impl Drop for Server {
     }
 }
 
-#[test]
-fn team_panes_take_our_layout_after_the_program_splits() {
-    let _app = crate::terminal::tests::one_app_at_a_time();
-    let Some(server) = Server::new("teams") else {
-        eprintln!("tmux not installed; skipping");
-        return;
+/// Whether no window of session `t` holds two panes.
+fn one_per_window(server: &str) -> bool {
+    let out = tmux(
+        server,
+        &["list-panes", "-s", "-t", "t", "-F", "#{window_id}"],
+    );
+    let Ok(out) = out else {
+        return false;
     };
-    let command = server.client("tmux split-window -h; tmux split-window -v; exec sh");
+    let mut windows: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(String::from)
+        .collect();
+    let n = windows.len();
+    windows.sort();
+    windows.dedup();
+    n > 0 && windows.len() == n
+}
 
-    type Settled = (Vec<PaneId>, Vec<(PaneId, Rect)>);
-    let seen: Rc<RefCell<Option<Settled>>> = Rc::default();
-    let shown = Rc::clone(&seen);
+/// What a team emitted: a teammate's events, and the lead's exit.
+#[derive(Clone, Debug, PartialEq)]
+enum Seen {
+    Mate(TeamEvent),
+    Lead(Option<i32>),
+}
+
+fn joined(seen: &[Seen]) -> Vec<PaneId> {
+    seen.iter()
+        .filter_map(|s| match s {
+            Seen::Mate(TeamEvent::Joined(id)) => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Runs a team on `command` in a headless app, giving `step` what it emitted so far every
+/// 50 ms until `step` says it's done or 20 s pass; then what it emitted.
+fn watch(
+    command: Command,
+    mut step: impl FnMut(&Entity<TeamsView>, &[Seen], &mut App) -> bool + 'static,
+) -> Vec<Seen> {
+    let seen: Rc<RefCell<Vec<Seen>>> = Rc::default();
+    let log = Rc::clone(&seen);
     gpui_kit::application()
         .with_windowing(WindowingRequest::Headless)
         .run(move |cx| {
@@ -239,21 +213,22 @@ fn team_panes_take_our_layout_after_the_program_splits() {
                 cx.new(|cx| TeamsView::new(command, window, cx))
             })
             .expect("headless window");
+            let (mates, lead) = (Rc::clone(&log), Rc::clone(&log));
+            cx.subscribe(&team, move |_, event: &TeamEvent, _| {
+                mates.borrow_mut().push(Seen::Mate(event.clone()));
+            })
+            .detach();
+            cx.subscribe(&team, move |_, TerminalEvent::Exited(code), _| {
+                lead.borrow_mut().push(Seen::Lead(*code));
+            })
+            .detach();
             cx.spawn(async move |cx| {
-                for _ in 0..100 {
+                for _ in 0..400 {
                     cx.background_executor()
                         .timer(Duration::from_millis(50))
                         .await;
-                    let state = cx.update(|cx| {
-                        let team = team.read(cx);
-                        let order: Vec<PaneId> = team.info.iter().map(|i| i.id).collect();
-                        let layout = team.layout.as_ref()?;
-                        let ours = plan(&order, team.metrics?).1?;
-                        (order.len() == 3 && layout.panes() == ours.panes())
-                            .then(|| (order, layout.panes()))
-                    });
-                    if let Some(state) = state {
-                        *shown.borrow_mut() = Some(state);
+                    let seen = log.borrow().clone();
+                    if cx.update(|cx| step(&team, &seen, cx)) {
                         break;
                     }
                 }
@@ -261,185 +236,136 @@ fn team_panes_take_our_layout_after_the_program_splits() {
             })
             .detach();
         });
-    let (order, panes) = seen.take().expect("team settled in our layout");
-    let lead = panes
-        .iter()
-        .find(|(id, _)| *id == order[0])
-        .expect("lead")
-        .1;
-    assert_eq!((lead.x, lead.y), (0, 0), "lead on the left");
-    let window = panes.iter().map(|(_, r)| r.y + r.height).max().unwrap_or(0);
-    assert_eq!(lead.height, window, "lead spans the full height");
-    assert!(
-        panes
-            .iter()
-            .all(|(id, r)| *id == order[0] || r.x > lead.width),
-        "{panes:?}"
-    );
+    seen.take()
 }
 
 #[test]
-fn team_follows_a_bell_and_an_exit() {
+fn team_breaks_each_teammate_out_to_a_window_of_its_own() {
+    let _app = crate::terminal::tests::one_app_at_a_time();
+    let Some(server) = Server::new("windows") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    // As Claude Code splits the lead, then a teammate still in the lead's window.
+    let command = server.client(
+        "sleep 1; p=$(tmux split-window -d -h -l 70% -P -F '#{pane_id}' 'exec sleep 30'); \
+         tmux split-window -d -v -t $p 'exec sleep 30'; exec sleep 30",
+    );
+    let name = server.name.clone();
+    let seen = watch(command, move |_, seen, _| {
+        joined(seen).len() == 2 && one_per_window(&name)
+    });
+    assert_eq!(joined(&seen).len(), 2, "{seen:?}");
+    assert_eq!(seen.len(), 2, "nothing left or exited: {seen:?}");
+    assert!(one_per_window(&server.name));
+}
+
+#[test]
+fn team_tells_a_teammates_bell_and_how_it_exited() {
     let _app = crate::terminal::tests::one_app_at_a_time();
     let Some(server) = Server::new("status") else {
         eprintln!("tmux not installed; skipping");
         return;
     };
-    // Splits once the client has asked for remain-on-exit, or the dead pane would vanish.
+    // The clean exit sets `remain-on-exit failed` first, as Claude Code does.
     let command = server.client(
-        "sleep 1; tmux split-window 'printf \"\\a\"; exec sleep 30'; \
-         tmux split-window 'exit 3'; exec sleep 30",
+        "sleep 1; tmux split-window -d 'printf \"\\a\"; exec sleep 30'; \
+         tmux split-window -d 'tmux set-option -p remain-on-exit failed; sleep 3; exit 0'; \
+         tmux split-window -d 'sleep 1; exit 3'; exec sleep 30",
     );
-    type Seen = Vec<(Option<Option<i32>>, bool)>;
-    let seen: Rc<RefCell<Seen>> = Rc::default();
-    let shown = Rc::clone(&seen);
-    // What the workspace, which only observes the team, is told.
-    let told: Rc<Cell<bool>> = Rc::default();
-    let told_in = Rc::clone(&told);
-    let unreaped: Rc<Cell<bool>> = Rc::default();
-    let unreaped_in = Rc::clone(&unreaped);
-    let name = server.name.clone();
-    gpui_kit::application()
-        .with_windowing(WindowingRequest::Headless)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            let (_, team) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| TeamsView::new(command, window, cx))
-            })
-            .expect("headless window");
-            cx.observe(&team, move |team, cx| {
-                told_in.set(told_in.get() || team.read(cx).rang(cx));
-            })
-            .detach();
-            cx.spawn(async move |cx| {
-                for tick in 0..400 {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    let state = cx.update(|cx| {
-                        let team = team.read(cx);
-                        let state: Seen = team
-                            .info
-                            .iter()
-                            .map(|i| {
-                                let pane = team.panes.iter().find(|p| p.id == i.id);
-                                let waiting = pane.is_some_and(|p| p.view.read(cx).needs_input());
-                                (i.exit, waiting)
-                            })
-                            .collect();
-                        let exited = state.len() == 3 && (state[2].0.is_some() || tick == 399);
-                        (exited && state[1].1).then_some(state)
-                    });
-                    if let Some(state) = state {
-                        unreaped_in.set(state[2].0.is_none() && has_unreaped_pane(&name));
-                        *shown.borrow_mut() = state;
-                        break;
-                    }
-                }
-                cx.update(|cx| cx.quit());
-            })
-            .detach();
-        });
-    let exit = if unreaped.get() {
-        eprintln!("tmux hasn't reaped the dead pane; it hasn't exited yet");
-        None
+    let rang: Rc<Cell<bool>> = Rc::default();
+    let rang_in = Rc::clone(&rang);
+    let seen = watch(command, move |team, seen, cx| {
+        let views = joined(seen)
+            .into_iter()
+            .filter_map(|id| team.read(cx).view(id));
+        rang_in.set(rang_in.get() || views.into_iter().any(|v| v.read(cx).needs_input()));
+        let exits = seen
+            .iter()
+            .filter(|s| matches!(s, Seen::Mate(TeamEvent::Exited(..))));
+        rang_in.get() && exits.count() == 2
+    });
+    let mut exits: Vec<Option<i32>> = seen
+        .iter()
+        .filter_map(|s| match s {
+            Seen::Mate(TeamEvent::Exited(_, code)) => Some(*code),
+            _ => None,
+        })
+        .collect();
+    exits.sort_unstable();
+    if exits == [Some(0), Some(0)] && has_unreaped_pane(&server.name) {
+        eprintln!("tmux hasn't reaped the failed teammate, so it counts as clean");
     } else {
-        Some(Some(3))
-    };
-    assert_eq!(*seen.borrow(), [(None, false), (None, true), (exit, false)]);
-    assert!(told.get(), "the team notified once a teammate needed input");
+        assert_eq!(exits, [Some(0), Some(3)], "{seen:?}");
+    }
+    assert!(rang.get(), "a teammate's bell reached its terminal");
+    assert!(
+        !seen
+            .iter()
+            .any(|s| matches!(s, Seen::Mate(TeamEvent::Left(_)))),
+        "{seen:?}"
+    );
 }
 
 #[test]
-fn dropped_path_is_pasted_into_the_teammate_it_lands_on_only() {
+fn a_teammate_killed_leaves_and_a_crashed_lead_leaves_the_rest_running() {
+    let _app = crate::terminal::tests::one_app_at_a_time();
+    let Some(server) = Server::new("left") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let command = server.client(
+        "sleep 1; tmux split-window -d 'exec sleep 30'; \
+         p=$(tmux split-window -d -P -F '#{pane_id}' 'exec sleep 30'); \
+         sleep 1; tmux kill-pane -t $p; sleep 1; kill -9 $$",
+    );
+    let seen = watch(command, |_, seen, _| {
+        seen.iter().any(|s| matches!(s, Seen::Lead(_)))
+    });
+    let mates = joined(&seen);
+    assert_eq!(mates.len(), 2, "{seen:?}");
+    // Which joined first depends on which tmux broke out first.
+    let left: Vec<PaneId> = (seen.iter())
+        .filter_map(|s| match s {
+            Seen::Mate(TeamEvent::Left(id)) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert!(left.len() == 1 && mates.contains(&left[0]), "{seen:?}");
+    assert_eq!(seen.last(), Some(&Seen::Lead(None)), "a signal: {seen:?}");
+}
+
+/// A path dropped on a team's pane is pasted into its lead, as on any terminal (#204).
+#[test]
+fn text_pasted_into_the_lead_reaches_the_lead_only() {
     let _app = crate::terminal::tests::one_app_at_a_time();
     let Some(server) = Server::new("drop") else {
         eprintln!("tmux not installed; skipping");
         return;
     };
-    let command = server
-        .client("sleep 1; tmux split-window 'exec cat'; tmux split-window 'exit 3'; exec cat");
-    // The teammate's and the lead's screens, whether the teammate took focus, and whether
-    // the dead pane takes drops, unless tmux hasn't reaped it.
-    type Seen = (String, String, bool, Option<bool>);
-    let seen: Rc<RefCell<Option<Seen>>> = Rc::default();
-    let shown = Rc::clone(&seen);
-    gpui_kit::application()
-        .with_windowing(WindowingRequest::Headless)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            let worktree = Location {
-                host: Host::Local,
-                path: "/w".into(),
-            };
-            let (window, team) =
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| TeamsView::new(command, window, cx).with_worktree(worktree))
-                })
-                .expect("headless window");
-            let screen = {
-                let team = team.clone();
-                move |cx: &gpui_kit::App, id: PaneId| {
-                    let team = team.read(cx);
-                    let pane = team.panes.iter().find(|p| p.id == id)?;
-                    Some(pane.view.read(cx).text())
-                }
-            };
-            cx.spawn(async move |cx| {
-                let executor = cx.background_executor().clone();
-                let tick = || executor.timer(Duration::from_millis(50));
-                let mut ids = None;
-                for n in 0..400 {
-                    tick().await;
-                    ids = cx.update(|cx| {
-                        let team = team.read(cx);
-                        let ready = team.info.len() == 3 && team.panes.len() == 3;
-                        (ready && (team.info[2].exit.is_some() || n == 399))
-                            .then(|| (team.info[0].id, team.info[1].id, team.info[2].id))
-                    });
-                    if ids.is_some() {
-                        break;
-                    }
-                }
-                if let Some((lead, mate, dead)) = ids {
-                    let _ = cx.update_window(window, |_, window, cx| {
-                        team.update(cx, |team, cx| {
-                            team.drop_paths(mate, [Path::new("/w/src/a.rs")], window, cx)
-                        })
-                    });
-                    for _ in 0..100 {
-                        tick().await;
-                        if cx
-                            .update(|cx| screen(cx, mate))
-                            .is_some_and(|t| t.contains("src/a.rs"))
-                        {
-                            break;
-                        }
-                    }
-                    *shown.borrow_mut() = cx
-                        .update_window(window, |_, window, cx| {
-                            let team = team.read(cx);
-                            let pane = team.panes.iter().find(|p| p.id == mate)?;
-                            let focused = pane.view.focus_handle(cx).is_focused(window);
-                            let reaped = team.info[2].exit.is_some();
-                            let dead = reaped.then(|| team.takes_drops(dead));
-                            Some((screen(cx, mate)?, screen(cx, lead)?, focused, dead))
-                        })
-                        .ok()
-                        .flatten();
-                }
-                cx.update(|cx| cx.quit());
-            })
-            .detach();
-        });
-    let (mate, lead, focused, dead) = seen.take().expect("team started");
-    assert!(mate.contains("src/a.rs "), "{mate:?}");
-    assert!(!lead.contains("src/a.rs"), "{lead:?}");
-    assert!(focused, "the teammate took focus");
-    match dead {
-        Some(takes) => assert!(!takes, "a dead teammate takes no drops"),
-        None => eprintln!("tmux hasn't reaped the dead teammate; not checking it"),
-    }
+    let command = server.client("sleep 1; tmux split-window -d 'exec cat'; exec cat");
+    let screens: Rc<RefCell<Option<(String, String)>>> = Rc::default();
+    let shown = Rc::clone(&screens);
+    let mut pasted = false;
+    watch(command, move |team, seen, cx| {
+        let (Some(lead), Some(&mate)) = (team.read(cx).lead(), joined(seen).first()) else {
+            return false;
+        };
+        let Some(mate) = team.read(cx).view(mate) else {
+            return false;
+        };
+        if !std::mem::replace(&mut pasted, true) {
+            let text = path_text([Path::new("/w/src/a.rs")], Path::new("/w"));
+            lead.update(cx, |lead, cx| lead.paste_text(&text, cx));
+        }
+        let lead = lead.read(cx).text();
+        let done = lead.contains("src/a.rs");
+        *shown.borrow_mut() = Some((lead, mate.read(cx).text()));
+        done
+    });
+    let (lead, mate) = screens.take().expect("team started");
+    assert!(lead.contains("src/a.rs "), "{lead:?}");
+    assert!(!mate.contains("src/a.rs"), "{mate:?}");
 }
 
 fn assert_dead_teammate_keeps_its_output(script: &str) {
@@ -451,65 +377,40 @@ fn assert_dead_teammate_keeps_its_output(script: &str) {
     let command = server.client(&format!(
         "sleep 1; tmux split-window '{script}'; exec sleep 30"
     ));
-    let seen: Rc<RefCell<Option<(String, bool)>>> = Rc::default();
-    let shown = Rc::clone(&seen);
+    let shown: Rc<RefCell<Option<(PaneId, String)>>> = Rc::default();
+    let shown_in = Rc::clone(&shown);
     let unreaped: Rc<Cell<bool>> = Rc::default();
     let unreaped_in = Rc::clone(&unreaped);
     let name = server.name.clone();
-    gpui_kit::application()
-        .with_windowing(WindowingRequest::Headless)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            let (_, team) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| TeamsView::new(command, window, cx))
-            })
-            .expect("headless window");
-            let screen = move |cx: &gpui_kit::App| {
-                let team = team.read(cx);
-                let info = team.info.get(1)?;
-                let pane = team.panes.iter().find(|p| p.id == info.id)?;
-                info.exit
-                    .is_some()
-                    .then(|| (info.id, pane.view.read(cx).text()))
-            };
-            cx.spawn(async move |cx| {
-                let tick = || cx.background_executor().timer(Duration::from_millis(50));
-                for _ in 0..400 {
-                    tick().await;
-                    if cx.update(|cx| screen(cx)).is_some() {
-                        for _ in 0..200 {
-                            if cx
-                                .update(|cx| screen(cx))
-                                .is_some_and(|(_, t)| t.contains("boom"))
-                            {
-                                break;
-                            }
-                            tick().await;
-                        }
-                        // Let any late output or repaint arrive.
-                        cx.background_executor()
-                            .timer(Duration::from_millis(500))
-                            .await;
-                        *shown.borrow_mut() = cx.update(|cx| screen(cx)).map(|(id, text)| {
-                            let lost = !text.contains("boom") && tmux_lost_boom(&name, id);
-                            (text, lost)
-                        });
-                        break;
-                    }
-                }
-                if shown.borrow().is_none() {
-                    unreaped_in.set(has_unreaped_pane(&name));
-                }
-                cx.update(|cx| cx.quit());
-            })
-            .detach();
+    let (mut ticks, mut since) = (0, None);
+    watch(command, move |team, seen, cx| {
+        ticks += 1;
+        let dead = seen.iter().find_map(|s| match s {
+            Seen::Mate(TeamEvent::Exited(id, _)) => Some(*id),
+            _ => None,
         });
-    let Some((text, lost)) = seen.take() else {
+        let Some(dead) = dead else {
+            if ticks == 300 {
+                unreaped_in.set(has_unreaped_pane(&name));
+            }
+            return ticks == 300;
+        };
+        let text = team.read(cx).view(dead).map(|v| v.read(cx).text());
+        *shown_in.borrow_mut() = text.map(|t| (dead, t));
+        let boom = shown_in
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, t)| t.contains("boom"));
+        // Once it shows, let any late output or repaint arrive.
+        let since = since.get_or_insert(ticks);
+        (boom && ticks > *since + 10) || ticks > *since + 200
+    });
+    let Some((id, text)) = shown.take() else {
         assert!(unreaped.get(), "teammate never died");
         eprintln!("tmux hasn't reaped the dead teammate; not checking its output");
         return;
     };
-    if lost {
+    if !text.contains("boom") && tmux_lost_boom(&server.name, id) {
         eprintln!("tmux itself lost the output; not checking for it");
     } else {
         assert_eq!(text.matches("boom").count(), 1, "{text:?}");
@@ -527,18 +428,16 @@ fn dead_teammate_keeps_what_it_printed_when_it_exits_at_once() {
     assert_dead_teammate_keeps_its_output("echo boom; exit 3");
 }
 
-/// A bell rung long after everything settled still reaches the team's observers, as the
-/// workspace is one: nothing else notifies then.
+/// A bell the lead rings long after everything settled still reaches the team's observers, as
+/// the workspace is one: nothing else notifies then.
 #[test]
-fn team_notifies_its_observers_when_a_late_bell_rings() {
+fn team_notifies_its_observers_when_its_lead_rings_late() {
     let _app = crate::terminal::tests::one_app_at_a_time();
     let Some(server) = Server::new("late") else {
         eprintln!("tmux not installed; skipping");
         return;
     };
-    let command = server.client(
-        "sleep 1; tmux split-window 'sleep 2; printf \"\\a\"; exec sleep 30'; exec sleep 30",
-    );
+    let command = server.client("sleep 2; printf '\\a'; exec sleep 30");
     let told: Rc<Cell<bool>> = Rc::default();
     let told_in = Rc::clone(&told);
     gpui_kit::application()
@@ -551,7 +450,8 @@ fn team_notifies_its_observers_when_a_late_bell_rings() {
             .expect("headless window");
             let seen = Rc::clone(&told_in);
             cx.observe(&team, move |team, cx| {
-                seen.set(seen.get() || team.read(cx).rang(cx));
+                let lead = team.read(cx).lead();
+                seen.set(seen.get() || lead.is_some_and(|l| l.read(cx).needs_input()));
             })
             .detach();
             cx.spawn(async move |cx| {
@@ -592,7 +492,7 @@ fn team_whose_panes_all_exited_reports_the_leads_exit_code() {
             .expect("headless window");
             cx.subscribe(&team, move |team, TerminalEvent::Exited(code), cx| {
                 let unreaped = has_unreaped_pane(&name);
-                log.set(Some((*code, team.read(cx).live_panes(), unreaped)));
+                log.set(Some((*code, team.read(cx).live_mates(), unreaped)));
                 cx.quit();
             })
             .detach();
@@ -639,7 +539,7 @@ fn respawned(respawn: Command) -> (Vec<Option<i32>>, usize) {
                     cx.background_executor()
                         .timer(Duration::from_millis(50))
                         .await;
-                    let panes = cx.update(|cx| team.read(cx).panes.len());
+                    let panes = cx.update(|cx| usize::from(team.read(cx).lead().is_some()));
                     log.borrow_mut().1 = panes;
                     if panes > 0 {
                         break;

@@ -46,7 +46,17 @@ impl Workspace {
         let waiting = pane.waiting(window, cx);
         let state = pane_state(agent, pane.exited, waiting);
         let (dot, word) = state.look(cx);
-        let name = pane_name(pane, cx);
+        let name = match (&pane.view, &pane.mate) {
+            (_, Some(mate)) => {
+                let team = mate.team.read(cx);
+                team.name(mate.id).unwrap_or("Teammate").to_owned()
+            }
+            // Claude's own name for the lead until the session has one.
+            (PaneView::Team(team), _) => {
+                (team.read(cx).lead_title()).unwrap_or_else(|| "team-lead".into())
+            }
+            _ => pane_name(pane, cx),
+        };
         let counts = cx.global::<Appearance>().usage;
         let usage = |ctx_only| pane_usage(pane.usage.as_ref(), counts, ctx_only);
         let host_label = host.label();
@@ -183,7 +193,14 @@ impl Workspace {
     }
 
     /// Figma's Enter-to-restart is a button here because the dead terminal still takes the keys.
-    pub(super) fn exit_callout(&self, id: PaneId, code: Option<i32>, cx: &Context<Self>) -> Div {
+    /// A teammate has none: only its lead starts it.
+    pub(super) fn exit_callout(
+        &self,
+        id: PaneId,
+        code: Option<i32>,
+        restarts: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let theme = cx.theme();
         let message = match code {
             Some(code) => format!("Process exited with code {code}. Ctrl+Shift+W closes the pane."),
@@ -204,16 +221,18 @@ impl Workspace {
             .text_size(rems(0.8125))
             .child(Icon::new(icon).size_4().text_color(tone))
             .child(div().flex_1().min_w_0().child(message))
-            .child(
-                Button::new(("restart-pane", id))
-                    .icon(IconName::RotateCcw)
-                    .label("Restart")
-                    .outline()
-                    .small()
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.restart_pane(id, window, cx)),
-                    ),
-            )
+            .when(restarts, |callout| {
+                callout.child(
+                    Button::new(("restart-pane", id))
+                        .icon(IconName::RotateCcw)
+                        .label("Restart")
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.restart_pane(id, window, cx)
+                        })),
+                )
+            })
     }
 
     pub(super) fn render_layout(
@@ -232,10 +251,7 @@ impl Workspace {
                 let marked = tab.panes.len() > 1 && tab.focused == *id;
                 let host = pane.launch.location.host.clone();
                 let root = pane.launch.path.clone();
-                let terminal = match &pane.view {
-                    PaneView::Terminal(view) => Some(view.clone()),
-                    PaneView::Team(_) => None,
-                };
+                let terminal = pane.view.terminal(cx);
                 let primary = cx.theme().primary;
                 let is_terminal = terminal.is_some();
                 let accepts = move |dragged: &dyn Any, _: &mut Window, _: &mut App| {
@@ -285,8 +301,8 @@ impl Workspace {
                             .when(pane.exited.is_some(), |term| term.opacity(0.6))
                             .child(pane.view.element()),
                     )
-                    .when_some(pane.exited, |pane, code| {
-                        pane.child(self.exit_callout(*id, code, cx))
+                    .when_some(pane.exited, |p, code| {
+                        p.child(self.exit_callout(*id, code, pane.mate.is_none(), cx))
                     })
                     .when(is_terminal, |pane| {
                         pane.child(
@@ -315,19 +331,6 @@ impl Workspace {
 }
 
 pub(crate) const HEADER_HEIGHT: Rems = rems(1.875);
-
-pub(crate) fn header_bar(
-    agent: Agent,
-    name: impl IntoElement,
-    status: Hsla,
-    focused: bool,
-    cx: &App,
-) -> Div {
-    header_frame(focused, cx)
-        .child(agent_tile(agent, cx))
-        .child(header_dot(status, false))
-        .child(name)
-}
 
 fn header_frame(focused: bool, cx: &App) -> Div {
     let theme = cx.theme();
@@ -358,7 +361,7 @@ fn header_dot(color: Hsla, hollow: bool) -> Div {
 }
 
 /// Truncated to one line, with the whole name in a tooltip.
-pub(crate) fn header_title(id: impl Into<ElementId>, name: String) -> Stateful<Div> {
+fn header_title(id: impl Into<ElementId>, name: String) -> Stateful<Div> {
     let tip = name.clone();
     div()
         .id(id)

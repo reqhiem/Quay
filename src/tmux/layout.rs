@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use super::PaneId;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,12 +23,6 @@ impl Layout {
         rest.is_empty().then_some(layout)
     }
 
-    pub fn rect(&self) -> Rect {
-        match self {
-            Layout::Pane(rect, _) | Layout::Row(rect, _) | Layout::Column(rect, _) => *rect,
-        }
-    }
-
     pub fn panes(&self) -> Vec<(PaneId, Rect)> {
         match self {
             Layout::Pane(rect, id) => vec![(*id, *rect)],
@@ -38,14 +30,6 @@ impl Layout {
                 children.iter().flat_map(Layout::panes).collect()
             }
         }
-    }
-
-    /// tmux assigns panes to the leaves in window order and ignores the ids, so leaves must
-    /// already be in that order.
-    pub fn to_tmux(&self) -> String {
-        let mut body = String::new();
-        write_node(self, &mut body);
-        format!("{:04x},{body}", checksum(&body))
     }
 }
 
@@ -102,86 +86,4 @@ pub(super) fn number(s: &[u8]) -> Option<(u32, &[u8])> {
         .unwrap_or(s.len());
     let n = std::str::from_utf8(&s[..end]).ok()?.parse().ok()?;
     Some((n, &s[end..]))
-}
-
-pub(super) fn write_node(layout: &Layout, out: &mut String) {
-    let (rect, children, open, close) = match layout {
-        Layout::Pane(r, id) => {
-            let _ = write!(out, "{}x{},{},{},{id}", r.width, r.height, r.x, r.y);
-            return;
-        }
-        Layout::Row(r, c) => (r, c, '{', '}'),
-        Layout::Column(r, c) => (r, c, '[', ']'),
-    };
-    let _ = write!(
-        out,
-        "{}x{},{},{}{open}",
-        rect.width, rect.height, rect.x, rect.y
-    );
-    for (i, child) in children.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        write_node(child, out);
-    }
-    out.push(close);
-}
-
-/// tmux's layout checksum (layout_checksum in layout-custom.c).
-pub(super) fn checksum(body: &str) -> u16 {
-    body.bytes()
-        .fold(0u16, |c, b| c.rotate_right(1).wrapping_add(b.into()))
-}
-
-/// `grid` holds each grid row's height and its panes' widths, top to bottom. tmux rejects sizes
-/// that don't add up, so the heights plus 1-cell borders must make `rows`, and every grid row's
-/// widths plus borders the same width. `panes` is in window order, lead first; `None` when their
-/// count doesn't match.
-pub fn lead_and_grid(
-    panes: &[PaneId],
-    lead_cols: u16,
-    rows: u16,
-    grid: &[(u16, Vec<u16>)],
-) -> Option<Layout> {
-    let rect = |width, height, x, y| Rect {
-        width,
-        height,
-        x,
-        y,
-    };
-    let (&lead, mates) = panes.split_first()?;
-    let lead_pane = Layout::Pane(rect(lead_cols, rows, 0, 0), lead);
-    let Some((_, first)) = grid.first() else {
-        return mates.is_empty().then_some(lead_pane);
-    };
-    let grid_x = lead_cols + 1;
-    let grid_w = first.iter().sum::<u16>() + first.len() as u16 - 1;
-    let mut mates = mates.iter();
-    let mut y = 0;
-    let mut column = Vec::new();
-    for (height, widths) in grid {
-        let mut x = grid_x;
-        let mut row = Vec::new();
-        for &width in widths {
-            row.push(Layout::Pane(rect(width, *height, x, y), *mates.next()?));
-            x += width + 1;
-        }
-        column.push(collapse(Layout::Row, rect(grid_w, *height, grid_x, y), row));
-        y += height + 1;
-    }
-    let grid = collapse(Layout::Column, rect(grid_w, rows, grid_x, 0), column);
-    let window = rect(grid_x + grid_w, rows, 0, 0);
-    (mates.len() == 0).then(|| Layout::Row(window, vec![lead_pane, grid]))
-}
-
-pub(super) fn collapse(
-    container: fn(Rect, Vec<Layout>) -> Layout,
-    rect: Rect,
-    mut children: Vec<Layout>,
-) -> Layout {
-    if children.len() == 1 {
-        children.remove(0)
-    } else {
-        container(rect, children)
-    }
 }

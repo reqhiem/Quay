@@ -3,6 +3,8 @@ use std::path::Path;
 use super::*;
 use crate::agent::Session;
 use crate::settings::{Appearance, UsageLabel};
+use crate::teams::TeamEvent;
+use crate::tmux::{self, ControlClient};
 use crate::usage::Tokens;
 use crate::usage::stats::Total;
 
@@ -16,6 +18,14 @@ impl PaneView {
         match self {
             PaneView::Terminal(view) => view.focus_handle(cx),
             PaneView::Team(view) => view.focus_handle(cx),
+        }
+    }
+
+    /// The terminal the user types in: a team's is its lead's, once tmux lists it.
+    pub(super) fn terminal(&self, cx: &App) -> Option<Entity<TerminalView>> {
+        match self {
+            PaneView::Terminal(view) => Some(view.clone()),
+            PaneView::Team(team) => team.read(cx).lead(),
         }
     }
 
@@ -39,7 +49,15 @@ pub(super) struct Pane {
     pub(super) usage: Option<Usage>,
     /// The team's tmux session, saved from the start so a restored tab attaches to it.
     pub(super) tmux: Option<String>,
+    pub(super) mate: Option<Mate>,
     pub(super) _subscriptions: Vec<Subscription>,
+}
+
+/// A teammate's pane: a tmux pane of its lead's team.
+pub(super) struct Mate {
+    pub(super) team: Entity<TeamsView>,
+    pub(super) id: tmux::PaneId,
+    client: Arc<ControlClient>,
 }
 
 impl Pane {
@@ -82,47 +100,38 @@ impl Pane {
         }
     }
 
-    /// Ends the pane's team, if it holds one, which quitting Quay would leave running.
+    /// Ends the pane's team, if it holds one, which quitting Quay would leave running; a
+    /// teammate's ends only it.
     pub(super) fn end(&self) {
+        if let Some(mate) = &self.mate {
+            mate.client.kill_pane(mate.id);
+        }
         if let Some(session) = &self.tmux {
             teams::end(&self.launch.location.host, "quay", session);
         }
     }
 
+    /// The teammates still running beside a lead, even one that has exited.
     pub(super) fn teammates(&self, cx: &App) -> usize {
         match &self.view {
-            PaneView::Team(_) => self.running(cx).saturating_sub(1),
+            PaneView::Team(team) => team.read(cx).live_mates(),
             PaneView::Terminal(_) => 0,
         }
     }
 
-    /// Whether the program, or a teammate, waits for the user, who isn't already in it.
+    /// Whether the program waits for the user, who isn't already in it.
     pub(super) fn waiting(&self, window: &Window, cx: &App) -> bool {
-        match &self.view {
-            PaneView::Terminal(view) => {
-                let view = view.read(cx);
-                Status::of(self.exited, view.needs_input(), view.has_focus(window))
-                    == Status::NeedsInput
-            }
-            PaneView::Team(team) => self.exited.is_none() && team.read(cx).needs_input(window, cx),
-        }
+        self.view.terminal(cx).is_some_and(|view| {
+            let view = view.read(cx);
+            Status::of(self.exited, view.needs_input(), view.has_focus(window))
+                == Status::NeedsInput
+        })
     }
 
-    /// Whether the live program, or a teammate, rang or asks, whether the user is in it or not.
+    /// Whether the live program rang or asks, whether the user is in it or not.
     pub(super) fn rang(&self, cx: &App) -> bool {
         self.exited.is_none()
-            && match &self.view {
-                PaneView::Terminal(view) => view.read(cx).needs_input(),
-                PaneView::Team(team) => team.read(cx).rang(cx),
-            }
-    }
-
-    pub(super) fn running(&self, cx: &App) -> usize {
-        match (&self.view, self.exited) {
-            (_, Some(_)) => 0,
-            (PaneView::Terminal(_), None) => 1,
-            (PaneView::Team(team), None) => team.read(cx).live_panes(),
-        }
+            && (self.view.terminal(cx)).is_some_and(|view| view.read(cx).needs_input())
     }
 }
 
@@ -173,48 +182,23 @@ impl Workspace {
                     .with_image_host(host)
             })),
         };
-        let handle = view.focus_handle(cx);
-        let focus = cx.on_focus_in(&handle, window, move |this, window, cx| {
-            if let Some(tab) = this
-                .all_tabs_mut()
-                .filter_map(Tab::panes_mut)
-                .find(|t| t.panes.contains_key(&id))
-            {
-                tab.focused = id;
-                // Focus listeners run during the frame that already rendered the old marker;
-                // notify on the next frame, or the border and split buttons wait for input.
-                cx.on_next_frame(window, |_, _, cx| cx.notify());
-            }
-        });
-        let mut subscriptions = vec![focus];
+        let mut subscriptions = vec![self.follow_focus(id, &view.focus_handle(cx), window, cx)];
         match &view {
-            PaneView::Terminal(view) => {
-                let mut shown = (false, None);
-                subscriptions.extend([
-                    cx.subscribe_in(view, window, move |this, _, event, window, cx| {
-                        this.pane_exited(id, event, window, cx)
-                    }),
-                    // A background tab isn't painted, so its bell must wake the title bar, and
-                    // the sidebar for a hidden worktree.
-                    cx.observe(view, move |this, view, cx| {
-                        let view = view.read(cx);
-                        let now = (view.needs_input(), view.title());
-                        if shown != now {
-                            let rang = shown.0 != now.0;
-                            shown = now;
-                            if rang {
-                                this.sync_sidebar(cx);
-                            }
-                            cx.notify();
-                        }
-                    }),
-                ]);
-            }
+            PaneView::Terminal(view) => subscriptions.extend([
+                cx.subscribe_in(view, window, move |this, _, event, window, cx| {
+                    this.pane_exited(id, event, window, cx)
+                }),
+                self.follow_bell(view, cx),
+            ]),
             PaneView::Team(view) => subscriptions.extend([
                 cx.subscribe_in(view, window, move |this, _, event, window, cx| {
                     this.pane_exited(id, event, window, cx)
                 }),
-                // Teammates come and go.
+                cx.subscribe_in(view, window, move |this, team, event, window, cx| {
+                    if let TeamEvent::Joined(mate) = event {
+                        this.mate_joined(id, team.clone(), *mate, window, cx);
+                    }
+                }),
                 cx.observe(view, |this, _, cx| {
                     this.sync_sidebar(cx);
                     cx.notify();
@@ -228,8 +212,94 @@ impl Workspace {
             tracker: tracker.map(|t| Arc::new(Mutex::new(t))),
             usage: None,
             tmux,
+            mate: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Teammate `mate` of `team`'s, as pane `id`: it exits and leaves on the team's word, as its
+    /// terminal has no program of its own. `launch` is its lead's.
+    pub(super) fn mate_pane(
+        &mut self,
+        id: PaneId,
+        launch: Launch,
+        team: Entity<TeamsView>,
+        mate: tmux::PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Pane> {
+        let (view, client) = {
+            let team = team.read(cx);
+            (team.view(mate)?, team.client()?)
+        };
+        let subscriptions = vec![
+            self.follow_focus(id, &view.focus_handle(cx), window, cx),
+            self.follow_bell(&view, cx),
+            cx.subscribe_in(
+                &team,
+                window,
+                move |this, _, event, window, cx| match event {
+                    TeamEvent::Exited(m, code) if *m == mate => {
+                        this.pane_exited(id, &TerminalEvent::Exited(*code), window, cx)
+                    }
+                    TeamEvent::Left(m) if *m == mate => this.mate_left(id, window, cx),
+                    _ => {}
+                },
+            ),
+        ];
+        Some(Pane {
+            view: PaneView::Terminal(view),
+            launch,
+            exited: None,
+            tracker: None,
+            usage: None,
+            tmux: None,
+            mate: Some(Mate {
+                team,
+                id: mate,
+                client,
+            }),
+            _subscriptions: subscriptions,
+        })
+    }
+
+    fn follow_focus(
+        &mut self,
+        id: PaneId,
+        handle: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.on_focus_in(handle, window, move |this, window, cx| {
+            if let Some(tab) = this
+                .all_tabs_mut()
+                .filter_map(Tab::panes_mut)
+                .find(|t| t.panes.contains_key(&id))
+            {
+                tab.focused = id;
+                // Focus listeners run during the frame that already rendered the old marker;
+                // notify on the next frame, or the border and split buttons wait for input.
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+            }
+        })
+    }
+
+    /// A background tab isn't painted, so its bell must wake the title bar, and the sidebar for
+    /// a hidden worktree.
+    fn follow_bell(&mut self, view: &Entity<TerminalView>, cx: &mut Context<Self>) -> Subscription {
+        let mut shown = (false, None);
+        cx.observe(view, move |this, view, cx| {
+            let view = view.read(cx);
+            let now = (view.needs_input(), view.title());
+            if shown != now {
+                let rang = shown.0 != now.0;
+                shown = now;
+                if rang {
+                    this.sync_sidebar(cx);
+                }
+                cx.notify();
+            }
+        })
     }
 
     /// Ends the teams `host` runs that no saved tab will attach to, once a run: locally before
@@ -352,6 +422,7 @@ impl Workspace {
             self.sync_sidebar(cx);
             return cx.notify();
         }
+        let mate = pane.mate.is_some();
         let launch = shell_launch(&pane.launch);
         let had_focus = pane.view.focus_handle(cx).contains_focused(window, cx);
         let focused = window.focused(cx);
@@ -363,8 +434,11 @@ impl Workspace {
             .find(|t| t.panes.contains_key(&id))
         {
             old = tab.panes.insert(id, shell);
-            // Splits are always shells, so the agent that named the tab is gone.
-            tab.agent = Agent::Shell;
+            // Splits are always shells, so the agent that named the tab is gone; a teammate
+            // didn't name it.
+            if !mate {
+                tab.agent = Agent::Shell;
+            }
         }
         if let Some(old) = &old {
             old.end();
@@ -386,9 +460,11 @@ impl Workspace {
     /// Runs an exited pane of the active tab again, in place: a team as on restore, attached to
     /// its session if it still runs (a dropped ssh), other agents fresh.
     pub(super) fn restart_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        // Only the lead starts teammates.
         let Some(old) = self
             .active_tab_mut()
             .and_then(Tab::panes_mut)
+            .filter(|tab| tab.panes.get(&id).is_some_and(|p| p.mate.is_none()))
             .and_then(|tab| tab.panes.remove(&id))
         else {
             return;
@@ -405,21 +481,18 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn live_panes<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Pane, usize)> {
+    pub(super) fn live_panes(&self) -> impl Iterator<Item = &Pane> {
         self.all_tabs()
             .filter_map(Tab::panes)
             .flat_map(|tab| tab.panes.values())
-            .map(|pane| (pane, pane.running(cx)))
-            .filter(|(_, n)| *n > 0)
+            .filter(|pane| pane.exited.is_none())
     }
 
     pub(super) fn status_usage(&self, cx: &Context<Self>) -> Div {
         let counts = Agent::ALL.into_iter().filter_map(|agent| {
-            let n: usize = self
-                .live_panes(cx)
-                .filter(|(p, _)| p.launch.agent == agent)
-                .map(|(_, n)| n)
-                .sum();
+            let n = (self.live_panes())
+                .filter(|p| p.launch.agent == agent)
+                .count();
             (n > 0).then_some((agent, n))
         });
         h_flex()
@@ -490,7 +563,8 @@ impl Workspace {
                         .flat_map(|tab| tab.panes.values())
                 };
                 let agents = panes()
-                    .flat_map(|pane| std::iter::repeat_n(pane.launch.agent, pane.running(cx)))
+                    .filter(|pane| pane.exited.is_none())
+                    .map(|pane| pane.launch.agent)
                     .collect();
                 let waiting = self.current.as_ref() != Some(key) && panes().any(|p| p.rang(cx));
                 let status = WorktreeStatus {

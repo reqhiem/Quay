@@ -88,8 +88,8 @@ mod title_bar;
 
 use layout::Layout;
 use pane::{Pane, Unsaved, UsageWrite};
+pub(crate) use pane_view::HEADER_HEIGHT;
 pub(crate) use pane_view::agent_tile;
-pub(crate) use pane_view::{HEADER_HEIGHT, header_bar, header_title};
 use saved::{SavedLayout, SavedPane, SavedSet, SavedTab};
 use tabs::{PaneTab, Tab, TabSet};
 
