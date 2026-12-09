@@ -152,6 +152,7 @@ impl ProjectsSidebar {
 
     fn project_card(&self, p: usize, cx: &mut Context<Self>) -> AnyElement {
         let (key, project) = (self.projects[p].key(), &self.projects[p]);
+        let (id, last) = (project.id, self.projects.len() - 1);
         let hosts: Vec<AnyElement> = project
             .shown_hosts(&self.hosts)
             .into_iter()
@@ -199,6 +200,15 @@ impl ProjectsSidebar {
                     }
                     cx.notify();
                 }))
+            })
+            .when(editor.is_none(), |card| {
+                card.key_context(PROJECT_CARD)
+                    .on_action(cx.listener(move |this, _: &MoveProjectUp, window, cx| {
+                        this.shift_project(id, false, window, cx)
+                    }))
+                    .on_action(cx.listener(move |this, _: &MoveProjectDown, window, cx| {
+                        this.shift_project(id, true, window, cx)
+                    }))
             })
             .when(editor.is_some(), |card| {
                 card.on_action(
@@ -271,6 +281,25 @@ impl ProjectsSidebar {
                     &sidebar,
                     move |this, window, cx| this.add_ssh_location(Some(p), window, cx),
                 ))
+                .separator()
+                .item(
+                    menu_item(
+                        "Move up",
+                        IconName::ArrowUp,
+                        &sidebar,
+                        move |this, window, cx| this.shift_project(id, false, window, cx),
+                    )
+                    .disabled(p == 0),
+                )
+                .item(
+                    menu_item(
+                        "Move down",
+                        IconName::ArrowDown,
+                        &sidebar,
+                        move |this, window, cx| this.shift_project(id, true, window, cx),
+                    )
+                    .disabled(p == last),
+                )
             })
             .into_any_element()
     }

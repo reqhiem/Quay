@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use super::host::HostStatus;
 use crate::agent::Agent;
+use crate::drag::landing;
 use crate::project::{Host, Location, Selection, Worktree};
 
 /// Emitted on every change of the selected worktree, `None` when nothing is selected.
@@ -257,6 +258,8 @@ impl LocationState {
 }
 
 pub(super) struct ProjectState {
+    /// Stable for the session and unique, unlike `key`, which two projects can share.
+    pub(super) id: usize,
     pub(super) name: String,
     pub(super) expanded: bool,
     pub(super) locations: Vec<LocationState>,
@@ -299,6 +302,19 @@ impl ProjectState {
         let first = &self.locations[0].location;
         format!("{}:{}", host_key(&first.host), first.path.display())
     }
+}
+
+/// Moves project `id` to `slot`, the gap before project `slot` (`len` is after the last).
+/// Whether it moved.
+pub(super) fn reorder(projects: &mut Vec<ProjectState>, id: usize, slot: usize) -> bool {
+    let from = projects.iter().position(|p| p.id == id);
+    let Some((from, to)) = from.and_then(|from| Some((from, landing(projects.len(), from, slot)?)))
+    else {
+        return false;
+    };
+    let project = projects.remove(from);
+    projects.insert(to, project);
+    true
 }
 
 pub(super) fn host_key(host: &Host) -> String {
