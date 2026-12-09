@@ -46,14 +46,7 @@ impl Workspace {
         let waiting = pane.waiting(window, cx);
         let state = pane_state(agent, pane.exited, waiting);
         let (dot, word) = state.look(cx);
-        let name = match &pane.view {
-            PaneView::Terminal(view) if agent != Agent::Shell => view
-                .read(cx)
-                .title()
-                .and_then(|title| session_title(&title)),
-            _ => None,
-        }
-        .unwrap_or_else(|| agent.label().to_owned());
+        let name = pane_name(pane, cx);
         let counts = cx.global::<Appearance>().usage;
         let usage = |ctx_only| pane_usage(pane.usage.as_ref(), counts, ctx_only);
         let host_label = host.label();
@@ -386,6 +379,19 @@ pub(super) enum PaneState {
     Exited,
     /// A failing code, a signal or a start that failed.
     Error,
+}
+
+/// The pane's session title, else its product name.
+pub(super) fn pane_name(pane: &Pane, cx: &App) -> String {
+    let agent = pane.launch.agent;
+    match &pane.view {
+        PaneView::Terminal(view) if agent != Agent::Shell => view
+            .read(cx)
+            .title()
+            .and_then(|title| session_title(&title)),
+        _ => None,
+    }
+    .unwrap_or_else(|| agent.label().to_owned())
 }
 
 pub(super) fn pane_state(agent: Agent, exited: Option<Option<i32>>, waiting: bool) -> PaneState {
