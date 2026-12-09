@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 use super::*;
+use crate::drag::landing;
 
 pub(super) struct PaneTab {
     /// Stable across reordering and closes, unlike an index; keys the history.
@@ -196,13 +197,6 @@ impl TabSet {
         self.active = self.tabs.iter().position(|t| t.id() == active).unwrap_or(0);
         true
     }
-}
-
-/// Where tab `from` of `len` lands when dropped in `slot`, the gap before tab `slot` (`len` is
-/// after the last); `None` when it wouldn't move.
-pub(super) fn landing(len: usize, from: usize, slot: usize) -> Option<usize> {
-    (from < len && slot <= len && slot != from && slot != from + 1)
-        .then(|| if slot < from { slot } else { slot - 1 })
 }
 
 #[derive(Debug, PartialEq)]
@@ -905,7 +899,7 @@ mod tests {
     // Not a glob: gpui_kit's `test` macro would shadow the std one.
     use super::{
         Agent, HashMap, Host, Layout, Location, PaneTab, Place, Tab, TabDrop, TabSet, find_tab,
-        landing, tab_drop,
+        tab_drop,
     };
 
     fn tab(id: usize) -> Tab {
@@ -993,26 +987,6 @@ mod tests {
 
     fn ids(set: &TabSet) -> Vec<usize> {
         set.tabs.iter().map(Tab::id).collect()
-    }
-
-    #[test]
-    fn landing_should_move_forward_to_the_slot_before() {
-        assert_eq!(landing(4, 0, 3), Some(2));
-    }
-
-    #[test]
-    fn landing_should_move_backward_to_the_slot() {
-        assert_eq!(landing(4, 3, 1), Some(1));
-    }
-
-    #[test]
-    fn landing_should_ignore_the_slots_around_the_tab() {
-        assert_eq!((landing(4, 2, 2), landing(4, 2, 3)), (None, None));
-    }
-
-    #[test]
-    fn landing_should_reach_the_first_and_last_slots() {
-        assert_eq!((landing(4, 2, 0), landing(4, 1, 4)), (Some(0), Some(3)));
     }
 
     #[test]

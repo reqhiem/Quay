@@ -1,7 +1,7 @@
 use super::avatar::{AVATAR_SLOTS, color, letter};
 use super::host::{self, HostStatus, INTERVAL, Shown};
 use super::remove::{Confirmed, LocationDialog, RemoveDialog};
-use super::state::first_selection;
+use super::state::{first_selection, reorder};
 use super::{
     Host, Load, Location, LocationState, ProjectState, Selection, Worktree, WorktreeStatus,
     clicked_selection, connected, due_hosts, listing_selects, location_status, start_selection,
@@ -359,6 +359,7 @@ fn ssh_hosts_should_be_distinct_in_location_order_and_none_for_local() {
         })
     };
     let project = |locations| ProjectState {
+        id: 0,
         name: "app".into(),
         expanded: true,
         locations,
@@ -377,6 +378,7 @@ fn ssh_hosts_should_be_distinct_in_location_order_and_none_for_local() {
 
 fn project_on(hosts: &[&str], expanded: bool) -> ProjectState {
     ProjectState {
+        id: 0,
         name: "app".into(),
         expanded,
         locations: hosts
@@ -459,6 +461,7 @@ fn on(dest: &str, path: &str, worktrees: Load) -> LocationState {
 
 fn one_project(locations: Vec<LocationState>) -> Vec<ProjectState> {
     vec![ProjectState {
+        id: 0,
         name: "app".into(),
         expanded: true,
         locations,
@@ -642,4 +645,62 @@ fn removal_should_wait_until_the_tabs_are_closed(cx: &mut TestAppContext) {
     .unwrap();
     assert!(!worktree.read_with(cx, |dialog, _| dialog.busy));
     assert!(!confirmed.get());
+}
+
+fn named(ids: &[usize]) -> Vec<ProjectState> {
+    ids.iter()
+        .map(|&id| ProjectState {
+            id,
+            ..project_on(&["box"], true)
+        })
+        .collect()
+}
+
+fn order(projects: &[ProjectState]) -> Vec<usize> {
+    projects.iter().map(|p| p.id).collect()
+}
+
+#[test]
+fn reorder_should_move_forward_to_the_slot_before() {
+    let mut projects = named(&[10, 11, 12, 13]);
+    assert!(reorder(&mut projects, 10, 4));
+    assert_eq!(order(&projects), [11, 12, 13, 10]);
+}
+
+#[test]
+fn reorder_should_move_backward_to_the_slot() {
+    let mut projects = named(&[10, 11, 12, 13]);
+    assert!(reorder(&mut projects, 13, 0));
+    assert_eq!(order(&projects), [13, 10, 11, 12]);
+}
+
+#[test]
+fn reorder_should_move_across_projects() {
+    let mut projects = named(&[10, 11, 12, 13]);
+    assert!(reorder(&mut projects, 11, 3));
+    assert_eq!(order(&projects), [10, 12, 11, 13]);
+}
+
+#[test]
+fn reorder_should_ignore_the_two_slots_around_the_project() {
+    let mut projects = named(&[10, 11, 12]);
+    assert!(!reorder(&mut projects, 11, 1) && !reorder(&mut projects, 11, 2));
+    assert_eq!(order(&projects), [10, 11, 12]);
+}
+
+#[test]
+fn reorder_should_do_nothing_for_one_project_or_an_unknown_id_or_a_slot_past_the_end() {
+    let mut one = named(&[10]);
+    assert!(!reorder(&mut one, 10, 0) && !reorder(&mut one, 10, 1));
+    let mut projects = named(&[10, 11]);
+    assert!(!reorder(&mut projects, 99, 0) && !reorder(&mut projects, 10, 3));
+    assert_eq!(order(&projects), [10, 11]);
+}
+
+#[test]
+fn reorder_should_follow_the_id_when_projects_share_a_key() {
+    let mut projects = named(&[10, 11]);
+    assert_eq!(projects[0].key(), projects[1].key());
+    assert!(reorder(&mut projects, 11, 0));
+    assert_eq!(order(&projects), [11, 10]);
 }

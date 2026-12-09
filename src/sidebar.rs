@@ -20,12 +20,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
+use crate::drag::landing;
 use crate::project::{Host, Location, Project, Selection, Worktree};
 
-actions!(sidebar, [ConfirmRemove]);
+actions!(sidebar, [ConfirmRemove, MoveProjectUp, MoveProjectDown]);
+
+/// Set on a project card that isn't being renamed, so its keys take no terminal key.
+const PROJECT_CARD: &str = "ProjectCard";
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("ctrl-enter", ConfirmRemove, None)]);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-enter", ConfirmRemove, None),
+        KeyBinding::new("alt-up", MoveProjectUp, Some(PROJECT_CARD)),
+        KeyBinding::new("alt-down", MoveProjectDown, Some(PROJECT_CARD)),
+    ]);
 }
 use crate::worktree;
 
@@ -45,14 +53,18 @@ use host::{HostStatus, MAX_PROBES, TICK};
 pub use state::{Disconnect, SleepFolder, WorktreeSelected, WorktreeStatus};
 use state::{
     Load, LocationState, ProjectState, clicked_selection, connected, due_hosts, host_key,
-    listing_selects, location_status, start_selection, tabs_phrase,
+    listing_selects, location_status, reorder, start_selection, tabs_phrase,
 };
 
 use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
 use rename::{Rename, Renaming};
+use view::ProjectGhost;
 
 pub struct ProjectsSidebar {
     projects: Vec<ProjectState>,
+    /// The id of the next project added; ids are never reused in a run.
+    next_project: usize,
+    dragging: Option<WeakEntity<ProjectGhost>>,
     selected: Option<Location>,
     /// The selection saved at the last run, until the first selection of this one.
     restore: Option<Selection>,
@@ -95,6 +107,8 @@ impl ProjectsSidebar {
         let mut this = Self {
             focus: cx.focus_handle(),
             projects: Vec::new(),
+            next_project: 0,
+            dragging: None,
             selected: None,
             restore: crate::project::load_selection(),
             opening: None,
@@ -134,6 +148,7 @@ impl ProjectsSidebar {
             self.select_once_listed(&project.locations[0]);
         }
         let p = self.projects.len();
+        self.next_project += 1;
         let locations = project
             .locations
             .into_iter()
@@ -143,6 +158,7 @@ impl ProjectsSidebar {
             })
             .collect();
         self.projects.push(ProjectState {
+            id: self.next_project,
             name: project.name,
             aliases: project.aliases,
             expanded,
@@ -197,6 +213,51 @@ impl ProjectsSidebar {
         .detach();
     }
 
+    /// Moves project `id` to `slot`, the gap before project `slot` (the project count is after
+    /// the last), and saves the order.
+    fn move_project(
+        &mut self,
+        id: usize,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !reorder(&mut self.projects, id, slot) {
+            return;
+        }
+        // The name editor and SSH form address their project by position, which this shifts.
+        let editing = self.renaming.take().is_some() | self.adding_ssh.take().is_some();
+        if editing {
+            self.keep_focus(window, cx);
+        }
+        self.save(cx);
+        cx.notify();
+    }
+
+    /// One place up, or down.
+    fn shift_project(
+        &mut self,
+        id: usize,
+        down: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slot = self
+            .projects
+            .iter()
+            .position(|p| p.id == id)
+            .and_then(|from| {
+                if down {
+                    Some(from + 2)
+                } else {
+                    from.checked_sub(1)
+                }
+            });
+        if let Some(slot) = slot {
+            self.move_project(id, slot, window, cx);
+        }
+    }
+
     fn save(&self, cx: &mut Context<Self>) {
         let projects: Vec<Project> = self
             .projects
@@ -207,8 +268,9 @@ impl ProjectsSidebar {
                 aliases: p.aliases.clone(),
             })
             .collect();
+        let ticket = crate::project::save_ticket();
         cx.background_spawn(async move {
-            if let Err(err) = crate::project::save(&projects) {
+            if let Err(err) = crate::project::save(ticket, &projects) {
                 eprintln!("quay: can't save projects: {err}");
             }
         })

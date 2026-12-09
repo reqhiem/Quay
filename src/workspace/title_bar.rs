@@ -1,5 +1,5 @@
-use super::tabs::landing;
 use super::*;
+use crate::drag::landing;
 use crate::files::{icon_color, icon_for};
 use crate::path_drop::drag_label;
 use crate::sidebar;
