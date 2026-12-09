@@ -63,6 +63,13 @@ struct Folder {
     remove_worktree: Option<Worktree>,
 }
 
+fn retry_text(host: &Host, ssh: bool) -> String {
+    match host {
+        Host::Ssh(host) if ssh => format!("Can't reach {host}"),
+        _ => "Can't read folder".to_owned(),
+    }
+}
+
 fn agent_counts(agents: &[Agent]) -> Vec<(Agent, usize)> {
     Agent::ALL
         .into_iter()
@@ -456,10 +463,7 @@ impl ProjectsSidebar {
         ssh: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let text = match &loc.host {
-            Host::Ssh(host) => format!("Can't reach {host}"),
-            Host::Local => "Can't read folder".to_owned(),
-        };
+        let text = retry_text(&loc.host, ssh);
         let retry = loc.clone();
         h_flex()
             .gap_1()
@@ -898,7 +902,16 @@ impl Render for ProjectsSidebar {
 
 #[cfg(test)]
 mod tests {
-    use super::{Agent, WorktreeStatus, agent_counts, project_meta};
+    use super::{Agent, Host, WorktreeStatus, agent_counts, project_meta, retry_text};
+
+    #[test]
+    fn retry_text_should_blame_the_host_only_when_ssh_failed() {
+        let remote = Host::Ssh("box".into());
+        assert_eq!(retry_text(&remote, true), "Can't reach box");
+        assert_eq!(retry_text(&remote, false), "Can't read folder");
+        assert_eq!(retry_text(&Host::Local, false), "Can't read folder");
+        assert_eq!(retry_text(&Host::Local, true), "Can't read folder");
+    }
 
     #[test]
     fn agent_counts_should_group_in_picker_order() {
