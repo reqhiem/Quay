@@ -699,6 +699,7 @@ impl Workspace {
         if let Some(pane) = tab.panes.remove(&closing) {
             pane.end();
             leaving = self.leaving([(&closing, &pane)], cx);
+            self.header_widths.remove(&closing);
         }
         self.save_usage(leaving, None);
         self.sync_sidebar(cx);
