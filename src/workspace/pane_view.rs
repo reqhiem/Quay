@@ -389,7 +389,8 @@ pub(super) fn pane_name(pane: &Pane, cx: &App) -> String {
             .read(cx)
             .title()
             .and_then(|title| session_title(&title)),
-        _ => None,
+        PaneView::Team(team) => team.read(cx).lead_title(),
+        PaneView::Terminal(_) => None,
     }
     .unwrap_or_else(|| agent.label().to_owned())
 }
