@@ -520,10 +520,13 @@ impl TerminalView {
         Some(status.and_then(|status| status.code()))
     }
 
-    pub(crate) fn set_size(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) {
-        if self.resize(cols, rows, self.cell) {
+    /// Whether the size changed.
+    pub(crate) fn set_size(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) -> bool {
+        let resized = self.resize(cols, rows, self.cell);
+        if resized {
             cx.notify();
         }
+        resized
     }
 
     /// Whether the size changed.

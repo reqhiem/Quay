@@ -383,10 +383,15 @@ impl TeamsView {
         for pane in &info {
             if let Some(view) = self.view(pane.id) {
                 let (cols, rows) = (pane.size.0.into(), pane.size.1.into());
-                view.update(cx, |view, cx| {
-                    view.set_size(cols, rows, cx);
+                let resized = view.update(cx, |view, cx| {
                     view.set_asks(pane.asks, cx);
+                    view.set_size(cols, rows, cx)
                 });
+                // The program redraws for its new size before Quay hears of it, into the old
+                // grid: one that only grew taller keeps the wreck.
+                if resized {
+                    client.redraw(pane.id);
+                }
             }
         }
         self.info = info;

@@ -245,6 +245,11 @@ impl ControlClient {
         self.0.state.lock().exits.get(&pane).copied()
     }
 
+    /// Paints `pane` again from tmux's screen, after what it wrote so far.
+    pub fn redraw(&self, pane: PaneId) {
+        self.0.redraw(pane);
+    }
+
     pub fn kill_pane(&self, pane: PaneId) {
         self.0.send(&format!("kill-pane -t %{pane}"));
     }

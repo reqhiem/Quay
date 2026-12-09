@@ -341,6 +341,60 @@ fn team_tells_a_teammates_bell_and_how_it_exited() {
     );
 }
 
+/// A program redraws for its new size before Quay hears of it, into the old grid: a teammate
+/// whose window grows taller with no history to pull down must still show what tmux shows.
+#[test]
+fn a_teammate_grown_taller_shows_what_tmux_shows() {
+    let _app = crate::terminal::tests::one_app_at_a_time();
+    let Some(server) = Server::new("taller") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let script = std::env::temp_dir().join(format!("{}.sh", server.name));
+    std::fs::write(
+        &script,
+        "trap 'printf \"\\033[30;1Hbottom\"' WINCH; echo top\n\
+         while :; do sleep 1 & wait; done\n",
+    )
+    .unwrap();
+    let command = server.client(&format!(
+        "sleep 1; tmux split-window -d 'sh {}'; exec sleep 30",
+        script.display()
+    ));
+    let screens: Rc<RefCell<(String, String)>> = Rc::default();
+    let screens_in = Rc::clone(&screens);
+    let name = server.name.clone();
+    let mut since = None;
+    let mut ticks = 0;
+    watch(command, move |team, seen, cx| {
+        ticks += 1;
+        let Some(&id) = joined(seen).first() else {
+            return false;
+        };
+        // Sized as the workspace does, while the teammate waits.
+        let since = *since.get_or_insert(ticks);
+        if ticks == since + 20 {
+            let _ = tmux(
+                &name,
+                &["resize-window", "-t", &format!("%{id}"), "-y", "30"],
+            );
+        }
+        let text = (team.read(cx).view(id)).map_or_default(|v| v.read(cx).text());
+        if text.lines().count() != 30 || ticks <= since + 40 {
+            return false;
+        }
+        let tmux = tmux(&name, &["capture-pane", "-p", "-t", &format!("%{id}")]).unwrap();
+        let trim = |s: &str| s.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+        let tmux = String::from_utf8_lossy(&tmux.stdout);
+        *screens_in.borrow_mut() = (trim(&text), trim(&tmux));
+        true
+    });
+    let _ = std::fs::remove_file(&script);
+    let (shown, tmux) = screens.take();
+    assert!(tmux.ends_with("bottom"), "{tmux}");
+    assert_eq!(shown.trim_end(), tmux.trim_end());
+}
+
 /// Claude Code kills a teammate's pane right after the teammate exits on its own, mostly before
 /// tmux lists it dead.
 #[test]
