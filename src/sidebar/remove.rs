@@ -252,8 +252,7 @@ impl ProjectsSidebar {
         if self.creating.as_ref().is_some_and(|c| c.0 == *location) {
             self.creating = None;
         }
-        // The SSH form and the name editor address their project by position, which this may shift.
-        self.adding_ssh = None;
+        // The name editor addresses its project by position, which this may shift.
         self.renaming = None;
         let state = if self.projects[p].locations.len() == 1 {
             self.projects.remove(p).locations.remove(l)

@@ -48,12 +48,33 @@ pub(super) struct SavedPane {
     /// A team's tmux session, which outlives Quay for the restored tab to attach to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) tmux: Option<String>,
+    /// A teammate's team, by its tmux session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) team: Option<String>,
+    /// A teammate's tmux pane in the `team` session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mate: Option<crate::tmux::PaneId>,
     #[serde(default = "yes")]
     pub(super) yolo: bool,
 }
 
 fn yes() -> bool {
     true
+}
+
+impl SavedPane {
+    /// Teammate `mate` of the team in tmux session `team`. Not under `tmux`: Quay 0.5.1 restores
+    /// any pane saved with one as the team's own and ends the team when that pane closes.
+    pub(super) fn mate(agent: Agent, team: String, mate: crate::tmux::PaneId, yolo: bool) -> Self {
+        SavedPane {
+            agent,
+            session: None,
+            tmux: None,
+            team: Some(team),
+            mate: Some(mate),
+            yolo,
+        }
+    }
 }
 
 impl SavedLayout {
@@ -110,6 +131,28 @@ impl SavedLayout {
             }
         }
     }
+}
+
+/// `panes`, the ones a tab starts by itself first, then the teammates, each with the pane of the
+/// lead whose team it rejoins: `None` if that lead didn't come back.
+pub(super) fn leads_first(
+    mut panes: Vec<(PaneId, SavedPane)>,
+) -> Vec<(PaneId, SavedPane, Option<PaneId>)> {
+    panes.sort_by_key(|(_, p)| p.mate.is_some());
+    let leads: Vec<(PaneId, String)> = (panes.iter())
+        .filter(|(_, p)| p.mate.is_none())
+        .filter_map(|(id, p)| Some((*id, p.tmux.clone()?)))
+        .collect();
+    let lead = |pane: &SavedPane| {
+        let session = pane.team.as_ref()?;
+        leads.iter().find(|(_, s)| s == session).map(|(id, _)| *id)
+    };
+    (panes.into_iter())
+        .map(|(id, pane)| {
+            let lead = pane.mate.and_then(|_| lead(&pane));
+            (id, pane, lead)
+        })
+        .collect()
 }
 
 pub(super) fn prune(sets: Vec<SavedSet>, exists: impl Fn(&Location) -> bool) -> Vec<SavedSet> {
@@ -194,8 +237,41 @@ mod tests {
             agent,
             session: session.map(Into::into),
             tmux: None,
+            team: None,
+            mate: None,
             yolo: true,
         }
+    }
+
+    #[test]
+    fn leads_first_should_join_each_teammate_to_its_leads_pane_wherever_it_was() {
+        let mate = |team: &str, id| SavedPane::mate(Agent::ClaudeCode, team.into(), id, true);
+        let panes = vec![
+            (0, mate("t1", 4)),
+            (1, team(None, "t1")),
+            (2, pane(Agent::Shell, None)),
+            (3, mate("gone", 7)),
+        ];
+        let order: Vec<_> = (leads_first(panes).into_iter())
+            .map(|(id, _, lead)| (id, lead))
+            .collect();
+        assert_eq!(order, [(1, None), (2, None), (0, Some(1)), (3, None)]);
+    }
+
+    /// Quay 0.5.1 ends the team of any pane saved with `tmux` when that pane closes.
+    #[test]
+    fn a_saved_teammate_should_name_its_team_where_an_older_quay_looks_for_none() {
+        let mate = SavedPane::mate(Agent::ClaudeCode, "t1".into(), 4, true);
+        let json = serde_json::to_value(&mate).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"agent": "claude-code", "team": "t1", "mate": 4, "yolo": true})
+        );
+        let mate: SavedPane = serde_json::from_value(json).unwrap();
+        let order: Vec<_> = (leads_first(vec![(0, mate), (1, team(None, "t1"))]).into_iter())
+            .map(|(id, _, lead)| (id, lead))
+            .collect();
+        assert_eq!(order, [(1, None), (0, Some(1))]);
     }
 
     fn team(session: Option<&str>, tmux: &str) -> SavedPane {

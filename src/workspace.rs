@@ -88,8 +88,8 @@ mod title_bar;
 
 use layout::Layout;
 use pane::{Pane, Unsaved, UsageWrite};
+pub(crate) use pane_view::HEADER_HEIGHT;
 pub(crate) use pane_view::agent_tile;
-pub(crate) use pane_view::{HEADER_HEIGHT, header_bar};
 use saved::{SavedLayout, SavedPane, SavedSet, SavedTab};
 use tabs::{PaneTab, Tab, TabSet};
 
@@ -114,6 +114,9 @@ pub struct Workspace {
     quota: Entity<QuotaSummary>,
     /// The floating card; stale once it closes itself.
     quota_window: Option<AnyWindowHandle>,
+    /// Each pane header's width as last painted, which decides what its header shows.
+    // shortcut: a pane closed with its tab leaves its entry; it is a few bytes.
+    header_widths: HashMap<PaneId, Pixels>,
     dragging: Option<WeakEntity<title_bar::TabGhost>>,
     /// Each pane's requests as last read, until sent to `usage_writer`.
     unsaved: Unsaved,
@@ -207,6 +210,7 @@ impl Workspace {
             ports,
             quota: cx.new(QuotaSummary::new),
             quota_window: None,
+            header_widths: HashMap::new(),
             dragging: None,
             unsaved: Unsaved::new(),
             usage_writer: pane::usage_writer(),

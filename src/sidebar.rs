@@ -13,6 +13,7 @@ use gpui_kit::component::{
     input::{Escape, Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, PopupMenuItem},
     notification::Notification,
+    skeleton::Skeleton,
     tooltip::Tooltip,
     v_flex,
 };
@@ -20,12 +21,21 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
+use crate::drag::landing;
 use crate::project::{Host, Location, Project, Selection, Worktree};
 
-actions!(sidebar, [ConfirmRemove]);
+actions!(sidebar, [ConfirmRemove, MoveProjectUp, MoveProjectDown]);
+
+/// Set on a project card that isn't being renamed, so its keys take no terminal key.
+const PROJECT_CARD: &str = "ProjectCard";
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("ctrl-enter", ConfirmRemove, None)]);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-enter", ConfirmRemove, None),
+        KeyBinding::new("alt-up", MoveProjectUp, Some(PROJECT_CARD)),
+        KeyBinding::new("alt-down", MoveProjectDown, Some(PROJECT_CARD)),
+    ]);
+    ssh_dialog::init(cx);
 }
 use crate::worktree;
 
@@ -37,6 +47,7 @@ mod forms;
 mod host;
 mod remove;
 mod rename;
+mod ssh_dialog;
 mod state;
 mod view;
 
@@ -45,14 +56,19 @@ use host::{HostStatus, MAX_PROBES, TICK};
 pub use state::{Disconnect, SleepFolder, WorktreeSelected, WorktreeStatus};
 use state::{
     Load, LocationState, ProjectState, clicked_selection, connected, due_hosts, host_key,
-    listing_selects, location_status, start_selection, tabs_phrase,
+    listing_selects, location_status, reorder, start_selection, tabs_phrase,
 };
 
-use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
+use forms::{FormClosed, NewWorktreeForm, SshFormClosed};
 use rename::{Rename, Renaming};
+use ssh_dialog::SshBrowser;
+use view::ProjectGhost;
 
 pub struct ProjectsSidebar {
     projects: Vec<ProjectState>,
+    /// The id of the next project added; ids are never reused in a run.
+    next_project: usize,
+    dragging: Option<WeakEntity<ProjectGhost>>,
     selected: Option<Location>,
     /// The selection saved at the last run, until the first selection of this one.
     restore: Option<Selection>,
@@ -62,8 +78,6 @@ pub struct ProjectsSidebar {
     /// a folder put to sleep.
     chosen: bool,
     creating: Option<(Location, Entity<NewWorktreeForm>)>,
-    /// The open "add SSH location" form with the project it belongs to; `None` makes a new one.
-    adding_ssh: Option<(Option<usize>, Entity<AddSshForm>)>,
     status: HashMap<Location, WorktreeStatus>,
     /// Reachability by ssh destination, shared by every location on it.
     hosts: HashMap<String, HostStatus>,
@@ -95,12 +109,13 @@ impl ProjectsSidebar {
         let mut this = Self {
             focus: cx.focus_handle(),
             projects: Vec::new(),
+            next_project: 0,
+            dragging: None,
             selected: None,
             restore: crate::project::load_selection(),
             opening: None,
             chosen: false,
             creating: None,
-            adding_ssh: None,
             renaming: None,
             status: HashMap::new(),
             hosts: HashMap::new(),
@@ -134,6 +149,7 @@ impl ProjectsSidebar {
             self.select_once_listed(&project.locations[0]);
         }
         let p = self.projects.len();
+        self.next_project += 1;
         let locations = project
             .locations
             .into_iter()
@@ -143,6 +159,7 @@ impl ProjectsSidebar {
             })
             .collect();
         self.projects.push(ProjectState {
+            id: self.next_project,
             name: project.name,
             aliases: project.aliases,
             expanded,
@@ -197,6 +214,50 @@ impl ProjectsSidebar {
         .detach();
     }
 
+    /// Moves project `id` to `slot`, the gap before project `slot` (the project count is after
+    /// the last), and saves the order.
+    fn move_project(
+        &mut self,
+        id: usize,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !reorder(&mut self.projects, id, slot) {
+            return;
+        }
+        // The name editor addresses its project by position, which this shifts.
+        if self.renaming.take().is_some() {
+            self.keep_focus(window, cx);
+        }
+        self.save(cx);
+        cx.notify();
+    }
+
+    /// One place up, or down.
+    fn shift_project(
+        &mut self,
+        id: usize,
+        down: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slot = self
+            .projects
+            .iter()
+            .position(|p| p.id == id)
+            .and_then(|from| {
+                if down {
+                    Some(from + 2)
+                } else {
+                    from.checked_sub(1)
+                }
+            });
+        if let Some(slot) = slot {
+            self.move_project(id, slot, window, cx);
+        }
+    }
+
     fn save(&self, cx: &mut Context<Self>) {
         let projects: Vec<Project> = self
             .projects
@@ -207,8 +268,9 @@ impl ProjectsSidebar {
                 aliases: p.aliases.clone(),
             })
             .collect();
+        let ticket = crate::project::save_ticket();
         cx.background_spawn(async move {
-            if let Err(err) = crate::project::save(&projects) {
+            if let Err(err) = crate::project::save(ticket, &projects) {
                 eprintln!("quay: can't save projects: {err}");
             }
         })
@@ -572,7 +634,8 @@ impl ProjectsSidebar {
         cx.notify();
     }
 
-    /// Opens the SSH form for project `p`, or for a new project named after the remote folder.
+    /// Opens the "add SSH location" dialog for project `p`, or for a new project named after the
+    /// remote folder.
     pub fn add_ssh_location(
         &mut self,
         p: Option<usize>,
@@ -591,12 +654,11 @@ impl ProjectsSidebar {
             }
             None => ("Add SSH location".to_owned(), Vec::new()),
         };
-        let form = cx.new(|cx| AddSshForm::new(title, existing, window, cx));
+        let browser = cx.new(|cx| SshBrowser::new(existing, window, cx));
         cx.subscribe_in(
-            &form,
+            &browser,
             window,
             move |this, _, event: &SshFormClosed, window, cx| {
-                this.adding_ssh = None;
                 this.keep_focus(window, cx);
                 match (event.added.clone(), p) {
                     (Some(location), Some(p)) => {
@@ -626,7 +688,28 @@ impl ProjectsSidebar {
             },
         )
         .detach();
-        self.adding_ssh = Some((p, form));
+        // The dialog hands focus back to whatever held it when it opened; hold it on the sidebar
+        // so shortcuts keep working once it closes.
+        self.focus.focus(window, cx);
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |modal, window, cx| {
+            if initial_focus.replace(false) {
+                let handle = browser.read(cx).host_focus(cx);
+                handle.focus(window, cx);
+            }
+            modal
+                .title(title.clone())
+                .w(rems(30.).to_pixels(window.rem_size()))
+                // Enter opens a folder here; only a focused button or Ctrl+Enter adds.
+                .on_ok({
+                    let browser = browser.clone();
+                    move |_, window, cx| {
+                        browser.update(cx, |browser, cx| browser.press_enter(window, cx));
+                        false
+                    }
+                })
+                .child(browser.clone())
+        });
         cx.notify();
     }
 }

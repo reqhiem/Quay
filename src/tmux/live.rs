@@ -85,36 +85,55 @@ fn drain(client: &ControlClient, emulators: &mut [(PaneId, Emulator)]) {
     }
 }
 
+/// Runs for up to 10 s, until `done`: an emulator per listed pane, sized as tmux lists it.
 fn run(
     client: &ControlClient,
     emulators: &mut Vec<(PaneId, Emulator)>,
     done: impl Fn(&[(PaneId, Emulator)], &[PaneInfo]) -> bool,
-) -> (Option<Layout>, Vec<PaneInfo>) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let (mut last_layout, mut panes) = (None, Vec::new());
+) -> Vec<PaneInfo> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut panes = Vec::new();
     while Instant::now() < deadline && !done(emulators, &panes) {
         for change in take_changes(client) {
-            match change {
-                Change::Layout(layout) => {
-                    let rects = layout.panes();
-                    emulators.retain(|(p, _)| rects.iter().any(|(q, _)| q == p));
-                    for (pane, rect) in rects {
-                        let (cols, rows) = (rect.width.into(), rect.height.into());
-                        match emulators.iter_mut().find(|(p, _)| *p == pane) {
-                            Some((_, e)) => e.resize(cols, rows),
-                            None => emulators.push((pane, Emulator::new(cols, rows))),
-                        }
+            if let Change::Panes(list) = change {
+                emulators.retain(|(p, _)| list.iter().any(|i| i.id == *p));
+                for info in &list {
+                    let (cols, rows) = (info.size.0.into(), info.size.1.into());
+                    match emulators.iter_mut().find(|(p, _)| *p == info.id) {
+                        Some((_, e)) => e.resize(cols, rows),
+                        None => emulators.push((info.id, Emulator::new(cols, rows))),
                     }
-                    last_layout = Some(layout);
                 }
-                Change::Panes(list) => panes = list,
-                Change::Exit => {}
+                panes = list;
             }
         }
         drain(client, emulators);
         std::thread::sleep(Duration::from_millis(10));
     }
-    (last_layout, panes)
+    panes
+}
+
+/// Each pane's window, by asking tmux.
+fn windows(server: &Server) -> Vec<String> {
+    let out = server
+        .tmux()
+        .args(["list-panes", "-s", "-t", "t", "-F", "#{window_id}"])
+        .output();
+    out.map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(String::from)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Whether no window holds two panes.
+fn one_per_window(windows: &[String]) -> bool {
+    let mut seen = windows.to_vec();
+    seen.sort();
+    seen.dedup();
+    seen.len() == windows.len()
 }
 
 fn screen(emulators: &[(PaneId, Emulator)], pane: PaneId) -> String {
@@ -126,15 +145,14 @@ fn screen(emulators: &[(PaneId, Emulator)], pane: PaneId) -> String {
 }
 
 #[test]
-fn control_client_drives_emulators_layouts_and_titles() {
+fn control_client_drives_emulators_windows_and_titles() {
     let server = Server::new("drive");
     let Some(client) = server.client(120, 40, &["sh"]) else {
         eprintln!("tmux not installed; skipping");
         return;
     };
-    client.resize(120, 40);
     let mut emulators = Vec::new();
-    // Pane ids are server-wide: the first pane shows up through the layout asked for at start.
+    // Pane ids are server-wide: the first pane shows up through the windows asked for at start.
     run(&client, &mut emulators, |e, _| !e.is_empty());
     let lead = emulators.first().expect("first pane").0;
     let [a, b, c] = [lead + 1, lead + 2, lead + 3];
@@ -148,9 +166,9 @@ fn control_client_drives_emulators_layouts_and_titles() {
         screen(&emulators, lead)
     );
 
+    // As Claude Code splits teammates from the panes of the lead's window.
     client.0.send(&format!("split-window -h -t %{lead} sh"));
     client.0.send(&format!("split-window -v -t %{a} sh"));
-    // As Claude Code starts a teammate, titled with its task.
     let teammate = "sh -c 'exec sh' x --agent-name researcher --model haiku";
     client
         .0
@@ -158,15 +176,17 @@ fn control_client_drives_emulators_layouts_and_titles() {
     client
         .0
         .send(&format!("select-pane -t %{c} -T '✳ Teammate reply'"));
-    let (_, panes) = run(&client, &mut emulators, |e, p| {
-        e.len() == 4 && p.iter().any(|i| i.id == c && i.name == "researcher")
+    let panes = run(&client, &mut emulators, |e, p| {
+        e.len() == 4
+            && p.iter().any(|i| i.id == c && i.name == "researcher")
+            && one_per_window(&windows(&server))
     });
-    assert_eq!(emulators.len(), 4);
     let order: Vec<PaneId> = panes.iter().map(|i| i.id).collect();
     assert_eq!(order, [lead, a, b, c], "window order");
+    assert!(one_per_window(&windows(&server)), "{:?}", windows(&server));
     assert!(
-        panes.iter().any(|i| i.id == c && i.name == "researcher"),
-        "{panes:?}"
+        panes.iter().any(|i| i.id == a && i.name.is_empty()),
+        "tmux's host-name title is no name: {panes:?}"
     );
 
     // As the hooks Quay gives Claude Code mark a pane waiting on the user.
@@ -178,36 +198,24 @@ fn control_client_drives_emulators_layouts_and_titles() {
             p.iter().any(|i| i.id == c && i.asks == asks)
         }
     };
-    let (_, panes) = run(&client, &mut emulators, asks(true));
+    let panes = run(&client, &mut emulators, asks(true));
     assert!(asks(true)(&[], &panes), "{panes:?}");
     client.keys(c)(b"\r");
-    let (_, panes) = run(&client, &mut emulators, asks(false));
+    let panes = run(&client, &mut emulators, asks(false));
     assert!(asks(false)(&[], &panes), "typing answers it: {panes:?}");
 
-    let grid = [(20, vec![34, 34]), (19, vec![69])];
-    let wanted = lead_and_grid(&order, 50, 40, &grid).expect("fits");
-    client.select_layout(&wanted);
-    let sized = |e: &[(PaneId, Emulator)]| {
-        wanted.panes().iter().all(|(pane, r)| {
-            e.iter()
-                .any(|(p, e)| p == pane && e.size() == (r.width.into(), r.height.into()))
-        })
-    };
-    let (confirmed, _) = run(&client, &mut emulators, |e, _| sized(e));
-    let confirmed = confirmed.expect("layout confirmed");
-    assert_eq!(confirmed.panes(), wanted.panes());
-    for (pane, rect) in confirmed.panes() {
-        let e = &emulators
-            .iter()
-            .find(|(p, _)| *p == pane)
-            .expect("emulator")
-            .1;
-        assert_eq!(
-            e.size(),
-            (rect.width.into(), rect.height.into()),
-            "pane %{pane}"
-        );
-    }
+    // Each window takes the size of the pane it shows, the others keep theirs.
+    client.sizer(c)(50, 20);
+    client.sizer(lead)(70, 30);
+    let size =
+        |e: &[(PaneId, Emulator)], pane| e.iter().find(|(p, _)| *p == pane).map(|(_, e)| e.size());
+    run(&client, &mut emulators, |e, _| {
+        size(e, c) == Some((50, 20)) && size(e, lead) == Some((70, 30))
+    });
+    assert_eq!(
+        [c, lead].map(|p| size(&emulators, p)),
+        [Some((50, 20)), Some((70, 30))]
+    );
 
     client.keys(c)(b"echo in-pane-three\r");
     run(&client, &mut emulators, |e, _| {
@@ -217,20 +225,6 @@ fn control_client_drives_emulators_layouts_and_titles() {
         screen(&emulators, c).contains("in-pane-three"),
         "{}",
         screen(&emulators, c)
-    );
-
-    client.resize(90, 30);
-    let (shrunk, _) = run(&client, &mut emulators, |e, _| {
-        e.iter().any(|(p, e)| *p == lead && e.size().1 == 30)
-    });
-    let shrunk = shrunk.expect("resize confirmed");
-    assert!(
-        shrunk
-            .panes()
-            .iter()
-            .all(|(_, r)| r.x + r.width <= 90 && r.y + r.height <= 30),
-        "panes fit the 90x30 client: {:?}",
-        shrunk.panes()
     );
 
     let closing = client.inbox(b);
@@ -243,50 +237,44 @@ fn control_client_drives_emulators_layouts_and_titles() {
     assert!(closing.lock().closed, "a closed pane's inbox closes");
 }
 
+/// Claude Code lists the lead's window and splits a pane it picks by position about 10 ms later:
+/// a burst can split a teammate that is on its way to a window of its own.
 #[test]
-fn tmux_takes_uneven_layouts_of_the_declared_size() {
-    let server = Server::new("uneven");
-    let Some(client) = server.client(80, 24, &["sh"]) else {
+fn a_burst_of_splits_ends_one_pane_per_window() {
+    let server = Server::new("burst");
+    let burst = "sleep 1; for i in 1 2 3 4 5; do tmux split-window -d -h -l 70% -t \"$TMUX_PANE\" 'exec sleep 30'; done; \
+                 for i in 1 2 3; do p=$(tmux list-panes -F '#{pane_id}' | sed -n 2p); \
+                 tmux split-window -d -v -t \"${p:-$TMUX_PANE}\" 'exec sleep 30'; done; exec sleep 30";
+    let Some(client) = server.client(120, 40, &["sh", "-c", burst]) else {
         eprintln!("tmux not installed; skipping");
         return;
     };
-    let grids = [
-        (60, 25, vec![]),
-        (33, 30, vec![(30, vec![38])]),
-        (33, 30, vec![(30, vec![20, 17])]),
-        (33, 30, vec![(14, vec![20, 17]), (15, vec![38])]),
-        (33, 30, vec![(14, vec![20, 17]), (15, vec![19, 18])]),
-    ];
-    let mut emulators = Vec::new();
-    for (n, (lead_cols, rows, grid)) in grids.into_iter().enumerate() {
-        let (_, panes) = run(&client, &mut emulators, |e, p| {
-            e.len() == n + 1 && p.len() == n + 1
-        });
-        let order: Vec<PaneId> = panes.iter().map(|i| i.id).collect();
-        assert_eq!(order.len(), n + 1);
-        let ours = lead_and_grid(&order, lead_cols, rows, &grid).expect("layout");
-        let window = ours.rect();
-        // Back to back: tmux has resized the window by the time it reads the layout.
-        client.resize(window.width, window.height);
-        client.select_layout(&ours);
-        let wanted = ours.panes();
-        let confirmed = |e: &[(PaneId, Emulator)]| {
-            wanted.iter().all(|(pane, r)| {
-                e.iter()
-                    .any(|(p, e)| p == pane && e.size() == (r.width.into(), r.height.into()))
-            })
-        };
-        let (last, _) = run(&client, &mut emulators, |e, _| confirmed(e));
-        let last = last.expect("a layout");
-        assert_eq!(
-            (last.rect(), last.panes()),
-            (window, wanted),
-            "{} panes",
-            n + 1
-        );
-        let last = *order.last().expect("a pane");
-        client.0.send(&format!("split-window -t %{last} sh"));
-    }
+    let panes = run(&client, &mut Vec::new(), |_, p| {
+        p.len() == 9 && one_per_window(&windows(&server))
+    });
+    assert_eq!(panes.len(), 9);
+    assert!(one_per_window(&windows(&server)), "{:?}", windows(&server));
+}
+
+/// Claude Code starts each teammate with `remain-on-exit failed`, which would drop a clean exit
+/// unseen, and gives the lead's window a border row.
+#[test]
+fn options_claude_sets_are_set_back() {
+    let server = Server::new("options");
+    // The override waits on tmux's once-a-second subscription check.
+    let team = "sleep 0.5; tmux set-option -w pane-border-status top; \
+                tmux split-window 'tmux set-option -p remain-on-exit failed; sleep 2.5; exit 0'; \
+                exec sleep 30";
+    let Some(client) = server.client(80, 24, &["sh", "-c", team]) else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let panes = run(&client, &mut Vec::new(), |_, p| {
+        p.len() == 2 && p[1].exit.is_some() && p[0].size == (80, 24)
+    });
+    let exits: Vec<_> = panes.iter().map(|i| i.exit).collect();
+    assert_eq!(exits, [None, Some(Some(0))], "the clean exit stays, dead");
+    assert_eq!(panes[0].size, (80, 24), "no border row");
 }
 
 #[test]
@@ -317,15 +305,36 @@ fn a_pane_that_exits_stays_with_its_exit_status() {
         return;
     };
     let mut emulators = Vec::new();
-    let (_, panes) = run(&client, &mut emulators, |_, p| {
+    let panes = run(&client, &mut emulators, |_, p| {
         p.len() == 4 && p.iter().filter(|i| i.exit.is_some()).count() == 3
     });
     let exits: Vec<_> = panes.iter().map(|i| i.exit).collect();
     assert_eq!(exits, [None, Some(Some(3)), Some(Some(0)), Some(None)]);
 
     client.kill_pane(panes[1].id);
-    let (_, panes) = run(&client, &mut emulators, |e, p| e.len() == 3 && p.len() == 3);
+    let panes = run(&client, &mut emulators, |e, p| e.len() == 3 && p.len() == 3);
     assert_eq!(panes.len(), 3, "a dead pane closes on request");
+}
+
+#[test]
+fn a_pane_moved_to_its_own_window_stays_listed_and_keeps_its_output() {
+    let server = Server::new("moved");
+    let team = "sleep 1; p=$(tmux split-window -d -P -F '#{pane_id}' 'sleep 1; echo moved-out; \
+                exec sleep 30'); tmux break-pane -d -s $p; exec sleep 30";
+    let Some(client) = server.client(120, 40, &["sh", "-c", team]) else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let printed = |id: PaneId| {
+        let inbox = client.inbox(id);
+        let inbox = inbox.lock();
+        String::from_utf8_lossy(&inbox.bytes).contains("moved-out") && !inbox.closed
+    };
+    let panes = run(&client, &mut Vec::new(), |_, p| {
+        p.len() == 2 && printed(p[1].id)
+    });
+    assert_eq!(panes.len(), 2, "the moved pane is still listed");
+    assert!(printed(panes[1].id), "its output still arrives");
 }
 
 /// tmux can list a pane dead before it reaps the process. The pane hasn't exited until then,
@@ -454,7 +463,7 @@ fn the_next_client_attaches_to_the_session_or_starts_it() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !take_changes(&second)
         .iter()
-        .any(|c| matches!(c, Change::Exit))
+        .any(|c| matches!(c, Change::Exit(_)))
     {
         assert!(Instant::now() < deadline, "the session never ended");
         std::thread::sleep(Duration::from_millis(10));

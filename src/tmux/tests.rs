@@ -5,6 +5,7 @@ fn pane_name_should_prefer_the_agent_name_over_the_title() {
     let command = "claude --agent-id a@t --agent-name helper --agent-color blue";
     assert_eq!(pane_name("✳ general-purpose", command), "helper");
     assert_eq!(pane_name("✳ general-purpose", "sh"), "general-purpose");
+    assert_eq!(pane_name("✳ #12 fix", "sh"), "#12 fix");
 }
 
 #[test]
@@ -86,35 +87,46 @@ fn extended_output_and_flow_notifications_parse() {
 }
 
 #[test]
-fn layouts_round_trip_with_tmux_checksums() {
-    let s = "d099,120x40,0,0{60x40,0,0,0,59x40,61,0[59x20,61,0,1,59x19,61,21{29x19,61,21,2,29x19,91,21,3}]}";
-    let layout = Layout::parse(s).expect("parses");
-    assert_eq!(layout.to_tmux(), s);
-    assert_eq!(layout.panes().len(), 4);
+fn layout_changes_keep_their_window_and_window_closes_parse() {
+    let mut parser = Parser::default();
+    let change = parser.line(b"%layout-change @3 b25f,80x24,0,0,7 b25f,80x24,0,0,7 *");
+    let layout = Layout::parse("b25f,80x24,0,0,7").expect("parses");
+    assert_eq!(change, Some(Event::LayoutChange(3, layout)));
+    for line in [&b"%window-close @3"[..], b"%unlinked-window-close @4"] {
+        assert_eq!(parser.line(line), Some(Event::WindowClose));
+    }
 }
 
 #[test]
-fn lead_column_and_teammate_grid_tile_the_window() {
-    // Three teammates: a 2x2 grid with the bottom pane spanning both columns.
-    let grid = [(20, vec![34, 34]), (19, vec![69])];
-    let layout = lead_and_grid(&[0, 1, 2, 3], 50, 40, &grid).expect("fits");
+fn layouts_list_their_panes_in_window_order() {
+    let s = "d099,120x40,0,0{60x40,0,0,0,59x40,61,0[59x20,61,0,1,59x19,61,21{29x19,61,21,2,29x19,91,21,3}]}";
+    let layout = Layout::parse(s).expect("parses");
+    let ids: Vec<PaneId> = layout.panes().iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [0, 1, 2, 3]);
+}
+
+#[test]
+fn strays_should_be_all_but_the_pane_a_window_kept_once_each() {
+    let (mut windows, mut breaking) = (HashMap::new(), Vec::new());
+    let mut strays = |window, ids: &[PaneId]| strays(&mut windows, &mut breaking, window, ids);
     assert_eq!(
-        layout.to_tmux(),
-        "4f6e,120x40,0,0{50x40,0,0,0,69x40,51,0[69x20,51,0{34x20,51,0,1,34x20,86,0,2},69x19,51,21,3]}"
+        strays(0, &[0]),
+        [] as [PaneId; 0],
+        "the lead's window keeps the lead"
     );
-    assert!(
-        lead_and_grid(&[0, 1], 50, 40, &grid).is_none(),
-        "too few panes"
+    assert_eq!(strays(0, &[0, 1]), [1], "a teammate split from the lead");
+    assert_eq!(
+        strays(0, &[0, 1]),
+        [] as [PaneId; 0],
+        "already on its way out"
     );
     assert_eq!(
-        lead_and_grid(&[7], 50, 40, &[]).map(|l| l.rect()),
-        Some(Rect {
-            width: 50,
-            height: 40,
-            x: 0,
-            y: 0
-        })
+        strays(1, &[1]),
+        [] as [PaneId; 0],
+        "alone in its own window"
     );
+    assert_eq!(strays(1, &[2, 1]), [2], "split from a teammate in a burst");
+    assert_eq!(strays(3, &[4, 5]), [5], "a new window keeps its first pane");
 }
 
 #[test]
@@ -128,4 +140,13 @@ fn repaint_clears_then_draws_rows_and_cursor() {
         screen.text().lines().take(2).collect::<Vec<_>>(),
         ["a         ", "b  X      "]
     );
+}
+
+#[test]
+fn recorded_exits_should_keep_each_panes_code_and_skip_a_signal() {
+    assert_eq!(
+        recorded_exits(",%1=0,%2=,%3=4"),
+        HashMap::from([(1, 0), (3, 4)])
+    );
+    assert!(recorded_exits("").is_empty());
 }

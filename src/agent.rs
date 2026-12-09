@@ -109,6 +109,10 @@ impl Agent {
             // (`tmux::PaneInfo::asks`) and end in `|| true`: a failing UserPromptSubmit hook
             // blocks the prompt.
             // No `idle_prompt`: it fires for every teammate idle a minute, waiting on the lead.
+            // A teammate approving its lead's shutdown request records a clean exit before the
+            // lead hears of it and kills its pane (`tmux::RECORD_EXITS`).
+            // ponytail: an approval Claude Code then rejects (a wrong request id) still records,
+            // so a later Stop Task leaves a shell; drop the record in PostToolUse if that matters.
             Agent::ClaudeTeams => Some(concat!(
                 "env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 QUAY_TEAM_LEAD=1 claude --teammate-mode tmux --settings '",
                 r#"{"hooks":{"#,
@@ -120,6 +124,9 @@ impl Agent {
                 "echo In this Quay Teams tab every agent must run as a teammate in its own pane. ",
                 "Call Agent again with a name, and without isolation, cwd or a fork. ",
                 "To give a teammate its own worktree, tell it to call EnterWorktree first. >&2; exit 2",
+                r#""}]},{"matcher":"SendMessage","hooks":[{"type":"command","command":""#,
+                "in=$(cat); case $in in *?shutdown_response?*) case $in in *?approve?:true[,}]*) ",
+                "tmux set -ga @quay_exits ,$TMUX_PANE=0 ;; esac ;; esac; exit 0",
                 r#""}]}],"#,
                 r#""PermissionRequest":[{"hooks":[{"type":"command","command":"tmux set -p -t $TMUX_PANE @quay_state needs-input || true"}]}],"#,
                 r#""Notification":[{"matcher":"permission_prompt|elicitation_dialog","#,
@@ -308,12 +315,72 @@ pub fn not_found(out: &str) -> Option<Vec<&'static str>> {
     )
 }
 
+/// `title` without the status glyph Claude Code puts in front: a star when idle, a spinner while
+/// it works. Any one non-ASCII symbol and its space counts, as the set isn't fixed; ASCII
+/// punctuation is part of the name.
+pub(crate) fn strip_glyph(title: &str) -> &str {
+    let mut chars = title.chars();
+    let glyph = chars
+        .next()
+        .is_some_and(|c| !c.is_ascii() && !c.is_alphanumeric());
+    let rest = chars.as_str();
+    if glyph && (rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        rest.trim_start()
+    } else {
+        title
+    }
+}
+
+/// The name an agent gave its session through its terminal title, as one line; `None` while it
+/// has none, or only Claude Code's default.
+pub(crate) fn session_title(title: &str) -> Option<String> {
+    let line = title.lines().next().unwrap_or_default();
+    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    named(strip_glyph(line.trim()).trim()).map(str::to_owned)
+}
+
+/// `name` unless it is empty or only Claude Code's default title.
+pub(crate) fn named(name: &str) -> Option<&str> {
+    (!name.is_empty() && name != "Claude Code").then_some(name)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
     use super::*;
+
+    #[test]
+    fn session_title_should_strip_only_claudes_status_glyph() {
+        assert_eq!(session_title("✳ my-session").as_deref(), Some("my-session"));
+        assert_eq!(session_title("⠂ my-session").as_deref(), Some("my-session"));
+        assert_eq!(session_title("#12 fix").as_deref(), Some("#12 fix"));
+        assert_eq!(session_title("✳ #12 fix").as_deref(), Some("#12 fix"));
+        assert_eq!(
+            session_title("user@host: ~/w").as_deref(),
+            Some("user@host: ~/w")
+        );
+    }
+
+    #[test]
+    fn named_should_not_strip_a_second_glyph() {
+        assert_eq!(named("🚀 launch"), Some("🚀 launch"));
+        assert_eq!(session_title("✳ 🚀 launch").as_deref(), Some("🚀 launch"));
+    }
+
+    #[test]
+    fn session_title_should_fall_back_without_a_name() {
+        for title in ["", "  ", "✳", "✳ ", "Claude Code", "✳ Claude Code", "\x07"] {
+            assert_eq!(session_title(title), None, "{title:?}");
+        }
+    }
+
+    #[test]
+    fn session_title_should_keep_the_first_line_without_control_characters() {
+        assert_eq!(session_title("✳ one\ntwo").as_deref(), Some("one"));
+        assert_eq!(session_title("a\x1b[31mb").as_deref(), Some("a[31mb"));
+    }
 
     fn at(host: Host) -> Location {
         Location {
@@ -483,6 +550,48 @@ mod tests {
                 assert_eq!(run(true, tool_input).0, Some(0), "{tool_input}");
             }
         }
+    }
+
+    #[test]
+    fn teams_hook_should_record_an_approved_shutdown_as_a_clean_exit() {
+        let line = Agent::ClaudeTeams.line().unwrap();
+        let json = &line[line.find("{\"").unwrap()..=line.rfind('}').unwrap()];
+        let settings: serde_json::Value = serde_json::from_str(json).unwrap();
+        let hook = &settings["hooks"]["PreToolUse"][1];
+        assert_eq!(hook["matcher"], "SendMessage");
+        let hook = hook["hooks"][0]["command"].as_str().unwrap();
+        let bin = std::env::temp_dir().join(format!("quay-approve-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let tmux = bin.join("tmux");
+        std::fs::write(&tmux, "#!/bin/sh\necho \"$@\" >> \"$0.log\"\n").unwrap();
+        std::fs::set_permissions(&tmux, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let run = |message: &str| {
+            let mut child = Command::new("sh")
+                .args(["-c", hook])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("TMUX_PANE", "%7")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = format!(
+                r#"{{"hook_event_name":"PreToolUse","tool_name":"SendMessage","tool_input":{{"to":"team-lead","message":{message}}}}}"#
+            );
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(0));
+        };
+        run(r#"{"type":"shutdown_request","reason":"done"}"#);
+        run(r#"{"type":"shutdown_response","request_id":"r","approve":false}"#);
+        run(r#""send {\"type\":\"shutdown_response\",\"approve\":true}""#);
+        run(r#"{"approve":true,"type":"shutdown_response","request_id":"r"}"#);
+        let log = std::fs::read_to_string(bin.join("tmux.log")).unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
+        assert_eq!(log, "set -ga @quay_exits ,%7=0\n");
     }
 
     #[test]

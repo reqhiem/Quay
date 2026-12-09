@@ -1,6 +1,8 @@
-use std::io::{self, Read as _};
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -135,7 +137,7 @@ pub fn ssh_error(e: &io::Error) -> Option<&SshError> {
 }
 
 /// What an ssh run says about the host: `None` when ssh ran the command, whatever it returned.
-fn ssh_failure(code: Option<i32>, stderr: &str) -> Option<SshFailure> {
+pub(crate) fn ssh_failure(code: Option<i32>, stderr: &str) -> Option<SshFailure> {
     // ssh exits 255 on its own errors; any other status is the remote command's.
     if code != Some(255) {
         return None;
@@ -158,46 +160,103 @@ fn probe_command(dest: &str) -> Command {
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long a finished command's pipes get to close: a process it left running can hold them.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
+
+pub(crate) enum Ran {
+    Done(Output),
+    TimedOut,
+    Cancelled,
+}
+
+/// Collects what `pipe` yields as it arrives; the receiver gets a message at its end.
+fn drain(mut pipe: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let (ended, end) = mpsc::channel();
+    let shared = sink.clone();
+    thread::spawn(move || {
+        let mut chunk = [0; 8192];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+            let mut bytes = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+        let _ = ended.send(());
+    });
+    (sink, end)
+}
+
+fn take(sink: &Mutex<Vec<u8>>) -> Vec<u8> {
+    std::mem::take(&mut *sink.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Runs `cmd` until it ends, `timeout` passes, or `cancel` is set, killing it in the last two.
+/// ConnectTimeout bounds an ssh connection, not a session that stalls after it.
+pub(crate) fn run_limited(
+    mut cmd: Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<Ran> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pipes = (child.stdout.take(), child.stderr.take());
+    let (Some(stdout), Some(stderr)) = pipes else {
+        return Err(io::Error::other("no pipes"));
+    };
+    let ((stdout, out_end), (stderr, err_end)) = (drain(stdout), drain(stderr));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if cancel.load(Ordering::Relaxed) || start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let cancelled = cancel.load(Ordering::Relaxed);
+            return Ok(if cancelled {
+                Ran::Cancelled
+            } else {
+                Ran::TimedOut
+            });
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let _ = out_end.recv_timeout(PIPE_GRACE);
+    let _ = err_end.recv_timeout(PIPE_GRACE);
+    Ok(Ran::Done(Output {
+        status,
+        stdout: take(&stdout),
+        stderr: take(&stderr),
+    }))
+}
+
 /// Whether ssh can run a command on `dest`. Blocks for up to [`PROBE_TIMEOUT`].
 pub fn probe(dest: &str) -> Result<(), SshError> {
     let unreachable = |message| SshError {
         failure: SshFailure::Unreachable,
         message,
     };
-    let mut child = probe_command(dest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| unreachable(format!("Failed to run ssh: {e}")))?;
-    let start = Instant::now();
-    // ConnectTimeout bounds the connection, not a session that stalls after it.
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < PROBE_TIMEOUT => {
-                thread::sleep(Duration::from_millis(100))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let secs = PROBE_TIMEOUT.as_secs();
-                return Err(unreachable(format!(
-                    "ssh: no answer from {dest} in {secs} s"
-                )));
+    let cancel = AtomicBool::new(false);
+    match run_limited(probe_command(dest), PROBE_TIMEOUT, &cancel) {
+        Err(e) => Err(unreachable(format!("Failed to run ssh: {e}"))),
+        Ok(Ran::Done(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            match ssh_failure(out.status.code(), &stderr) {
+                None => Ok(()),
+                Some(failure) => Err(SshError {
+                    failure,
+                    message: stderr.trim().to_owned(),
+                }),
             }
         }
-    };
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
-    match ssh_failure(status.code(), &stderr) {
-        None => Ok(()),
-        Some(failure) => Err(SshError {
-            failure,
-            message: stderr.trim().to_owned(),
-        }),
+        Ok(Ran::TimedOut | Ran::Cancelled) => {
+            let secs = PROBE_TIMEOUT.as_secs();
+            Err(unreachable(format!(
+                "ssh: no answer from {dest} in {secs} s"
+            )))
+        }
     }
 }
 
@@ -479,5 +538,65 @@ mod tests {
 
         assert!(create(&loc, Path::new("/nonexistent/x/y"), "").is_err());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    fn run_sh(script: &str, timeout: Duration) -> (Ran, Duration) {
+        let start = Instant::now();
+        let ran = run_limited(sh(script), timeout, &AtomicBool::new(false)).unwrap();
+        (ran, start.elapsed())
+    }
+
+    #[test]
+    fn run_limited_should_return_the_status_and_both_streams() {
+        let (ran, _) = run_sh("printf out; echo err >&2; exit 3", Duration::from_secs(10));
+        let Ran::Done(out) = ran else {
+            panic!("did not finish")
+        };
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(
+            (&out.stdout[..], &out.stderr[..]),
+            (&b"out"[..], &b"err\n"[..])
+        );
+    }
+
+    #[test]
+    fn run_limited_should_not_stall_on_output_larger_than_a_pipe() {
+        let (ran, _) = run_sh("head -c 300000 /dev/zero", Duration::from_secs(10));
+        assert!(matches!(ran, Ran::Done(out) if out.stdout.len() == 300_000));
+    }
+
+    #[test]
+    fn run_limited_should_kill_a_command_that_outlasts_the_timeout() {
+        let (ran, took) = run_sh("sleep 5", Duration::from_millis(200));
+        assert!(matches!(ran, Ran::TimedOut));
+        assert!(took < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn run_limited_should_stop_when_cancelled() {
+        let cancel = AtomicBool::new(false);
+        let ran = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run_limited(sh("sleep 5"), Duration::from_secs(10), &cancel).unwrap()
+        });
+        assert!(matches!(ran, Ran::Cancelled));
+    }
+
+    #[test]
+    fn run_limited_should_not_wait_for_a_process_the_command_left_holding_its_pipes() {
+        let (ran, took) = run_sh("sleep 5 & wait", Duration::from_millis(200));
+        assert!(matches!(ran, Ran::TimedOut) && took < Duration::from_secs(4));
+        let (ran, took) = run_sh("sleep 5 & echo x", Duration::from_secs(10));
+        assert!(matches!(ran, Ran::Done(out) if out.stdout == b"x\n"));
+        assert!(took < Duration::from_secs(4));
     }
 }

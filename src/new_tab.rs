@@ -15,6 +15,7 @@ use crate::agent::{self, Agent, Session};
 use crate::project::{Host, Location};
 use crate::theme::palette;
 
+#[derive(Clone)]
 pub struct Launch {
     pub location: Location,
     /// A path on `location`'s host.

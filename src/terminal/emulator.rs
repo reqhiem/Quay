@@ -21,11 +21,13 @@ pub(crate) struct Emulator {
     pub(super) parser: Processor,
     replies: Rc<RefCell<Vec<u8>>>,
     bell: Rc<Cell<bool>>,
+    title: Rc<RefCell<Option<String>>>,
 }
 
 pub(super) struct Replies {
     bytes: Rc<RefCell<Vec<u8>>>,
     bell: Rc<Cell<bool>>,
+    title: Rc<RefCell<Option<String>>>,
 }
 
 impl EventListener for Replies {
@@ -33,6 +35,8 @@ impl EventListener for Replies {
         match event {
             TermEvent::PtyWrite(text) => self.bytes.borrow_mut().extend_from_slice(text.as_bytes()),
             TermEvent::Bell => self.bell.set(true),
+            TermEvent::Title(title) => *self.title.borrow_mut() = Some(title),
+            TermEvent::ResetTitle => *self.title.borrow_mut() = None,
             _ => {}
         }
     }
@@ -72,17 +76,24 @@ impl Emulator {
     }
 
     pub(crate) fn new(cols: usize, rows: usize) -> Self {
-        let (replies, bell) = (Rc::default(), Rc::default());
+        let (replies, bell, title) = (Rc::default(), Rc::default(), Rc::default());
         let listener = Replies {
             bytes: Rc::clone(&replies),
             bell: Rc::clone(&bell),
+            title: Rc::clone(&title),
         };
         Self {
             term: Term::new(Config::default(), &TermSize::new(cols, rows), listener),
             parser: Processor::new(),
             replies,
             bell,
+            title,
         }
+    }
+
+    /// What the program last set with OSC 0 or 2.
+    pub(crate) fn title(&self) -> Option<String> {
+        self.title.borrow().clone()
     }
 
     pub(crate) fn take_bell(&self) -> bool {

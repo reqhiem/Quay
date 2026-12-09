@@ -1,6 +1,7 @@
 mod activation;
 mod agent;
 mod assets;
+mod browse;
 mod clipboard_image;
 mod crash_log;
 mod drag;

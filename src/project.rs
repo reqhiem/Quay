@@ -1,7 +1,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -218,10 +219,40 @@ fn parse_ssh_aliases(config: &str) -> Vec<String> {
     aliases
 }
 
+/// The hosts to pick from: `aliases` from the SSH config, then any other host a location uses.
+pub fn host_choices<'a>(
+    mut aliases: Vec<String>,
+    used: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    for dest in used {
+        if !aliases.iter().any(|alias| alias == dest) {
+            aliases.push(dest.to_owned());
+        }
+    }
+    aliases
+}
+
+/// Whether the project already has `location`'s folder: a saved `~/…` is the same folder as its
+/// absolute path under `home`, which is where the folder browser saves it.
+pub fn has_folder(existing: &[Location], location: &Location, home: &Path) -> bool {
+    let absolute = |path: &Path| match path.strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => path.to_owned(),
+    };
+    existing.iter().any(|saved| {
+        saved.host == location.host && absolute(&saved.path) == absolute(&location.path)
+    })
+}
+
+/// Whether `host` can be an ssh destination: no spaces, and not an option.
+pub fn valid_host(host: &str) -> bool {
+    !host.is_empty() && !host.contains(char::is_whitespace) && !host.starts_with('-')
+}
+
 /// The SSH location the form describes, or what to fix. `existing` are the project's locations.
 pub fn ssh_location(host: &str, path: &str, existing: &[Location]) -> Result<Location, String> {
     let (host, path) = (host.trim(), path.trim());
-    if host.is_empty() || host.contains(char::is_whitespace) || host.starts_with('-') {
+    if !valid_host(host) {
         return Err("Enter a host as user@host or an alias from your SSH config.".into());
     }
     // `~` and `~/…` are expanded on the host; `~user` is not.
@@ -258,10 +289,34 @@ pub fn load() -> Vec<Project> {
     config_file("projects.json").map_or_else(Vec::new, |file| load_from(&file))
 }
 
-pub fn save(projects: &[Project]) -> io::Result<()> {
+static ISSUED: AtomicU64 = AtomicU64::new(0);
+static WRITTEN: Mutex<u64> = Mutex::new(0);
+
+/// Numbers a save in call order; saves run on background threads and can finish out of order.
+pub fn save_ticket() -> u64 {
+    ISSUED.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Saves run one at a time, and one numbered before a save already written is dropped, so the
+/// file holds the newest list and its temp file is never shared.
+pub fn save(ticket: u64, projects: &[Project]) -> io::Result<()> {
     let file =
         config_file("projects.json").ok_or_else(|| io::Error::other("no config directory"))?;
-    save_to(&file, projects)
+    save_newest(&WRITTEN, &file, ticket, projects)
+}
+
+fn save_newest<T: Serialize + ?Sized>(
+    written: &Mutex<u64>,
+    file: &Path,
+    ticket: u64,
+    value: &T,
+) -> io::Result<()> {
+    let mut newest = written.lock().unwrap_or_else(PoisonError::into_inner);
+    if ticket < *newest {
+        return Ok(());
+    }
+    *newest = ticket;
+    save_to(file, value)
 }
 
 /// The selected worktree and the location that lists it, kept across restarts.
@@ -334,6 +389,39 @@ mod tests {
         std::fs::write(&file, "not json").unwrap();
         assert!(load_from::<Vec<Project>>(&file).is_empty());
         assert!(!file.exists() && file.with_extension("json.bak").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_newest_should_keep_the_newest_list_when_saves_finish_out_of_order() {
+        let dir = std::env::temp_dir().join(format!("quay-newest-{}", std::process::id()));
+        let file = dir.join("quay/projects.json");
+        let written = Mutex::new(0);
+        let list = |name: &str| vec![Project::local(format!("/srv/{name}").into())];
+        save_newest(&written, &file, 2, &list("new")).unwrap();
+        save_newest(&written, &file, 1, &list("old")).unwrap();
+        let loaded: Vec<Project> = load_from(&file);
+        assert_eq!(loaded[0].name, "new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_newest_should_never_leave_a_torn_file_when_saves_overlap() {
+        let dir = std::env::temp_dir().join(format!("quay-overlap-{}", std::process::id()));
+        let file = dir.join("quay/projects.json");
+        let written = Mutex::new(0);
+        let big: Vec<Project> = (0..400)
+            .map(|i| Project::local(format!("/srv/project-{i}").into()))
+            .collect();
+        std::thread::scope(|scope| {
+            for ticket in 1..=8 {
+                let (written, file, big) = (&written, &file, &big);
+                scope.spawn(move || save_newest(written, file, ticket, big).unwrap());
+            }
+        });
+        let loaded: Vec<Project> = load_from(&file);
+        assert_eq!(loaded.len(), 400);
+        assert!(!file.with_extension("json.bak").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -480,6 +568,33 @@ mod tests {
     fn ssh_aliases_should_skip_patterns_and_hostname_lines() {
         let config = "Host *\n  User me\nhost box  dev # note\n\tHostName 1.2.3.4\nHost=eq !not ?x web*\nHost box\n";
         assert_eq!(parse_ssh_aliases(config), ["box", "dev", "eq"]);
+    }
+
+    #[test]
+    fn host_choices_should_list_aliases_then_used_hosts_once() {
+        let aliases = vec!["work".to_owned(), "box".to_owned()];
+        let chosen = host_choices(aliases, ["me@box", "box", "work", "me@box"]);
+        assert_eq!(chosen, ["work", "box", "me@box"]);
+        assert!(host_choices(Vec::new(), []).is_empty());
+    }
+
+    #[test]
+    fn has_folder_should_match_a_home_path_with_its_absolute_one() {
+        let ssh = |host: &str, path: &str| at(Host::Ssh(host.into()), path);
+        let home = Path::new("/home/me");
+        let saved = [ssh("box", "~/app"), ssh("box", "~"), ssh("other", "/srv/x")];
+        assert!(has_folder(&saved, &ssh("box", "/home/me/app"), home));
+        assert!(has_folder(&saved, &ssh("box", "~/app"), home));
+        assert!(has_folder(&saved, &ssh("box", "/home/me"), home));
+        assert!(has_folder(
+            &[ssh("box", "/home/me/app")],
+            &ssh("box", "~/app"),
+            home
+        ));
+        assert!(!has_folder(&saved, &ssh("box", "/home/me/app2"), home));
+        assert!(!has_folder(&saved, &ssh("other", "/home/me/app"), home));
+        assert!(!has_folder(&saved, &at(Host::Local, "/home/me/app"), home));
+        assert!(has_folder(&saved, &ssh("other", "/srv/x/"), home));
     }
 
     #[test]

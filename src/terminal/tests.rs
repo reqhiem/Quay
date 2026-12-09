@@ -175,6 +175,19 @@ fn bell_rings_once_and_a_title_ended_by_bel_is_not_one() {
 }
 
 #[test]
+fn title_follows_the_program_and_resets() {
+    let mut emulator = Emulator::new(20, 3);
+    assert_eq!(emulator.title(), None);
+    emulator.feed(b"\x1b[22t");
+    emulator.feed("\x1b]0;✳ renamed\x07".as_bytes());
+    assert_eq!(emulator.title().as_deref(), Some("✳ renamed"));
+    emulator.feed(b"\x1b]2;next\x1b\\");
+    assert_eq!(emulator.title().as_deref(), Some("next"));
+    emulator.feed(b"\x1b[23t");
+    assert_eq!(emulator.title(), None);
+}
+
+#[test]
 fn paste_brackets_only_when_asked() {
     assert_eq!(paste_bytes("a\nb", false), b"a\rb".to_vec());
     assert_eq!(
@@ -571,7 +584,7 @@ fn ctrl_and_cmd_click_on_link_take_precedence_over_mouse_mode() {
                             sent_sink.borrow_mut().push(bytes.to_vec());
                         })),
                         None,
-                        false,
+                        None,
                         cx,
                     )
                 })
@@ -683,7 +696,7 @@ fn esc_ends_a_drag_and_its_press_reaches_no_program(cx: &mut TestAppContext) {
             emulator.feed(b"\x1b[?1002h\x1b[?1006h");
             let write = move |bytes: &[u8]| sink.borrow_mut().extend_from_slice(bytes);
             let term = cx.new(|cx| {
-                TerminalView::with(emulator, None, Some(Box::new(write)), None, false, cx)
+                TerminalView::with(emulator, None, Some(Box::new(write)), None, None, cx)
             });
             let focus = term.read(cx).focus.clone();
             window.focus(&focus, cx);
