@@ -80,4 +80,15 @@ mod tests {
         assert!(matches!(layout, Layout::Pane(2)));
         assert!(layout.remove(2).is_none());
     }
+
+    #[test]
+    fn split_should_keep_the_pane_the_tab_opened_with_first() {
+        let mut layout = Layout::Pane(0);
+        layout.split(0, 1, Axis::Horizontal);
+        layout.split(1, 2, Axis::Vertical);
+        layout.split(0, 3, Axis::Vertical);
+        assert_eq!(layout.panes().first(), Some(&0));
+        let layout = layout.remove(0).unwrap();
+        assert_eq!(layout.panes().first(), Some(&3));
+    }
 }

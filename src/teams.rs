@@ -13,7 +13,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::agent::{Agent, Session, named};
+use crate::agent::{Agent, Session, named, session_title};
 use crate::new_tab::Launch;
 use crate::path_drop::{self, DraggedPath, path_text};
 use crate::project::{self, Host, Location};
@@ -243,6 +243,11 @@ impl TeamsView {
                 });
             }
         }
+    }
+
+    /// The lead's session title, once it has one.
+    pub fn lead_title(&self) -> Option<String> {
+        self.info.first().and_then(|lead| session_title(&lead.name))
     }
 
     pub fn live_panes(&self) -> usize {

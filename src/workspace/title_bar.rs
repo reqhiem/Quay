@@ -1,3 +1,5 @@
+use super::pane::PaneView;
+use super::pane_view::pane_name;
 use super::*;
 use crate::drag::landing;
 use crate::files::{icon_color, icon_for};
@@ -24,46 +26,54 @@ impl Workspace {
                 .panes()
                 .is_some_and(|tab| tab.panes.values().any(|p| p.waiting(window, cx)));
         let id = item.id();
-        let (mark, label, a11y): (_, SharedString, SharedString) = match item {
-            Tab::Panes(tab) => (
-                Mark::Agent(tab.agent),
-                tab.agent.label().into(),
-                tab.agent.label().into(),
-            ),
-            Tab::File(tab) => {
-                let view = tab.view.read(cx);
-                let file = view.file();
-                let name = file
-                    .path
-                    .file_name()
-                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                // Figma: a remote file is read-only and says where it lives.
-                let (icon, label) = match &file.host {
-                    Host::Ssh(dest) => (IconName::Lock, format!("{name} · {dest}")),
-                    Host::Local if view.is_dirty() => {
-                        (icon_for(&name, false, false), format!("{name} ●"))
-                    }
-                    Host::Local => (icon_for(&name, false, false), name.clone()),
-                };
-                let a11y = if preview {
-                    format!("{name}, preview")
-                } else {
-                    label.clone()
-                };
-                (Mark::Icon(icon), label.into(), a11y.into())
-            }
-            Tab::Diff(tab) => {
-                let view = tab.view.read(cx);
-                let file = view.file();
-                let name = file.path.file_name().unwrap_or_default().to_string_lossy();
-                let label: SharedString = view.label().into();
-                (
-                    Mark::Icon(icon_for(&name, false, false)),
-                    label.clone(),
-                    label,
-                )
-            }
-        };
+        let (mark, label, suffix, a11y): (_, SharedString, Option<SharedString>, SharedString) =
+            match item {
+                Tab::Panes(tab) => {
+                    let (agent, name, count) = tab.face(cx);
+                    let suffix = panes_suffix(count);
+                    let a11y = tab_label(&name, suffix.as_deref(), waiting);
+                    (
+                        Mark::Agent(agent),
+                        name.into(),
+                        suffix.map(Into::into),
+                        a11y.into(),
+                    )
+                }
+                Tab::File(tab) => {
+                    let view = tab.view.read(cx);
+                    let file = view.file();
+                    let name = file
+                        .path
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    // Figma: a remote file is read-only and says where it lives.
+                    let (icon, label) = match &file.host {
+                        Host::Ssh(dest) => (IconName::Lock, format!("{name} · {dest}")),
+                        Host::Local if view.is_dirty() => {
+                            (icon_for(&name, false, false), format!("{name} ●"))
+                        }
+                        Host::Local => (icon_for(&name, false, false), name.clone()),
+                    };
+                    let a11y = if preview {
+                        format!("{name}, preview")
+                    } else {
+                        label.clone()
+                    };
+                    (Mark::Icon(icon), label.into(), None, a11y.into())
+                }
+                Tab::Diff(tab) => {
+                    let view = tab.view.read(cx);
+                    let file = view.file();
+                    let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+                    let label: SharedString = view.label().into();
+                    (
+                        Mark::Icon(icon_for(&name, false, false)),
+                        label.clone(),
+                        None,
+                        label,
+                    )
+                }
+            };
         let many = self.set().is_some_and(|set| set.tabs.len() > 1);
         let dragged = self.dragged(cx);
         let workspace = cx.weak_entity();
@@ -108,7 +118,10 @@ impl Workspace {
                 }),
             )
             .when(many, |tab| {
-                let label = label.clone();
+                let label: SharedString = match &suffix {
+                    Some(suffix) => format!("{label} {suffix}").into(),
+                    None => label.clone(),
+                };
                 tab.on_drag(DraggedTab(id), move |_, offset, _, cx| {
                     let label = label.clone();
                     let ghost = cx.new(|_| TabGhost {
@@ -143,7 +156,7 @@ impl Workspace {
                     .w(px(1.))
                     .bg(theme.border),
             )
-            .children(face(mark, label, preview, cx))
+            .children(face(mark, label, suffix, preview, cx))
             .when(waiting, |row| {
                 row.child(
                     div()
@@ -427,6 +440,50 @@ impl Workspace {
 /// A tab being dragged in the strip, by id.
 struct DraggedTab(usize);
 
+/// The "· N panes" a split tab adds to its name, once there are several.
+fn panes_suffix(count: usize) -> Option<String> {
+    (count > 1).then(|| format!("· {count} panes"))
+}
+
+/// The full title, and that the amber dot is there, which colour alone doesn't say.
+fn tab_label(name: &str, suffix: Option<&str>, waiting: bool) -> String {
+    let title = match suffix {
+        Some(suffix) => format!("{name} {suffix}"),
+        None => name.to_owned(),
+    };
+    if waiting {
+        format!("{title}, needs input")
+    } else {
+        title
+    }
+}
+
+impl PaneTab {
+    /// The icon's agent, the name and the number of panes of a tab. The top-left pane names it:
+    /// a split always lands after the pane it splits, so that is the pane the tab opened with
+    /// until it closes, and the title doesn't follow focus.
+    fn face(&self, cx: &App) -> (Agent, String, usize) {
+        let naming = self
+            .layout
+            .panes()
+            .first()
+            .and_then(|id| self.panes.get(id));
+        let (agent, name) = naming.map_or_else(
+            || (self.agent, self.agent.label().to_owned()),
+            |pane| (pane.launch.agent, pane_name(pane, cx)),
+        );
+        let count = self
+            .panes
+            .values()
+            .map(|pane| match pane.view {
+                PaneView::Team(_) => pane.running(cx).max(1),
+                PaneView::Terminal(_) => 1,
+            })
+            .sum();
+        (agent, name, count)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Mark {
     Agent(Agent),
@@ -436,6 +493,7 @@ enum Mark {
 fn face(
     mark: Mark,
     label: SharedString,
+    suffix: Option<SharedString>,
     preview: bool,
     cx: &App,
 ) -> impl Iterator<Item = AnyElement> + use<> {
@@ -447,11 +505,23 @@ fn face(
             .text_color(icon_color(icon, cx))
             .into_any_element(),
     };
-    let title = div()
+    // The name gives way first; "· N panes" is what tells a split tab from a lone one.
+    let title = h_flex()
         .min_w_0()
-        .truncate()
-        .when(preview, |title| title.italic())
-        .child(label)
+        .gap_1()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(preview, |title| title.italic())
+                .child(label),
+        )
+        .children(suffix.map(|suffix| {
+            div()
+                .flex_shrink_0()
+                .text_color(cx.theme().muted_foreground)
+                .child(suffix)
+        }))
         .into_any_element();
     let eye = preview.then(|| {
         Icon::new(IconName::Eye)
@@ -477,6 +547,38 @@ impl Render for TabGhost {
         div()
             .pl(self.offset.x + px(12.))
             .pt(self.offset.y + px(20.))
-            .child(drag_label(cx).children(face(self.mark, self.label.clone(), self.preview, cx)))
+            .child(drag_label(cx).children(face(
+                self.mark,
+                self.label.clone(),
+                None,
+                self.preview,
+                cx,
+            )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not a glob: gpui_kit's `test` macro would shadow the std one.
+    use super::{panes_suffix, tab_label};
+
+    #[test]
+    fn panes_suffix_should_appear_only_for_several_panes() {
+        assert_eq!(panes_suffix(0), None);
+        assert_eq!(panes_suffix(1), None);
+        assert_eq!(panes_suffix(3).as_deref(), Some("· 3 panes"));
+    }
+
+    #[test]
+    fn tab_label_should_be_the_full_title_and_say_when_it_needs_input() {
+        assert_eq!(tab_label("Codex", None, false), "Codex");
+        assert_eq!(
+            tab_label("refactor the parser", Some("· 3 panes"), false),
+            "refactor the parser · 3 panes"
+        );
+        assert_eq!(
+            tab_label("Claude Code", Some("· 2 panes"), true),
+            "Claude Code · 2 panes, needs input"
+        );
     }
 }
