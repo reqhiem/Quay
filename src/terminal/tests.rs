@@ -175,6 +175,19 @@ fn bell_rings_once_and_a_title_ended_by_bel_is_not_one() {
 }
 
 #[test]
+fn title_follows_the_program_and_resets() {
+    let mut emulator = Emulator::new(20, 3);
+    assert_eq!(emulator.title(), None);
+    emulator.feed(b"\x1b[22t");
+    emulator.feed("\x1b]0;✳ renamed\x07".as_bytes());
+    assert_eq!(emulator.title().as_deref(), Some("✳ renamed"));
+    emulator.feed(b"\x1b]2;next\x1b\\");
+    assert_eq!(emulator.title().as_deref(), Some("next"));
+    emulator.feed(b"\x1b[23t");
+    assert_eq!(emulator.title(), None);
+}
+
+#[test]
 fn paste_brackets_only_when_asked() {
     assert_eq!(paste_bytes("a\nb", false), b"a\rb".to_vec());
     assert_eq!(

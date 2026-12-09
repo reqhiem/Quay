@@ -2,6 +2,7 @@ use std::any::Any;
 
 use super::pane::PaneView;
 use super::*;
+use crate::agent::session_title;
 use crate::path_drop::{self, DraggedPath, path_text};
 
 impl Workspace {
@@ -38,7 +39,7 @@ impl Workspace {
             cx,
         );
         let action = |id: (&'static str, PaneId), icon: IconName| {
-            Button::new(id).icon(icon).ghost().xsmall()
+            Button::new(id).icon(icon).ghost().xsmall().flex_shrink_0()
         };
         let waiting = pane.waiting(window, cx);
         let status = match pane.exited {
@@ -47,22 +48,46 @@ impl Workspace {
             Some(Some(0)) => theme.muted_foreground,
             Some(_) => theme.danger,
         };
-        header_bar(agent, agent.label(), status, focused, cx)
+        let name = match &pane.view {
+            PaneView::Terminal(view) if agent != Agent::Shell => view
+                .read(cx)
+                .title()
+                .and_then(|title| session_title(&title)),
+            _ => None,
+        };
+        let name = header_title(
+            ("pane-title", id),
+            name.unwrap_or_else(|| agent.label().to_owned()),
+        );
+        header_bar(agent, name, status, focused, cx)
             .when(waiting, |row| {
-                row.child(div().text_color(status).child("· needs input"))
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(status)
+                        .child("· needs input"),
+                )
             })
             .when(pane.exited.is_some(), |row| {
-                row.child(div().text_color(status).child("· exited"))
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(status)
+                        .child("· exited"),
+                )
             })
             .child(
                 Icon::new(IconName::GitBranch)
                     .size_3p5()
+                    .flex_shrink_0()
                     .text_color(theme.muted_foreground),
             )
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(30.))
                     .truncate()
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.muted_foreground)
@@ -257,6 +282,18 @@ pub(crate) fn header_bar(
                 .bg(status),
         )
         .child(name)
+}
+
+/// Truncated to one line, with the whole name in a tooltip.
+pub(crate) fn header_title(id: impl Into<ElementId>, name: String) -> impl IntoElement {
+    let tip = name.clone();
+    div()
+        .id(id)
+        .aria_label(name.clone())
+        .min_w_0()
+        .truncate()
+        .child(name)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
 }
 
 pub(crate) fn agent_tile(agent: Agent, cx: &App) -> Div {

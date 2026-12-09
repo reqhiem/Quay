@@ -165,6 +165,10 @@ fn control_client_drives_emulators_layouts_and_titles() {
     let order: Vec<PaneId> = panes.iter().map(|i| i.id).collect();
     assert_eq!(order, [lead, a, b, c], "window order");
     assert!(
+        panes.iter().any(|i| i.id == a && i.name.is_empty()),
+        "tmux's host-name title is no name: {panes:?}"
+    );
+    assert!(
         panes.iter().any(|i| i.id == c && i.name == "researcher"),
         "{panes:?}"
     );

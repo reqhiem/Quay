@@ -483,6 +483,10 @@ impl TerminalView {
         self.waiting
     }
 
+    pub(crate) fn title(&self) -> Option<String> {
+        self.emulator.title()
+    }
+
     pub(crate) fn has_focus(&self, window: &Window) -> bool {
         window.is_window_active() && self.focus.is_focused(window)
     }

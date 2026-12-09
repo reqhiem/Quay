@@ -53,18 +53,16 @@ pub enum Change {
 /// shortcut: compares strings, so a 3.10 counts as older; compare numbers once tmux gets there.
 const BEFORE_3_5: &str = "#{<:#{version},3.5}";
 
-const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{@quay_state} #{pane_title}\t#{pane_start_command}'";
+/// tmux starts a pane's title as the host name, which isn't one Claude set.
+const LIST_PANES: &str = "list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{@quay_state} #{?#{==:#{pane_title},#{host}},,#{pane_title}}\t#{pane_start_command}'";
 
-/// The `--agent-name` Claude Code started it with, else its title minus the status glyph Claude
-/// puts in front.
+/// The `--agent-name` Claude Code started it with, else its title minus Claude's status glyph.
 fn pane_name(title: &str, command: &str) -> String {
     let mut words = command.split_whitespace();
     let named = words.find(|w| *w == "--agent-name").and(words.next());
     match named.map(|w| w.trim_matches(['"', '\''])) {
         Some(name) if !name.is_empty() => name.to_owned(),
-        _ => title
-            .trim_start_matches(|c: char| !c.is_alphanumeric())
-            .to_owned(),
+        _ => crate::agent::strip_glyph(title).to_owned(),
     }
 }
 

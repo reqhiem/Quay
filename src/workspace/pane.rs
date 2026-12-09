@@ -189,7 +189,7 @@ impl Workspace {
         let mut subscriptions = vec![focus];
         match &view {
             PaneView::Terminal(view) => {
-                let mut rang = false;
+                let mut shown = (false, None);
                 subscriptions.extend([
                     cx.subscribe_in(view, window, move |this, _, event, window, cx| {
                         this.pane_exited(id, event, window, cx)
@@ -197,9 +197,14 @@ impl Workspace {
                     // A background tab isn't painted, so its bell must wake the title bar, and
                     // the sidebar for a hidden worktree.
                     cx.observe(view, move |this, view, cx| {
-                        let now = view.read(cx).needs_input();
-                        if std::mem::replace(&mut rang, now) != now {
-                            this.sync_sidebar(cx);
+                        let view = view.read(cx);
+                        let now = (view.needs_input(), view.title());
+                        if shown != now {
+                            let rang = shown.0 != now.0;
+                            shown = now;
+                            if rang {
+                                this.sync_sidebar(cx);
+                            }
                             cx.notify();
                         }
                     }),
