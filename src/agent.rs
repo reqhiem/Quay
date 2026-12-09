@@ -109,6 +109,10 @@ impl Agent {
             // (`tmux::PaneInfo::asks`) and end in `|| true`: a failing UserPromptSubmit hook
             // blocks the prompt.
             // No `idle_prompt`: it fires for every teammate idle a minute, waiting on the lead.
+            // A teammate approving its lead's shutdown request records a clean exit before the
+            // lead hears of it and kills its pane (`tmux::RECORD_EXITS`).
+            // ponytail: an approval Claude Code then rejects (a wrong request id) still records,
+            // so a later Stop Task leaves a shell; drop the record in PostToolUse if that matters.
             Agent::ClaudeTeams => Some(concat!(
                 "env CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 QUAY_TEAM_LEAD=1 claude --teammate-mode tmux --settings '",
                 r#"{"hooks":{"#,
@@ -120,6 +124,9 @@ impl Agent {
                 "echo In this Quay Teams tab every agent must run as a teammate in its own pane. ",
                 "Call Agent again with a name, and without isolation, cwd or a fork. ",
                 "To give a teammate its own worktree, tell it to call EnterWorktree first. >&2; exit 2",
+                r#""}]},{"matcher":"SendMessage","hooks":[{"type":"command","command":""#,
+                "in=$(cat); case $in in *?shutdown_response?*) case $in in *?approve?:true[,}]*) ",
+                "tmux set -ga @quay_exits ,$TMUX_PANE=0 ;; esac ;; esac; exit 0",
                 r#""}]}],"#,
                 r#""PermissionRequest":[{"hooks":[{"type":"command","command":"tmux set -p -t $TMUX_PANE @quay_state needs-input || true"}]}],"#,
                 r#""Notification":[{"matcher":"permission_prompt|elicitation_dialog","#,
@@ -543,6 +550,48 @@ mod tests {
                 assert_eq!(run(true, tool_input).0, Some(0), "{tool_input}");
             }
         }
+    }
+
+    #[test]
+    fn teams_hook_should_record_an_approved_shutdown_as_a_clean_exit() {
+        let line = Agent::ClaudeTeams.line().unwrap();
+        let json = &line[line.find("{\"").unwrap()..=line.rfind('}').unwrap()];
+        let settings: serde_json::Value = serde_json::from_str(json).unwrap();
+        let hook = &settings["hooks"]["PreToolUse"][1];
+        assert_eq!(hook["matcher"], "SendMessage");
+        let hook = hook["hooks"][0]["command"].as_str().unwrap();
+        let bin = std::env::temp_dir().join(format!("quay-approve-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let tmux = bin.join("tmux");
+        std::fs::write(&tmux, "#!/bin/sh\necho \"$@\" >> \"$0.log\"\n").unwrap();
+        std::fs::set_permissions(&tmux, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let run = |message: &str| {
+            let mut child = Command::new("sh")
+                .args(["-c", hook])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("TMUX_PANE", "%7")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = format!(
+                r#"{{"hook_event_name":"PreToolUse","tool_name":"SendMessage","tool_input":{{"to":"team-lead","message":{message}}}}}"#
+            );
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(0));
+        };
+        run(r#"{"type":"shutdown_request","reason":"done"}"#);
+        run(r#"{"type":"shutdown_response","request_id":"r","approve":false}"#);
+        run(r#""send {\"type\":\"shutdown_response\",\"approve\":true}""#);
+        run(r#"{"approve":true,"type":"shutdown_response","request_id":"r"}"#);
+        let log = std::fs::read_to_string(bin.join("tmux.log")).unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
+        assert_eq!(log, "set -ga @quay_exits ,%7=0\n");
     }
 
     #[test]

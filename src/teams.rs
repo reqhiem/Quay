@@ -363,7 +363,15 @@ impl TeamsView {
             .partition(|(id, _)| listed(id));
         self.mates = kept;
         for (id, _) in gone {
-            cx.emit(TeamEvent::Left(id));
+            // Claude Code kills a teammate's pane as soon as it ends itself.
+            let untold = self.info.iter().any(|i| i.id == id) && !self.told.contains(&id);
+            match client.recorded_exit(id).filter(|_| untold) {
+                Some(code) => {
+                    self.told.push(id);
+                    cx.emit(TeamEvent::Exited(id, Some(code)));
+                }
+                None => cx.emit(TeamEvent::Left(id)),
+            }
         }
         for mate in info.iter().filter(|i| Some(i.id) != lead) {
             if self.view(mate.id).is_none() {

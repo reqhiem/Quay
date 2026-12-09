@@ -58,7 +58,24 @@ pub enum Change {
 const BEFORE_3_5: &str = "#{<:#{version},3.5}";
 
 /// tmux starts a pane's title as the host name, which isn't one Claude set.
-const LIST_PANES: &str = "list-panes -s -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{pane_width} #{pane_height} #{remain-on-exit} #{pane-border-status} #{@quay_state} #{?#{==:#{pane_title},#{host}},,#{pane_title}}\t#{pane_start_command}'";
+const LIST_PANES: &str = "list-panes -s -F '#{pane_id} #{pane_dead} #{pane_dead_status} #{pane_dead_signal} #{history_size} #{history_limit} #{pane_width} #{pane_height} #{remain-on-exit} #{pane-border-status} #{@quay_state} #{@quay_exits} #{?#{==:#{pane_title},#{host}},,#{pane_title}}\t#{pane_start_command}'";
+
+/// Claude Code kills a teammate's pane as soon as the teammate ends itself, often before the
+/// once-a-second check lists it dead or before it has even exited, so how each pane exited is kept
+/// here, also by Claude Code's own hooks (`Agent::line`). Server-wide, as pane ids are: a session
+/// hook misses panes in other windows, and a global one has no session of its own to write to.
+const RECORD_EXITS: &str =
+    r#"set-hook -g pane-died "set-option -gFa @quay_exits ',#{hook_pane}=#{pane_dead_status}'""#;
+
+/// `,%1=0,%2=` as the `pane-died` hook writes it: a pane killed by a signal has no status.
+fn recorded_exits(recorded: &str) -> HashMap<PaneId, i32> {
+    (recorded.split(','))
+        .filter_map(|exit| {
+            let (id, code) = exit.split_once('=')?;
+            Some((id.strip_prefix('%')?.parse().ok()?, code.parse().ok()?))
+        })
+        .collect()
+}
 
 /// The `--agent-name` Claude Code started it with, else its title minus Claude's status glyph.
 fn pane_name(title: &str, command: &str) -> String {
@@ -101,6 +118,8 @@ struct State {
     breaking: Vec<PaneId>,
     /// The session outlives this client, as from tmux 3.5.
     persists: bool,
+    /// How each pane on the server exited, as the `pane-died` hook kept it.
+    exits: HashMap<PaneId, i32>,
     changes: Vec<Change>,
     waker: Option<Waker>,
 }
@@ -169,6 +188,7 @@ impl ControlClient {
             &format!("display-message -p '#{{?{BEFORE_3_5},0,1}}'"),
             Ask::Persists,
         );
+        shared.send(RECORD_EXITS);
         // tmux pauses a pane this far behind instead of buffering its output without bound.
         shared.send("refresh-client -f pause-after=5");
         // A pane that exits stays, dead, so its exit code can show; closing it is up to the user.
@@ -218,6 +238,11 @@ impl ControlClient {
     /// Whether the session outlives this client, for the next to attach to.
     pub fn persists(&self) -> bool {
         self.0.state.lock().persists
+    }
+
+    /// The code `pane` exited with, even once it's gone, as of the last listing.
+    pub fn recorded_exit(&self, pane: PaneId) -> Option<i32> {
+        self.0.state.lock().exits.get(&pane).copied()
     }
 
     pub fn kill_pane(&self, pane: PaneId) {
@@ -400,13 +425,14 @@ impl Shared {
             }
             Ask::Panes => {
                 // Whether tmux still holds all of the pane's history: the view may keep more.
+                let mut recorded = String::new();
                 let (panes, whole): (Vec<PaneInfo>, Vec<bool>) = lines
                     .iter()
                     .filter_map(|line| {
                         let line = text(line);
                         // Status and signal stay empty until tmux reaps the pane's process,
                         // which can be after it lists the pane dead.
-                        let mut fields = line.splitn(12, ' ');
+                        let mut fields = line.splitn(13, ' ');
                         let id = fields.next()?.strip_prefix('%')?.parse().ok()?;
                         let dead = fields.next()? == "1";
                         let status = fields.next()?.parse().ok();
@@ -424,6 +450,7 @@ impl Shared {
                             self.send(&format!("set-option -w -t %{id} pane-border-status off"));
                         }
                         let asks = fields.next()? == "needs-input";
+                        fields.next()?.clone_into(&mut recorded);
                         let (title, command) =
                             fields.next().unwrap_or_default().split_once('\t')?;
                         let info = PaneInfo {
@@ -438,6 +465,7 @@ impl Shared {
                     })
                     .unzip();
                 let mut state = self.state.lock();
+                state.exits = recorded_exits(&recorded);
                 // A pane tmux no longer lists has gone: a layout change only says which window
                 // holds it.
                 state.panes.retain(|id, pane| {

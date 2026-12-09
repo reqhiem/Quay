@@ -141,3 +141,12 @@ fn repaint_clears_then_draws_rows_and_cursor() {
         ["a         ", "b  X      "]
     );
 }
+
+#[test]
+fn recorded_exits_should_keep_each_panes_code_and_skip_a_signal() {
+    assert_eq!(
+        recorded_exits(",%1=0,%2=,%3=4"),
+        HashMap::from([(1, 0), (3, 4)])
+    );
+    assert!(recorded_exits("").is_empty());
+}

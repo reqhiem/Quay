@@ -341,6 +341,42 @@ fn team_tells_a_teammates_bell_and_how_it_exited() {
     );
 }
 
+/// Claude Code kills a teammate's pane right after the teammate exits on its own, mostly before
+/// tmux lists it dead.
+#[test]
+fn a_teammate_killed_right_after_its_clean_exit_tells_the_exit() {
+    let _app = crate::terminal::tests::one_app_at_a_time();
+    let Some(server) = Server::new("recorded") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let command = server.client(
+        "sleep 1; p=$(tmux split-window -d -P -F '#{pane_id}' \
+           'tmux set-option -p remain-on-exit on; sleep 1; exit 0'); \
+         until tmux show-options -gv @quay_exits 2>/dev/null | grep -q \"$p=\"; do sleep 0.01; done; \
+         tmux kill-pane -t $p; exec sleep 30",
+    );
+    let mut since = None;
+    let mut ticks = 0;
+    let seen = watch(command, move |_, seen, _| {
+        ticks += 1;
+        let ended = seen
+            .iter()
+            .any(|s| matches!(s, Seen::Mate(TeamEvent::Exited(..) | TeamEvent::Left(_))));
+        // Then long enough for a stray `Left` to show.
+        ended && ticks > *since.get_or_insert(ticks) + 30
+    });
+    let mates: Vec<&Seen> = seen.iter().filter(|s| matches!(s, Seen::Mate(_))).collect();
+    let id = joined(&seen)[0];
+    assert_eq!(
+        mates,
+        [
+            &Seen::Mate(TeamEvent::Joined(id)),
+            &Seen::Mate(TeamEvent::Exited(id, Some(0)))
+        ]
+    );
+}
+
 #[test]
 fn a_teammate_killed_leaves_and_a_crashed_lead_leaves_the_rest_running() {
     let _app = crate::terminal::tests::one_app_at_a_time();
