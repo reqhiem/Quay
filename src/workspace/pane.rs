@@ -89,13 +89,8 @@ impl Pane {
 
     pub(super) fn saved(&self) -> SavedPane {
         if let Some(mate) = &self.mate {
-            return SavedPane {
-                agent: self.launch.agent,
-                session: None,
-                tmux: Some(mate.session.clone()),
-                mate: Some(mate.id),
-                yolo: self.launch.yolo,
-            };
+            let (agent, yolo) = (self.launch.agent, self.launch.yolo);
+            return SavedPane::mate(agent, mate.session.clone(), mate.id, yolo);
         }
         let session = self
             .launch
@@ -114,6 +109,7 @@ impl Pane {
             agent: self.launch.agent,
             session,
             tmux: self.tmux.clone(),
+            team: None,
             mate: None,
             yolo: self.launch.yolo,
         }
