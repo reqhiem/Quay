@@ -20,6 +20,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::Agent;
+use crate::drag::landing;
 use crate::project::{Host, Location, Project, Selection, Worktree};
 
 actions!(sidebar, [ConfirmRemove, MoveProjectUp, MoveProjectDown]);
@@ -57,11 +58,13 @@ use state::{
 
 use forms::{AddSshForm, FormClosed, NewWorktreeForm, SshFormClosed};
 use rename::{Rename, Renaming};
+use view::ProjectGhost;
 
 pub struct ProjectsSidebar {
     projects: Vec<ProjectState>,
     /// The id of the next project added; ids are never reused in a run.
     next_project: usize,
+    dragging: Option<WeakEntity<ProjectGhost>>,
     selected: Option<Location>,
     /// The selection saved at the last run, until the first selection of this one.
     restore: Option<Selection>,
@@ -105,6 +108,7 @@ impl ProjectsSidebar {
             focus: cx.focus_handle(),
             projects: Vec::new(),
             next_project: 0,
+            dragging: None,
             selected: None,
             restore: crate::project::load_selection(),
             opening: None,

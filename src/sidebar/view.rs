@@ -1,5 +1,6 @@
 use super::host::{self, Shown};
 use super::*;
+use crate::path_drop::drag_label;
 use crate::project::display_name;
 use crate::theme::palette;
 use crate::worktree::SshFailure;
@@ -46,6 +47,28 @@ fn card(id: String, selected: bool, cx: &App) -> Stateful<Div> {
         .bg(theme.group_box)
         .text_color(theme.sidebar_foreground);
     actionable(card, selected, cx).when(selected, move |card| card.border_color(ring))
+}
+
+pub(super) struct DraggedProject(usize);
+
+pub(super) struct ProjectGhost {
+    id: usize,
+    offset: Point<Pixels>,
+    name: SharedString,
+}
+
+impl Render for ProjectGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // gpui draws the ghost from the grab point; it hangs below and right of the pointer.
+        div()
+            .pl(self.offset.x + px(12.))
+            .pt(self.offset.y + px(20.))
+            .child(
+                drag_label(cx)
+                    .child(Avatar::new(self.name.clone()))
+                    .child(self.name.clone()),
+            )
+    }
 }
 
 enum Meta {
@@ -186,9 +209,35 @@ impl ProjectsSidebar {
             .border_1()
             .border_color(transparent_black())
             .text_color(theme.sidebar_foreground);
+        let name = SharedString::from(project.name.clone());
+        let draggable = self.projects.len() > 1 && editor.is_none();
         actionable(row, false, cx)
             .role(Role::Button)
             .aria_label(project.name.clone())
+            // A slip released on the card before the list redraws is the click it was meant to be.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.dragged_project(cx) == Some(id)
+                        && let Some(project) = this.projects.iter_mut().find(|p| p.id == id)
+                    {
+                        project.expanded ^= true;
+                        this.renaming = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .when(draggable, |card| {
+                let sidebar = cx.weak_entity();
+                card.on_drag(DraggedProject(id), move |_, offset, _, cx| {
+                    let name = name.clone();
+                    let ghost = cx.new(|_| ProjectGhost { id, offset, name });
+                    sidebar
+                        .update(cx, |this, _| this.dragging = Some(ghost.downgrade()))
+                        .ok();
+                    ghost
+                })
+            })
             .when(editor.is_none(), |card| {
                 card.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     this.renaming = None;
@@ -255,6 +304,8 @@ impl ProjectsSidebar {
                     .flex_shrink_0()
                     .invisible()
                     .group_hover(group, |s| s.visible())
+                    // A press here only adds: no project drag.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         Button::new(ElementId::from(format!("add-ssh:{key}")))
                             .ghost()
@@ -285,19 +336,21 @@ impl ProjectsSidebar {
                 .item(
                     menu_item(
                         "Move up",
-                        IconName::ArrowUp,
+                        IconName::MoveUp,
                         &sidebar,
                         move |this, window, cx| this.shift_project(id, false, window, cx),
                     )
+                    .action(Box::new(MoveProjectUp))
                     .disabled(p == 0),
                 )
                 .item(
                     menu_item(
                         "Move down",
-                        IconName::ArrowDown,
+                        IconName::MoveDown,
                         &sidebar,
                         move |this, window, cx| this.shift_project(id, true, window, cx),
                     )
+                    .action(Box::new(MoveProjectDown))
                     .disabled(p == last),
                 )
             })
@@ -320,7 +373,9 @@ impl ProjectsSidebar {
             .justify_center()
             .rounded_full()
             .border_2()
-            .border_color(transparent_black());
+            .border_color(transparent_black())
+            // A press here only checks: no project drag.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let checked = dest.to_owned();
         let check =
             move |this: &mut Self, cx: &mut Context<Self>| this.probe(checked.clone(), true, cx);
@@ -848,6 +903,41 @@ fn menu_item(
         })
 }
 
+impl ProjectsSidebar {
+    fn dragged_project(&self, cx: &App) -> Option<usize> {
+        // gpui has no drag-end event, but the ghost lives exactly as long as its drag.
+        let ghost = self.dragging.as_ref()?.upgrade()?;
+        cx.has_active_drag().then(|| ghost.read(cx).id)
+    }
+
+    /// A drop zone for `slot`. Its 2 px border is the insertion line, drawn on `above` or below
+    /// the zone, and shows while a project that would move is over it.
+    fn drop_slot(
+        &self,
+        zone: Div,
+        above: bool,
+        from: usize,
+        slot: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        let ring = cx.theme().ring;
+        let zone = if above {
+            zone.border_t_2()
+        } else {
+            zone.border_b_2()
+        };
+        zone.border_color(transparent_black())
+            .when(landing(self.projects.len(), from, slot).is_some(), |zone| {
+                zone.drag_over::<DraggedProject>(move |style, _, _, _| style.border_color(ring))
+            })
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedProject, window, cx| {
+                    this.move_project(dragged.0, slot, window, cx)
+                }),
+            )
+    }
+}
+
 impl Render for ProjectsSidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -855,27 +945,62 @@ impl Render for ProjectsSidebar {
             (theme.muted_foreground, theme.sidebar, theme.sidebar_border);
         let mut rows: Vec<AnyElement> = Vec::new();
 
+        let from = self
+            .dragged_project(cx)
+            .and_then(|id| self.projects.iter().position(|p| p.id == id));
         for p in 0..self.projects.len() {
-            rows.push(self.project_card(p, cx));
-            if !self.projects[p].expanded {
-                continue;
+            let mut group = vec![self.project_card(p, cx)];
+            if self.projects[p].expanded {
+                let mut cards: Vec<AnyElement> = (0..self.projects[p].locations.len())
+                    .flat_map(|l| self.location_cards(p, l, cx))
+                    .collect();
+                if let Some((_, form)) = self.adding_ssh.as_ref().filter(|c| c.0 == Some(p)) {
+                    cards.push(form.clone().into_any_element());
+                }
+                group.push(
+                    v_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .pl(rems(0.875))
+                        .pb_2()
+                        .children(cards)
+                        .into_any_element(),
+                );
             }
-            let mut cards: Vec<AnyElement> = (0..self.projects[p].locations.len())
-                .flat_map(|l| self.location_cards(p, l, cx))
-                .collect();
-            if let Some((_, form)) = self.adding_ssh.as_ref().filter(|c| c.0 == Some(p)) {
-                cards.push(form.clone().into_any_element());
-            }
+            // Each half of another project's group takes the slot on its side.
+            let zones = from.filter(|&from| from != p).map(|from| {
+                // The zones reach 3 px into the gaps, so the line sits centred in them.
+                let half = || div().absolute().left_0().right_0();
+                [
+                    self.drop_slot(half().top(px(-3.)).bottom(relative(0.5)), true, from, p, cx),
+                    self.drop_slot(
+                        half().top(relative(0.5)).bottom(px(-3.)),
+                        false,
+                        from,
+                        p + 1,
+                        cx,
+                    ),
+                ]
+            });
             rows.push(
                 v_flex()
+                    .id(("project", self.projects[p].id))
+                    .relative()
                     .w_full()
                     .flex_shrink_0()
                     .gap_1()
-                    .pl(rems(0.875))
-                    .pb_2()
-                    .children(cards)
+                    .when(from == Some(p), |group| group.opacity(0.4))
+                    .children(group)
+                    .children(zones.into_iter().flatten())
                     .into_any_element(),
             );
+        }
+        // The empty list below the last group takes the end slot too.
+        if let Some(from) = from {
+            let zone = div().absolute().top(px(-3.)).left_0().right_0().bottom_0();
+            let end = self.drop_slot(zone, true, from, self.projects.len(), cx);
+            rows.push(div().relative().flex_1().child(end).into_any_element());
         }
         if self.projects.is_empty() {
             rows.push(
