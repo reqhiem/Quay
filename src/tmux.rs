@@ -26,6 +26,7 @@ enum Ask {
     Capture(PaneId),
     Cursor(PaneId),
     Recover(PaneId),
+    Persists,
 }
 
 #[derive(Debug, PartialEq)]
@@ -96,6 +97,8 @@ struct State {
     windows: HashMap<WindowId, PaneId>,
     /// Panes sent to windows of their own that haven't shown up there yet.
     breaking: Vec<PaneId>,
+    /// The session outlives this client, as from tmux 3.5.
+    persists: bool,
     changes: Vec<Change>,
     waker: Option<Waker>,
 }
@@ -150,6 +153,10 @@ impl ControlClient {
         shared.send(&format!(
             "set-option -F destroy-unattached '#{{?{BEFORE_3_5},on,off}}'"
         ));
+        shared.ask(
+            &format!("display-message -p '#{{?{BEFORE_3_5},0,1}}'"),
+            Ask::Persists,
+        );
         // tmux pauses a pane this far behind instead of buffering its output without bound.
         shared.send("refresh-client -f pause-after=5");
         // A pane that exits stays, dead, so its exit code can show; closing it is up to the user.
@@ -194,6 +201,11 @@ impl ControlClient {
     pub fn sizer(&self, pane: PaneId) -> impl Fn(u16, u16) + 'static {
         let shared = Arc::clone(&self.0);
         move |cols, rows| shared.send(&format!("resize-window -t %{pane} -x {cols} -y {rows}"))
+    }
+
+    /// Whether the session outlives this client, for the next to attach to.
+    pub fn persists(&self) -> bool {
+        self.0.state.lock().persists
     }
 
     pub fn kill_pane(&self, pane: PaneId) {
@@ -350,6 +362,7 @@ impl Shared {
         let text = |line: &[u8]| String::from_utf8_lossy(line).into_owned();
         match ask {
             Ask::Nothing => {}
+            Ask::Persists => self.state.lock().persists = lines.first().is_some_and(|l| l == b"1"),
             Ask::Windows => {
                 let layouts = lines.iter().filter_map(|line| {
                     let line = text(line);

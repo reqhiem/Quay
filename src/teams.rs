@@ -278,18 +278,29 @@ impl TeamsView {
         }
     }
 
+    /// Takes teammate `id` back, as a restored tab had it; it leaves if tmux no longer lists it.
+    pub(crate) fn adopt(
+        &mut self,
+        id: PaneId,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TerminalView>> {
+        let client = self.client.clone()?;
+        let view = self.terminal(&client, id, (80, 24), cx);
+        self.mates.push((id, view.clone()));
+        Some(view)
+    }
+
     fn terminal(
         &self,
         client: &ControlClient,
-        info: &PaneInfo,
+        id: PaneId,
+        size: (u16, u16),
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
         let host = self.worktree.as_ref().map(|w| w.host.clone());
-        let id = info.id;
         let (keys, sizer) = (client.keys(id), client.sizer(id));
         cx.new(|cx| {
-            TerminalView::tmux_pane(client.inbox(id), keys, sizer, info.size, cx)
-                .with_image_host(host)
+            TerminalView::tmux_pane(client.inbox(id), keys, sizer, size, cx).with_image_host(host)
         })
     }
 
@@ -330,7 +341,7 @@ impl TeamsView {
         if self.lead.is_none()
             && let Some(first) = info.first()
         {
-            let view = self.terminal(&client, first, cx);
+            let view = self.terminal(&client, first.id, first.size, cx);
             self._bell = Some(cx.observe(&view, |this, view, cx| {
                 let waiting = view.read(cx).needs_input();
                 if std::mem::replace(&mut this.waiting, waiting) != waiting {
@@ -353,7 +364,7 @@ impl TeamsView {
         }
         for mate in info.iter().filter(|i| Some(i.id) != lead) {
             if self.view(mate.id).is_none() {
-                let view = self.terminal(&client, mate, cx);
+                let view = self.terminal(&client, mate.id, mate.size, cx);
                 self.mates.push((mate.id, view));
                 cx.emit(TeamEvent::Joined(mate.id));
             }

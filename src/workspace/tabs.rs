@@ -33,10 +33,15 @@ impl PaneTab {
         }
     }
 
-    fn saved(&self, cx: &App) -> SavedTab {
-        // Teammates end with Quay: a restored team starts without them.
-        let mut mates = self.panes.iter().filter(|(_, p)| p.mate.is_some());
-        let layout = mates.try_fold(self.layout.clone(), |layout, (id, _)| layout.remove(*id));
+    /// Teammates are kept only for a team that outlives Quay and isn't `ending`: a restored team
+    /// starts without them.
+    fn saved(&self, ending: bool, cx: &App) -> SavedTab {
+        let mut gone = (self.panes.iter()).filter(|(_, p)| {
+            p.mate
+                .as_ref()
+                .is_some_and(|m| ending || !m.outlives_quay())
+        });
+        let layout = gone.try_fold(self.layout.clone(), |layout, (id, _)| layout.remove(*id));
         let layout = layout.unwrap_or_else(|| self.layout.clone());
         SavedTab::Panes {
             agent: self.agent,
@@ -160,7 +165,8 @@ pub(super) enum Place {
 }
 
 impl TabSet {
-    fn saved(&self, worktree: &Location, cx: &App) -> SavedSet {
+    /// `ending` when its tabs end with this save.
+    fn saved(&self, worktree: &Location, ending: bool, cx: &App) -> SavedSet {
         let kept = |tab: &&Tab| !matches!(tab, Tab::Diff(_));
         SavedSet {
             worktree: worktree.clone(),
@@ -174,7 +180,7 @@ impl TabSet {
                 .tabs
                 .iter()
                 .filter_map(|tab| match tab {
-                    Tab::Panes(tab) => Some(tab.saved(cx)),
+                    Tab::Panes(tab) => Some(tab.saved(ending, cx)),
                     Tab::File(tab) => Some(SavedTab::File {
                         file: tab.view.read(cx).file().clone(),
                     }),
@@ -347,13 +353,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(launch) = (self.all_tabs().filter_map(Tab::panes))
-            .find_map(|tab| Some(tab.panes.get(&lead)?.launch.clone()))
-        else {
+        let Some((launch, session)) = (self.all_tabs().filter_map(Tab::panes)).find_map(|tab| {
+            let lead = tab.panes.get(&lead)?;
+            Some((lead.launch.clone(), lead.tmux.clone()?))
+        }) else {
             return;
         };
         let id = self.next_pane_id();
-        let Some(pane) = self.mate_pane(id, launch, team.clone(), mate, window, cx) else {
+        let Some(pane) = self.mate_pane(id, launch, team.clone(), mate, session, window, cx) else {
             return;
         };
         let Some(tab) = (self.all_tabs_mut().filter_map(Tab::panes_mut))
@@ -893,7 +900,7 @@ impl Workspace {
         let Some(set) = self.sets.remove(worktree) else {
             return;
         };
-        let saved = set.saved(worktree, cx);
+        let saved = set.saved(worktree, true, cx);
         if !saved.tabs.is_empty() {
             self.pending.insert(worktree.clone(), saved);
         }
@@ -955,16 +962,36 @@ impl Workspace {
                     focused,
                 } => {
                     let (mut ids, mut ratios) = (Vec::new(), Vec::new());
-                    let layout = layout.build(&mut self.next_pane, &mut ids, &mut ratios);
+                    let mut layout = layout.build(&mut self.next_pane, &mut ids, &mut ratios);
                     let mut panes = HashMap::new();
-                    for (id, saved) in ids {
-                        let launch = Launch {
-                            location: key.clone(),
-                            path: key.path.clone(),
-                            agent: saved.agent,
-                            yolo: saved.yolo,
+                    let launch = |saved: &SavedPane| Launch {
+                        location: key.clone(),
+                        path: key.path.clone(),
+                        agent: saved.agent,
+                        yolo: saved.yolo,
+                    };
+                    let mut gone = Vec::new();
+                    for (id, saved, lead) in saved::leads_first(ids) {
+                        let launch = launch(&saved);
+                        let pane = match (saved.mate, lead) {
+                            (None, _) => Some(self.new_pane(id, launch, Some(saved), window, cx)),
+                            (Some(mate), Some(lead)) => {
+                                self.rejoin(id, launch, &panes[&lead], mate, window, cx)
+                            }
+                            (Some(_), None) => None,
                         };
-                        panes.insert(id, self.new_pane(id, launch, Some(saved), window, cx));
+                        match pane {
+                            Some(pane) => {
+                                panes.insert(id, pane);
+                            }
+                            None => gone.push(id),
+                        }
+                    }
+                    for id in gone {
+                        layout = layout.clone().remove(id).unwrap_or(layout);
+                    }
+                    if panes.is_empty() {
+                        continue;
                     }
                     let order = layout.panes();
                     let tab_id = self.next_pane_id();
@@ -995,11 +1022,29 @@ impl Workspace {
         self.save_tabs(cx);
     }
 
+    /// Teammate `mate` of the team `lead` runs, as pane `id`, if the team still has it.
+    fn rejoin(
+        &mut self,
+        id: PaneId,
+        launch: Launch,
+        lead: &Pane,
+        mate: tmux::PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Pane> {
+        let (PaneView::Team(team), Some(session)) = (&lead.view, lead.tmux.clone()) else {
+            return None;
+        };
+        let team = team.clone();
+        team.update(cx, |team, cx| team.adopt(mate, cx))?;
+        self.mate_pane(id, launch, team, mate, session, window, cx)
+    }
+
     pub(super) fn save_tabs(&mut self, cx: &App) {
         let live = self
             .sets
             .iter()
-            .map(|(key, set)| set.saved(key, cx))
+            .map(|(key, set)| set.saved(key, false, cx))
             .collect();
         let sets = saved::merge(live, self.pending.values());
         if sets != self.written {

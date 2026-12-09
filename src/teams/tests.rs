@@ -201,6 +201,15 @@ fn joined(seen: &[Seen]) -> Vec<PaneId> {
 /// 50 ms until `step` says it's done or 20 s pass; then what it emitted.
 fn watch(
     command: Command,
+    step: impl FnMut(&Entity<TeamsView>, &[Seen], &mut App) -> bool + 'static,
+) -> Vec<Seen> {
+    watch_adopting(command, Vec::new(), step)
+}
+
+/// [`watch`], with the team taking back `adopt` first, as a restored tab does.
+fn watch_adopting(
+    command: Command,
+    adopt: Vec<PaneId>,
     mut step: impl FnMut(&Entity<TeamsView>, &[Seen], &mut App) -> bool + 'static,
 ) -> Vec<Seen> {
     let seen: Rc<RefCell<Vec<Seen>>> = Rc::default();
@@ -210,7 +219,13 @@ fn watch(
         .run(move |cx| {
             gpui_kit::init(cx);
             let (_, team) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| TeamsView::new(command, window, cx))
+                cx.new(|cx| {
+                    let mut team = TeamsView::new(command, window, cx);
+                    for id in adopt {
+                        team.adopt(id, cx);
+                    }
+                    team
+                })
             })
             .expect("headless window");
             let (mates, lead) = (Rc::clone(&log), Rc::clone(&log));
@@ -333,6 +348,67 @@ fn a_teammate_killed_leaves_and_a_crashed_lead_leaves_the_rest_running() {
         .collect();
     assert!(left.len() == 1 && mates.contains(&left[0]), "{seen:?}");
     assert_eq!(seen.last(), Some(&Seen::Lead(None)), "a signal: {seen:?}");
+}
+
+/// A restored tab takes its teammates back from the session that outlived Quay; one gone since
+/// leaves, and one started meanwhile joins.
+#[test]
+fn a_team_attached_again_keeps_the_teammates_tmux_still_lists() {
+    let _app = crate::terminal::tests::one_app_at_a_time();
+    let Some(server) = Server::new("again") else {
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let _ = server.run(&["new-session", "-d", "-s", "t", "exec sleep 30"]);
+    let split = |script| {
+        let out = server.run(&[
+            "split-window",
+            "-d",
+            "-t",
+            "t",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            script,
+        ]);
+        let out = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+        out.ok()
+            .and_then(|id| id.strip_prefix('%')?.parse::<PaneId>().ok())
+    };
+    let (Some(kept), Some(new)) = (split("echo kept; exec sleep 30"), split("exec sleep 30"))
+    else {
+        panic!("no teammates to attach to");
+    };
+    let gone = new + 100;
+    let mut command = Command::new("tmux");
+    command.args([
+        "-L",
+        &server.name,
+        "-f",
+        "/dev/null",
+        "-C",
+        "new-session",
+        "-A",
+        "-s",
+        "t",
+    ]);
+    let shown: Rc<RefCell<String>> = Rc::default();
+    let shown_in = Rc::clone(&shown);
+    let seen = watch_adopting(command, vec![kept, gone], move |team, seen, cx| {
+        let text = team.read(cx).view(kept).map(|v| v.read(cx).text());
+        *shown_in.borrow_mut() = text.unwrap_or_default();
+        seen.len() == 2 && shown_in.borrow().contains("kept")
+    });
+    let mut seen = seen;
+    seen.sort_by_key(|s| format!("{s:?}"));
+    assert_eq!(
+        seen,
+        [
+            Seen::Mate(TeamEvent::Joined(new)),
+            Seen::Mate(TeamEvent::Left(gone))
+        ]
+    );
+    assert!(shown.borrow().contains("kept"), "{:?}", shown.borrow());
 }
 
 /// A path dropped on a team's pane is pasted into its lead, as on any terminal (#204).

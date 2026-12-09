@@ -48,6 +48,9 @@ pub(super) struct SavedPane {
     /// A team's tmux session, which outlives Quay for the restored tab to attach to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) tmux: Option<String>,
+    /// A teammate's tmux pane in the `tmux` session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mate: Option<crate::tmux::PaneId>,
     #[serde(default = "yes")]
     pub(super) yolo: bool,
 }
@@ -110,6 +113,28 @@ impl SavedLayout {
             }
         }
     }
+}
+
+/// `panes`, the ones a tab starts by itself first, then the teammates, each with the pane of the
+/// lead whose team it rejoins: `None` if that lead didn't come back.
+pub(super) fn leads_first(
+    mut panes: Vec<(PaneId, SavedPane)>,
+) -> Vec<(PaneId, SavedPane, Option<PaneId>)> {
+    panes.sort_by_key(|(_, p)| p.mate.is_some());
+    let leads: Vec<(PaneId, String)> = (panes.iter())
+        .filter(|(_, p)| p.mate.is_none())
+        .filter_map(|(id, p)| Some((*id, p.tmux.clone()?)))
+        .collect();
+    let lead = |pane: &SavedPane| {
+        let session = pane.tmux.as_ref()?;
+        leads.iter().find(|(_, s)| s == session).map(|(id, _)| *id)
+    };
+    (panes.into_iter())
+        .map(|(id, pane)| {
+            let lead = pane.mate.and_then(|_| lead(&pane));
+            (id, pane, lead)
+        })
+        .collect()
 }
 
 pub(super) fn prune(sets: Vec<SavedSet>, exists: impl Fn(&Location) -> bool) -> Vec<SavedSet> {
@@ -194,8 +219,27 @@ mod tests {
             agent,
             session: session.map(Into::into),
             tmux: None,
+            mate: None,
             yolo: true,
         }
+    }
+
+    #[test]
+    fn leads_first_should_join_each_teammate_to_its_leads_pane_wherever_it_was() {
+        let of = |tmux: &str, mate| SavedPane {
+            mate,
+            ..team(None, tmux)
+        };
+        let panes = vec![
+            (0, of("t1", Some(4))),
+            (1, of("t1", None)),
+            (2, pane(Agent::Shell, None)),
+            (3, of("gone", Some(7))),
+        ];
+        let order: Vec<_> = (leads_first(panes).into_iter())
+            .map(|(id, _, lead)| (id, lead))
+            .collect();
+        assert_eq!(order, [(1, None), (2, None), (0, Some(1)), (3, None)]);
     }
 
     fn team(session: Option<&str>, tmux: &str) -> SavedPane {

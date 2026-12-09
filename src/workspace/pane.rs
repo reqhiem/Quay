@@ -58,6 +58,15 @@ pub(super) struct Mate {
     pub(super) team: Entity<TeamsView>,
     pub(super) id: tmux::PaneId,
     client: Arc<ControlClient>,
+    /// The team's tmux session.
+    session: String,
+}
+
+impl Mate {
+    /// Whether the team outlives Quay, for a restored tab to take the teammate back.
+    pub(super) fn outlives_quay(&self) -> bool {
+        self.client.persists()
+    }
 }
 
 impl Pane {
@@ -79,6 +88,15 @@ impl Pane {
     }
 
     pub(super) fn saved(&self) -> SavedPane {
+        if let Some(mate) = &self.mate {
+            return SavedPane {
+                agent: self.launch.agent,
+                session: None,
+                tmux: Some(mate.session.clone()),
+                mate: Some(mate.id),
+                yolo: self.launch.yolo,
+            };
+        }
         let session = self
             .launch
             .agent
@@ -96,6 +114,7 @@ impl Pane {
             agent: self.launch.agent,
             session,
             tmux: self.tmux.clone(),
+            mate: None,
             yolo: self.launch.yolo,
         }
     }
@@ -217,14 +236,17 @@ impl Workspace {
         }
     }
 
-    /// Teammate `mate` of `team`'s, as pane `id`: it exits and leaves on the team's word, as its
-    /// terminal has no program of its own. `launch` is its lead's.
+    /// Teammate `mate` of `team`'s, which runs tmux session `session`, as pane `id`: it exits and
+    /// leaves on the team's word, as its terminal has no program of its own. `launch` is its
+    /// lead's.
+    #[expect(clippy::too_many_arguments, reason = "each is the teammate's own")]
     pub(super) fn mate_pane(
         &mut self,
         id: PaneId,
         launch: Launch,
         team: Entity<TeamsView>,
         mate: tmux::PaneId,
+        session: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Pane> {
@@ -258,6 +280,7 @@ impl Workspace {
                 team,
                 id: mate,
                 client,
+                session,
             }),
             _subscriptions: subscriptions,
         })
